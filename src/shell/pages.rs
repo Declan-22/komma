@@ -479,14 +479,16 @@ pub fn render_collection_page(
     let today = Local::now().date_naive();
     cache.ensure_fresh(cache_key, meetings, meetings_rev, today);
 
+    let is_home = matches!(kind, CollectionKind::Home { .. });
+    // All pages align their headings & content to the exact same 640px centered column.
+    // Home's Upcoming card uses px(26) inner inset for its rounded(38) shell, so 640 + 52 = 692px
+    // keeps Home's "Upcoming", "Notes", and note rows flush with Models, Speakers, Folder, and Space.
     let mut inner = div()
         .w_full()
         .min_w(px(0.))
-        .max_w(rem(680.))
+        .max_w(rem(if is_home { 692. } else { 640. }))
         .flex()
         .flex_col();
-
-    let is_home = matches!(kind, CollectionKind::Home { .. });
     let (home_spaces, home_folders): (&[SpaceRecord], &[FolderRecord]) = match &kind {
         CollectionKind::Home {
             spaces, folders, ..
@@ -519,8 +521,8 @@ pub fn render_collection_page(
                         div()
                             .font_family(FONT_SERIF)
                             .font_weight(FontWeight::NORMAL)
-                            .text_size(rem(24.))
-                            .line_height(rem(28.))
+                            .text_size(rem(25.))
+                            .line_height(rem(30.))
                             .text_color(rgba(t.text_primary))
                             .child("Notes"),
                     )
@@ -652,8 +654,9 @@ pub fn render_collection_page(
                                 .child(
                                     div()
                                         .font_family(FONT_SERIF)
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_size(rem(26.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(rem(25.))
+                                        .line_height(rem(30.))
                                         .text_color(rgba(t.text_primary))
                                         .child(fl.name.clone()),
                                 ),
@@ -662,7 +665,7 @@ pub fn render_collection_page(
                 )
                 .child(
                     div()
-                        .mt(rem(4.))
+                        .mt(rem(1.))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -835,8 +838,9 @@ pub fn render_collection_page(
                                 .child(
                                     div()
                                         .font_family(FONT_SERIF)
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_size(rem(26.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(rem(25.))
+                                        .line_height(rem(30.))
                                         .text_color(rgba(t.text_primary))
                                         .child(sp.name.clone()),
                                 ),
@@ -845,7 +849,7 @@ pub fn render_collection_page(
                 )
                 .child(
                     div()
-                        .mt(rem(6.))
+                        .mt(rem(2.))
                         .font_family(FONT_UI)
                         .text_size(rem(12.5))
                         .text_color(rgba(t.text_muted))
@@ -885,9 +889,8 @@ pub fn render_collection_page(
     // - On Folder/Space: bleed -8px on both sides so row px(8) aligns icons/dates flush with the header & New note button.
     let list = div()
         .relative()
-        .mt(rem(12.))
-        .when(is_home, |el| el.w_full().px(rem(18.)))
-        .when(!is_home, |el| el.mx(rem(-8.)))
+        .when(is_home, |el| el.mt(rem(12.)).w_full().px(rem(18.)))
+        .when(!is_home, |el| el.mt(rem(18.)).mx(rem(-8.)))
         .flex()
         .flex_col()
         .gap(rem(COLLECTION_ROW_GAP_REM))
@@ -1152,7 +1155,7 @@ pub fn render_collection_page(
                 .flex_col()
                 .items_center()
                 .px(rem(32.))
-                .py(rem(24.))
+                .py(rem(28.))
                 .child(inner.child(list)),
         )
         .into_any_element()
@@ -1490,7 +1493,7 @@ pub fn render_models_page(
                 .flex_col()
                 .items_center()
                 .px(rem(32.))
-                .py(rem(32.))
+                .py(rem(28.))
                 .child(
                     div()
                         .w_full()
@@ -1513,9 +1516,9 @@ pub fn render_models_page(
                                 .child(
                                     div()
                                         .font_family(FONT_SERIF)
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_size(rem(26.))
-                                        .line_height(rem(29.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(rem(25.))
+                                        .line_height(rem(30.))
                                         .text_color(rgba(t.text_primary))
                                         .child("Models"),
                                 )
@@ -1531,6 +1534,7 @@ pub fn render_models_page(
                                     div()
                                         .id("open-models-folder-btn")
                                         .relative()
+                                        .top(px(-2.))
                                         .w(rem(27.))
                                         .h(rem(27.))
                                         .rounded(rem(8.))
@@ -1818,7 +1822,7 @@ fn render_model_section(
                                                 .min_w(px(0.))
                                                 .flex()
                                                 .flex_col()
-                                                .gap(rem(1.5))
+                                                .justify_center()
                                                 .child(
                                                     div()
                                                         .whitespace_nowrap()
@@ -1827,6 +1831,7 @@ fn render_model_section(
                                                         .font_family(FONT_UI)
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_size(rem(13.5))
+                                                        .line_height(rem(15.5))
                                                         .text_color(rgba(t_copy.text_primary))
                                                         .child(opt.name),
                                                 )
@@ -1837,6 +1842,7 @@ fn render_model_section(
                                                         .text_ellipsis()
                                                         .font_family(FONT_UI)
                                                         .text_size(rem(12.5))
+                                                        .line_height(rem(14.5))
                                                         .text_color(rgba(t_copy.text_muted))
                                                         .child(opt.desc),
                                                 ),

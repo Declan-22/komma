@@ -361,7 +361,7 @@ pub fn render_home_coming_up(
     div()
         .w_full()
         .min_w(px(0.))
-        .max_w(rem(680.))
+        .max_w(rem(692.))
         .overflow_hidden()
         .mb(rem(22.))
         .flex()
@@ -380,8 +380,8 @@ pub fn render_home_coming_up(
                     div()
                         .font_family(FONT_SERIF)
                         .font_weight(FontWeight::NORMAL)
-                        .text_size(rem(24.))
-                        .line_height(rem(28.))
+                        .text_size(rem(25.))
+                        .line_height(rem(30.))
                         .text_color(rgba(t.text_primary))
                         .child("Upcoming"),
                 )
@@ -775,6 +775,20 @@ pub fn render_home_coming_up(
                             }
                             list
                         }),
+                )
+                // Smooth GPU bottom fade dissolving the shell & bottom events/empty state into canvas
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-1.))
+                        .right(px(-1.))
+                        .bottom(px(-1.))
+                        .h(rem(if day_events.is_empty() { 34. } else { 46. }))
+                        .bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(rgba(with_alpha(t.bg_canvas, 0.0)), 0.0),
+                            gpui::linear_color_stop(rgba(t.bg_canvas), 1.0),
+                        )),
                 ),
         )
         .into_any_element()

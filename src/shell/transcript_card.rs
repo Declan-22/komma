@@ -3110,6 +3110,7 @@ pub fn render_transcript_header_actions(
                                                 )
                                                 .into_any_element()
                                         } else {
+                                            let star_vis = opt_hov.max(star_hov);
                                             div()
                                                 .id(format!("tr-copy-star-btn-{i}"))
                                                 .relative()
@@ -3117,6 +3118,7 @@ pub fn render_transcript_header_actions(
                                                 .h(rem(18.))
                                                 .rounded(rem(5.))
                                                 .flex_shrink_0()
+                                                .opacity(star_vis)
                                                 .bg(rgba(with_alpha(
                                                     t_copy.popup_item_active(),
                                                     star_hov,

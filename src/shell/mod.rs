@@ -25,7 +25,8 @@ pub use root::RootView;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, MouseButton, Pixels, Stateful,
-    StatefulInteractiveElement, Window, div, point, prelude::*, px, rgba,
+    StatefulInteractiveElement, Window, canvas, div, fill, point, prelude::*, px, rgba,
+    size as gpui_size,
 };
 use crate::theme::rem;
 
@@ -137,8 +138,8 @@ impl Element for PaintLayerElement {
     }
 }
 
-/// Crisp 1px horizontal dashed divider rendered natively via GPUI's GPU dashed-border shader
-/// (1 quad instead of dozens of canvas quads per divider).
+/// Crisp 1px horizontal dashed divider (`8px` dash, `5px` gap) used across modals,
+/// dropdowns, context menus, and card sections.
 pub fn render_dashed_divider(color: u32, inset_x: f32, margin_y: f32) -> AnyElement {
     div()
         .w_full()
@@ -147,12 +148,30 @@ pub fn render_dashed_divider(color: u32, inset_x: f32, margin_y: f32) -> AnyElem
         .h(px(1.))
         .flex_shrink_0()
         .child(
-            div()
-                .w_full()
-                .h(px(1.))
-                .border_b_1()
-                .border_dashed()
-                .border_color(rgba(color)),
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let y = bounds.origin.y.as_f32();
+                    let start_x = bounds.origin.x.as_f32();
+                    let end_x = start_x + bounds.size.width.as_f32();
+                    let dash = 8.0_f32;
+                    let step = 13.0_f32;
+                    let mut x = start_x;
+                    while x < end_x {
+                        let w = dash.min(end_x - x);
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(x), px(y)),
+                                size: gpui_size(px(w), px(1.0)),
+                            },
+                            rgba(color),
+                        ));
+                        x += step;
+                    }
+                },
+            )
+            .w_full()
+            .h(px(1.)),
         )
         .into_any_element()
 }

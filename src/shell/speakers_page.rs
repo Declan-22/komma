@@ -97,7 +97,7 @@ pub fn render_speakers_page(
                 .flex_col()
                 .items_center()
                 .px(rem(32.))
-                .py(rem(32.))
+                .py(rem(28.))
                 .child(
                     div()
                         .w_full()
@@ -122,8 +122,9 @@ pub fn render_speakers_page(
                                 .child(
                                     div()
                                         .font_family(FONT_SERIF)
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_size(rem(26.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(rem(25.))
+                                        .line_height(rem(30.))
                                         .text_color(rgba(t.text_primary))
                                         .child("Speakers"),
                                 )

@@ -779,15 +779,24 @@ pub fn render_create_modal(
                                     )),
                             )
                             // Floating 10-color + 70-filled-icon picker (Icons only, no Emojis)
-                            .when(modal.picker_open, |el| {
-                                el.child(render_icon_color_popover(
-                                    &t_copy,
-                                    root.clone(),
-                                    modal,
-                                    sub_popover_focus,
-                                    fades,
-                                ))
-                            }),
+                            .when(
+                                modal.picker_open
+                                    || fades.get("cm-icon-pop").copied().unwrap_or(0.0) > 0.005,
+                                |el| {
+                                    let p = fades
+                                        .get("cm-icon-pop")
+                                        .copied()
+                                        .unwrap_or(if modal.picker_open { 1.0 } else { 0.0 });
+                                    el.child(render_icon_color_popover(
+                                        &t_copy,
+                                        root.clone(),
+                                        modal,
+                                        sub_popover_focus,
+                                        p,
+                                        fades,
+                                    ))
+                                },
+                            ),
                     )
                     // Description (Space & Folder only — omitted for Speakers)
                     .when(!is_speaker, |el| el.child(
@@ -982,17 +991,24 @@ pub fn render_create_modal(
                                                 .text_color(rgba(t.text_muted)),
                                         ),
                                 )
-                                .when(modal.space_dropdown_open, |wrap| {
-                                    wrap.child(render_space_dropdown(
-                                        &t_copy,
-                                        root.clone(),
-                                        spaces,
-                                        sp.id,
-                                        sub_popover_focus,
-                                        modal.popover_progress,
-                                        fades,
-                                    ))
-                                }),
+                                .when(
+                                    modal.space_dropdown_open
+                                        || fades.get("cm-space-dd").copied().unwrap_or(0.0) > 0.005,
+                                    |wrap| {
+                                        let p = fades.get("cm-space-dd").copied().unwrap_or(
+                                            if modal.space_dropdown_open { 1.0 } else { 0.0 },
+                                        );
+                                        wrap.child(render_space_dropdown(
+                                            &t_copy,
+                                            root.clone(),
+                                            spaces,
+                                            sp.id,
+                                            sub_popover_focus,
+                                            p,
+                                            fades,
+                                        ))
+                                    },
+                                ),
                         )
                     })
                     // Default template selector (Space & Folder — defaults to Enhanced)
@@ -1094,16 +1110,23 @@ pub fn render_create_modal(
                                                 .text_color(rgba(t.text_muted)),
                                         ),
                                 )
-                                .when(modal.template_dropdown_open, |wrap| {
-                                    wrap.child(render_template_dropdown(
-                                        &t_copy,
-                                        root.clone(),
-                                        &modal.default_template,
-                                        sub_popover_focus,
-                                        modal.popover_progress,
-                                        fades,
-                                    ))
-                                }),
+                                .when(
+                                    modal.template_dropdown_open
+                                        || fades.get("cm-tpl-dd").copied().unwrap_or(0.0) > 0.005,
+                                    |wrap| {
+                                        let p = fades.get("cm-tpl-dd").copied().unwrap_or(
+                                            if modal.template_dropdown_open { 1.0 } else { 0.0 },
+                                        );
+                                        wrap.child(render_template_dropdown(
+                                            &t_copy,
+                                            root.clone(),
+                                            &modal.default_template,
+                                            sub_popover_focus,
+                                            p,
+                                            fades,
+                                        ))
+                                    },
+                                ),
                         )
                     })
                     // Footer: Cancel + Create/Save
@@ -1240,6 +1263,7 @@ fn render_icon_color_popover(
     root: WeakEntity<RootView>,
     modal: &CreateModalState,
     focused_index: Option<usize>,
+    progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -1289,7 +1313,7 @@ fn render_icon_color_popover(
             .border_1()
             .border_color(rgba(t.border_color))
             .shadow(vec![t.shadow_lg()])
-            .opacity(modal.popover_progress.clamp(0.0, 1.0))
+            .opacity(progress.clamp(0.0, 1.0))
             .flex()
             .flex_col()
             .gap(rem(7.))

@@ -116,6 +116,13 @@ pub struct SpeakerPickerState {
     pub scroll_handle: ScrollHandle,
 }
 
+#[derive(Clone, Debug)]
+pub struct AtMenuState {
+    pub block_idx: usize,
+    pub at_col: usize,
+    pub selected: usize,
+}
+
 /// Shape a single line of text with GPUI's text system for pixel-accurate hit-testing
 /// (`closest_index_for_x`) — lifted directly from Peeklet's `shape_row`.
 pub fn shape_text_line(
@@ -460,7 +467,7 @@ impl NoteDoc {
             .collect()
     }
 
-    fn byte_index_at(s: &str, char_idx: usize) -> usize {
+    pub fn byte_index_at(s: &str, char_idx: usize) -> usize {
         s.char_indices()
             .nth(char_idx)
             .map(|(i, _)| i)
@@ -593,6 +600,48 @@ impl NoteDoc {
         }
     }
 
+    pub fn select_word_at(&mut self, idx: usize, col: usize) {
+        let Some(b) = self.blocks.get(idx) else {
+            return;
+        };
+        let chars: Vec<char> = b.text.chars().collect();
+        let len = chars.len();
+        if len == 0 {
+            self.anchor = None;
+            self.cursor_block = idx;
+            self.cursor_col = 0;
+            return;
+        }
+        let c = col.min(len.saturating_sub(1));
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let (start, end) = if is_word(chars[c]) {
+            let mut s = c;
+            while s > 0 && is_word(chars[s - 1]) {
+                s -= 1;
+            }
+            let mut e = c + 1;
+            while e < len && is_word(chars[e]) {
+                e += 1;
+            }
+            (s, e)
+        } else if chars[c].is_whitespace() {
+            let mut s = c;
+            while s > 0 && chars[s - 1].is_whitespace() {
+                s -= 1;
+            }
+            let mut e = c + 1;
+            while e < len && chars[e].is_whitespace() {
+                e += 1;
+            }
+            (s, e)
+        } else {
+            (c, c + 1)
+        };
+        self.anchor = Some((idx, start));
+        self.cursor_block = idx;
+        self.cursor_col = end;
+    }
+
     pub fn set_cursor(&mut self, idx: usize, col: usize, extend: bool) {
         if idx < self.blocks.len() {
             let clamped = col.min(self.blocks[idx].text.chars().count());
@@ -652,6 +701,23 @@ impl NoteDoc {
         let slice = b.text.get(s_byte..e_byte)?;
         let rest = slice.strip_prefix('/')?;
         if rest.contains(' ') {
+            return None;
+        }
+        Some(rest.to_string())
+    }
+
+    /// Returns the live query typed after `@` at `(block_idx, at_col)` up to the cursor,
+    /// or `None` if the cursor moved away or the `@` was deleted / turned into `@speaker[`.
+    pub fn at_query(&self, block_idx: usize, at_col: usize) -> Option<String> {
+        let b = self.blocks.get(block_idx)?;
+        if self.cursor_block != block_idx || self.cursor_col <= at_col {
+            return None;
+        }
+        let s_byte = Self::byte_index_at(&b.text, at_col);
+        let e_byte = Self::byte_index_at(&b.text, self.cursor_col);
+        let slice = b.text.get(s_byte..e_byte)?;
+        let rest = slice.strip_prefix('@')?;
+        if rest.starts_with("speaker[") || rest.len() > 48 {
             return None;
         }
         Some(rest.to_string())
@@ -1175,6 +1241,7 @@ pub fn render_block_editor(
     col_w_rem: f32,
     slash_menu: Option<&SlashMenuState>,
     speaker_picker: Option<&SpeakerPickerState>,
+    at_menu: Option<(&AtMenuState, &[crate::events::DateSuggestion], f32, f32)>,
     search_query: &str,
     trailing_event_block: Option<usize>,
     window: &Window,
@@ -1185,7 +1252,7 @@ pub fn render_block_editor(
         .max(BLOCK_EDITOR_MIN_VIEWPORT_REM);
     let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
 
-    let mut pinned_blocks: Vec<usize> = Vec::with_capacity(5);
+    let mut pinned_blocks: Vec<usize> = Vec::with_capacity(6);
     if is_editor_focused && doc.cursor_block < doc.blocks.len() {
         pinned_blocks.push(doc.cursor_block);
     }
@@ -1197,6 +1264,11 @@ pub fn render_block_editor(
     if let Some(sp) = speaker_picker {
         if sp.block_idx < doc.blocks.len() {
             pinned_blocks.push(sp.block_idx);
+        }
+    }
+    if let Some((am, _, _, _)) = at_menu {
+        if am.block_idx < doc.blocks.len() {
+            pinned_blocks.push(am.block_idx);
         }
     }
     if let Some(tb) = trailing_event_block {
@@ -1278,6 +1350,13 @@ pub fn render_block_editor(
                         checked: Some(true)
                     }
             );
+            let ghost_suffix: Option<&str> = at_menu
+                .filter(|(am, _, fade, _)| am.block_idx == idx && *fade > 0.05 && is_active)
+                .and_then(|(am, suggs, _, _)| {
+                    suggs
+                        .get(am.selected.min(suggs.len().saturating_sub(1)))
+                        .and_then(|s| s.ghost_suffix.as_deref())
+                });
             let text_inner = if !is_active && sel_cols.is_none() && has_speaker_chips(&block.text) {
                 render_text_with_speaker_chips(
                     idx,
@@ -1304,6 +1383,7 @@ pub fn render_block_editor(
                     false,
                     search_query,
                     speakers,
+                    ghost_suffix,
                     &t_copy,
                 )
             };
@@ -1348,7 +1428,7 @@ pub fn render_block_editor(
             let on_block_down = {
                 let root = root.clone();
                 move |ev: &gpui::MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
-                    let double_click = ev.click_count >= 2;
+                    let click_count = ev.click_count;
                     let shift = ev.modifiers.shift;
                     let click_x = ev.position.x.as_f32();
                     let click_y = ev.position.y.as_f32();
@@ -1357,7 +1437,7 @@ pub fn render_block_editor(
                             idx,
                             click_x,
                             click_y,
-                            double_click,
+                            click_count,
                             shift,
                             window,
                             cx,
@@ -1406,6 +1486,23 @@ pub fn render_block_editor(
                         &sp.scroll_handle,
                         speakers,
                         sp.selected.min(speakers.len() - 1),
+                    ))
+                })
+                .or_else(|| {
+                    let (am, suggs, fade, anim_h) = at_menu.filter(|(m, _, f, _)| {
+                        m.block_idx == idx && *f > 0.005
+                    })?;
+                    if suggs.is_empty() {
+                        return None;
+                    }
+                    Some(render_at_date_menu(
+                        &t_copy,
+                        root.clone(),
+                        suggs,
+                        am.selected.min(suggs.len() - 1),
+                        fade,
+                        anim_h,
+                        fades,
                     ))
                 });
 
@@ -1878,6 +1975,138 @@ fn render_slash_menu(
             })),
     )
     .with_priority(980)
+    .into_any_element()
+}
+
+/// Animated Notion-style `@` semantic date/time mention dropdown with smooth fade, slide,
+/// and height transitions as suggestions appear/change.
+fn render_at_date_menu(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    suggestions: &[crate::events::DateSuggestion],
+    selected: usize,
+    fade: f32,
+    animated_h: f32,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let p = {
+        let c = fade.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+    let target_h = PANEL_PADDING_Y * 2.0
+        + (suggestions.len() as f32) * ENTRY_HEIGHT
+        + (suggestions.len().saturating_sub(1) as f32) * 2.0
+        + 2.0;
+    let display_h = if animated_h > 4.0 {
+        animated_h
+    } else {
+        target_h
+    };
+
+    deferred(super::paint_in_layer(
+        div()
+            .id("at-date-menu")
+            .occlude()
+            .absolute()
+            .top(rem(28.0 - 5.0 * (1.0 - p)))
+            .left_0()
+            .w(rem(248.))
+            .h(rem(display_h))
+            .overflow_hidden()
+            .rounded(rem(10.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .shadow(vec![t.shadow_lg()])
+            .opacity(p)
+            .px(rem(PANEL_PADDING_X))
+            .py(rem(PANEL_PADDING_Y))
+            .flex()
+            .flex_col()
+            .gap(rem(2.))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside @date picker from dismissing it
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(suggestions.iter().enumerate().map(|(i, sugg)| {
+                let is_sel = i == selected;
+                let hov_key = format!("at-date-opt-{i}");
+                let hov = fades.get(&hov_key).copied().unwrap_or(0.0);
+                let root_h = root.clone();
+                let root_c = root.clone();
+                div()
+                    .id(format!("at-date-row-{i}"))
+                    .h(rem(ENTRY_HEIGHT))
+                    .flex_shrink_0()
+                    .px(rem(7.))
+                    .rounded(rem(8.))
+                    .cursor_pointer()
+                    .bg(rgba(if is_sel {
+                        t_copy.popup_item_active()
+                    } else {
+                        with_alpha(t_copy.popup_item_hover(), hov)
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(8.))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_h.update(cx, |r, cx| {
+                            r.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    })
+                    .on_clickable(move |_, _, cx| {
+                        let _ = root_c.update(cx, |r, cx| {
+                            r.commit_at_date_suggestion(i, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(7.))
+                            .child(
+                                svg()
+                                    .data(SlashCommand::Event.icon())
+                                    .w(rem(13.))
+                                    .h(rem(13.))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(if is_sel {
+                                        t_copy.text_primary
+                                    } else {
+                                        t_copy.text_muted
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .font_family(FONT_UI)
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(sugg.label.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(FONT_UI)
+                            .text_size(rem(11.5))
+                            .text_color(rgba(t_copy.text_muted))
+                            .child(sugg.sublabel.clone()),
+                    )
+            })),
+    ))
+    .with_priority(1065)
     .into_any_element()
 }
 
@@ -2401,6 +2630,7 @@ fn render_block_text(
     is_muted: bool,
     search_query: &str,
     speakers: &[SpeakerProfileRecord],
+    ghost_suffix: Option<&str>,
     t: &Theme,
 ) -> AnyElement {
     let (font_size_px, line_h_px, caret_h_px, weight) = match heading_level {
@@ -2438,13 +2668,24 @@ fn render_block_text(
         .min_h(line_h)
         // Normal block flow (not flex) so GPUI wraps long text cleanly across lines!
         .child({
+            let ghost_range: Option<std::ops::Range<usize>>;
             let display_text = if text.is_empty() && heading_level > 0 && caret_col.is_none() {
+                ghost_range = None;
                 if heading_level == 1 {
                     "Heading 1".to_string()
                 } else {
                     "Heading 2".to_string()
                 }
+            } else if let (Some(gs), Some(cb)) = (ghost_suffix.filter(|s| !s.is_empty()), caret_byte)
+            {
+                let mut combined = String::with_capacity(text_owned.len() + gs.len());
+                combined.push_str(&text_owned[..cb]);
+                combined.push_str(gs);
+                combined.push_str(&text_owned[cb..]);
+                ghost_range = Some(cb..(cb + gs.len()));
+                combined
             } else {
+                ghost_range = None;
                 text_owned.clone()
             };
 
@@ -2463,10 +2704,15 @@ fn render_block_text(
             };
             let has_spk = !spk_ranges.is_empty();
 
-            let text_content: AnyElement = if valid_sel.is_some() || has_bold || has_search || has_spk {
-                // Build sorted, non-overlapping highlight intervals combining bold + selection + find + speaker chips
+            let text_content: AnyElement = if valid_sel.is_some()
+                || has_bold
+                || has_search
+                || has_spk
+                || ghost_range.is_some()
+            {
+                // Build sorted, non-overlapping highlight intervals combining bold + selection + find + speaker chips + ghost
                 let mut bounds = Vec::with_capacity(
-                    bold_ranges.len() * 2 + search_ranges.len() * 2 + spk_ranges.len() * 2 + 2,
+                    bold_ranges.len() * 2 + search_ranges.len() * 2 + spk_ranges.len() * 2 + 4,
                 );
                 if has_bold {
                     for r in bold_ranges {
@@ -2496,6 +2742,10 @@ fn render_block_text(
                     bounds.push(s);
                     bounds.push(e);
                 }
+                if let Some(ref gr) = ghost_range {
+                    bounds.push(gr.start);
+                    bounds.push(gr.end);
+                }
                 bounds.sort_unstable();
                 bounds.dedup();
 
@@ -2505,16 +2755,28 @@ fn render_block_text(
                     if a >= b {
                         continue;
                     }
-                    let in_bold = has_bold && bold_ranges.iter().any(|r| r.start <= a && b <= r.end);
+                    let in_ghost = ghost_range
+                        .as_ref()
+                        .is_some_and(|gr| gr.start <= a && b <= gr.end);
+                    let in_bold = !in_ghost
+                        && has_bold
+                        && bold_ranges.iter().any(|r| r.start <= a && b <= r.end);
                     let in_sel = valid_sel.is_some_and(|(s, e)| s <= a && b <= e);
-                    let in_search =
-                        has_search && search_ranges.iter().any(|r| r.start <= a && b <= r.end);
-                    let spk_hit = spk_ranges
-                        .iter()
-                        .find(|(r, _)| r.start <= a && b <= r.end)
-                        .map(|(_, name)| name.as_str());
-                    if in_bold || in_sel || in_search || spk_hit.is_some() {
-                        let (spk_fg, spk_bg) = if let Some(name) = spk_hit {
+                    let in_search = !in_ghost
+                        && has_search
+                        && search_ranges.iter().any(|r| r.start <= a && b <= r.end);
+                    let spk_hit = if in_ghost {
+                        None
+                    } else {
+                        spk_ranges
+                            .iter()
+                            .find(|(r, _)| r.start <= a && b <= r.end)
+                            .map(|(_, name)| name.as_str())
+                    };
+                    if in_ghost || in_bold || in_sel || in_search || spk_hit.is_some() {
+                        let (spk_fg, spk_bg) = if in_ghost {
+                            (Some(rgba(with_alpha(t.text_muted, 0.42)).into()), None)
+                        } else if let Some(name) = spk_hit {
                             if let Some(sp) = speakers
                                 .iter()
                                 .find(|s| s.name.eq_ignore_ascii_case(name))
@@ -3058,6 +3320,7 @@ pub fn render_enhanced_view(
                                 is_ai_muted,
                                 search_query,
                                 speakers,
+                                None,
                                 &t_copy,
                             )
                         }
@@ -3097,6 +3360,7 @@ pub fn render_enhanced_view(
                             is_ai_muted,
                             search_query,
                             speakers,
+                            None,
                             &t_copy,
                         )
                     };
@@ -3137,10 +3401,18 @@ pub fn render_enhanced_view(
                                         cx: &mut gpui::App| {
                         let x = ev.position.x.as_f32();
                         let y = ev.position.y.as_f32();
-                        let dbl = ev.click_count >= 2;
+                        let click_count = ev.click_count;
                         let shift = ev.modifiers.shift;
                         let _ = root_down.update(cx, |r, cx| {
-                            r.begin_enhanced_block_select(idx, x, y, dbl, shift, window, cx);
+                            r.begin_enhanced_block_select(
+                                idx,
+                                x,
+                                y,
+                                click_count,
+                                shift,
+                                window,
+                                cx,
+                            );
                         });
                         cx.stop_propagation();
                     };
@@ -3587,30 +3859,41 @@ fn render_event_chip(
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let today = chrono::Local::now().date_naive();
-    let label = match schedule {
-        Some(s) => format!("@{}", s.format_chip(today)),
-        None => "@date".to_string(),
+    let date_text = match schedule {
+        Some(s) => s.format_chip(today),
+        None => "date".to_string(),
     };
     let chip_key = format!(
         "evt-chip-{}-{block_idx}",
         if is_enhanced { "enh" } else { "raw" }
     );
+    let spawn_key = format!("evt-chip-spawn-{block_idx}");
+    let spawn_raw = fades.get(&spawn_key).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    let spawn_p = spawn_raw * spawn_raw * (3.0 - 2.0 * spawn_raw);
     let hov = fades.get(&chip_key).copied().unwrap_or(0.0);
     let bg = if is_selected {
         t.selection
     } else {
         with_alpha(t.bg_hover, hov)
     };
-    let fg = if is_selected {
+    let at_fg = if is_selected {
         t.text_primary
     } else {
-        lerp_rgb(t.text_muted, t.text_secondary, hov)
+        t.text_muted
+    };
+    let date_fg = if is_selected {
+        t.text_primary
+    } else {
+        lerp_rgb(t.text_secondary, t.text_primary, hov * 0.35)
     };
     let root_h = root.clone();
     let key_h = chip_key.clone();
 
     div()
         .id(chip_key)
+        .relative()
+        .left(px(-4.0 * (1.0 - spawn_p)))
+        .opacity(spawn_p)
         .px(rem(4.))
         .rounded(rem(5.))
         .bg(rgba(bg))
@@ -3635,8 +3918,17 @@ fn render_event_chip(
                 .text_size(rem(14.5))
                 .line_height(rem(22.))
                 .whitespace_nowrap()
-                .text_color(rgba(fg))
-                .child(label),
+                .text_color(rgba(at_fg))
+                .child("@"),
+        )
+        .child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(rem(14.5))
+                .line_height(rem(22.))
+                .whitespace_nowrap()
+                .text_color(rgba(date_fg))
+                .child(date_text),
         )
         .into_any_element()
 }

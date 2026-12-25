@@ -194,6 +194,32 @@ pub fn render_settings_modal(
     let motion_sys_hov = fades.get("settings-motion-hov-system").copied().unwrap_or(0.0);
     let motion_on_hov = fades.get("settings-motion-hov-on").copied().unwrap_or(0.0);
     let motion_off_hov = fades.get("settings-motion-hov-off").copied().unwrap_or(0.0);
+    let motion_target_pos = match reduce_motion_mode {
+        ReduceMotionMode::System => 0.0_f32,
+        ReduceMotionMode::On => 1.0_f32,
+        ReduceMotionMode::Off => 2.0_f32,
+    };
+    let motion_pos = fades
+        .get("settings-motion-pos")
+        .copied()
+        .unwrap_or(motion_target_pos)
+        .clamp(0.0, 2.0);
+    let w_motion_sys = 54.0_f32;
+    let w_motion_on = 34.0_f32;
+    let w_motion_off = 36.0_f32;
+    let (motion_ind_left, motion_ind_w) = if motion_pos <= 1.0 {
+        let k = smooth(motion_pos);
+        (
+            w_motion_sys * k,
+            w_motion_sys + (w_motion_on - w_motion_sys) * k,
+        )
+    } else {
+        let k = smooth(motion_pos - 1.0);
+        (
+            w_motion_sys + w_motion_on * k,
+            w_motion_on + (w_motion_off - w_motion_on) * k,
+        )
+    };
 
     let root_bg = root.clone();
     let root_light = root.clone();
@@ -257,7 +283,7 @@ pub fn render_settings_modal(
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .overflow_hidden()
-                    .rounded(rem(20.))
+                    .rounded(rem(18.))
                     .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_color))
@@ -299,22 +325,21 @@ pub fn render_settings_modal(
                                     .flex_col()
                                     .gap(rem(2.))
                             })
-                            .rounded(rem(16.))
+                            .rounded(rem(14.))
                             .bg(rgba(t.bg_sunken))
                             .border_1()
                             .border_color(rgba(t.border_subtle))
-                            .p(rem(4.))
+                            .p(rem(5.))
                             .child(
                                 div()
                                     .id("settings-nav-appearance")
                                     .h(rem(26.))
                                     .px(rem(6.))
-                                    .rounded(rem(12.))
-                                    .bg(rgba(if is_app {
-                                        t.bg_active
-                                    } else {
-                                        with_alpha(t.bg_active, app_hov * 0.65)
-                                    }))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(with_alpha(
+                                        t.bg_active,
+                                        if is_app { 1.0 } else { app_hov },
+                                    )))
                                     .when(
                                         focused_control
                                             == Some(SettingsModalControl::NavAppearance),
@@ -345,22 +370,14 @@ pub fn render_settings_modal(
                                             .w(rem(15.))
                                             .h(rem(15.))
                                             .flex_shrink_0()
-                                            .text_color(rgba(if is_app {
-                                                t.text_primary
-                                            } else {
-                                                t.text_muted
-                                            })),
+                                            .text_color(rgba(t.text_secondary)),
                                     )
                                     .child(
                                         div()
                                             .font_family(FONT_UI)
                                             .font_weight(FontWeight::NORMAL)
                                             .text_size(rem(13.))
-                                            .text_color(rgba(if is_app {
-                                                t.text_primary
-                                            } else {
-                                                t.text_secondary
-                                            }))
+                                            .text_color(rgba(t.text_secondary))
                                             .child("Appearance"),
                                     ),
                             )
@@ -369,12 +386,11 @@ pub fn render_settings_modal(
                                     .id("settings-nav-dictionary")
                                     .h(rem(26.))
                                     .px(rem(6.))
-                                    .rounded(rem(12.))
-                                    .bg(rgba(if is_dict {
-                                        t.bg_active
-                                    } else {
-                                        with_alpha(t.bg_active, dict_hov * 0.65)
-                                    }))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(with_alpha(
+                                        t.bg_active,
+                                        if is_dict { 1.0 } else { dict_hov },
+                                    )))
                                     .when(
                                         focused_control
                                             == Some(SettingsModalControl::NavDictionary),
@@ -405,22 +421,14 @@ pub fn render_settings_modal(
                                             .w(rem(15.))
                                             .h(rem(15.))
                                             .flex_shrink_0()
-                                            .text_color(rgba(if is_dict {
-                                                t.text_primary
-                                            } else {
-                                                t.text_muted
-                                            })),
+                                            .text_color(rgba(t.text_secondary)),
                                     )
                                     .child(
                                         div()
                                             .font_family(FONT_UI)
                                             .font_weight(FontWeight::NORMAL)
                                             .text_size(rem(13.))
-                                            .text_color(rgba(if is_dict {
-                                                t.text_primary
-                                            } else {
-                                                t.text_secondary
-                                            }))
+                                            .text_color(rgba(t.text_secondary))
                                             .child("Dictionary"),
                                     ),
                             )
@@ -1410,8 +1418,8 @@ pub fn render_settings_modal(
                                             )
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .h(rem(28.))
-                                                    .p(rem(2.))
                                                     .rounded(rem(9.))
                                                     .bg(rgba(t.bg_canvas))
                                                     .border_1()
@@ -1420,13 +1428,25 @@ pub fn render_settings_modal(
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap(rem(2.))
+                                                    // Sliding active pill highlight (matches Theme toggle)
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .left(rem(motion_ind_left))
+                                                            .w(rem(motion_ind_w))
+                                                            .rounded(rem(8.))
+                                                            .bg(rgba(t.bg_elevated))
+                                                            .shadow(vec![t.shadow_sm()]),
+                                                    )
                                                     .children(
                                                         [
                                                             (
                                                                 "settings-motion-system",
                                                                 "settings-motion-hov-system",
                                                                 "System",
+                                                                w_motion_sys,
                                                                 ReduceMotionMode::System,
                                                                 SettingsModalControl::ReduceMotionSystem,
                                                                 motion_sys_hov,
@@ -1437,6 +1457,7 @@ pub fn render_settings_modal(
                                                                 "settings-motion-on",
                                                                 "settings-motion-hov-on",
                                                                 "On",
+                                                                w_motion_on,
                                                                 ReduceMotionMode::On,
                                                                 SettingsModalControl::ReduceMotionOn,
                                                                 motion_on_hov,
@@ -1447,6 +1468,7 @@ pub fn render_settings_modal(
                                                                 "settings-motion-off",
                                                                 "settings-motion-hov-off",
                                                                 "Off",
+                                                                w_motion_off,
                                                                 ReduceMotionMode::Off,
                                                                 SettingsModalControl::ReduceMotionOff,
                                                                 motion_off_hov,
@@ -1460,6 +1482,7 @@ pub fn render_settings_modal(
                                                                 id,
                                                                 hov_key,
                                                                 label,
+                                                                seg_w,
                                                                 opt_mode,
                                                                 ctrl,
                                                                 hov,
@@ -1472,20 +1495,10 @@ pub fn render_settings_modal(
                                                                     focused_control == Some(ctrl);
                                                                 div()
                                                                     .id(id)
+                                                                    .relative()
+                                                                    .w(rem(seg_w))
                                                                     .h_full()
-                                                                    .px(rem(9.))
-                                                                    .rounded(rem(7.))
-                                                                    .bg(rgba(if selected {
-                                                                        t.bg_elevated
-                                                                    } else {
-                                                                        with_alpha(
-                                                                            t.bg_hover,
-                                                                            hov * 0.7,
-                                                                        )
-                                                                    }))
-                                                                    .when(selected, |el| {
-                                                                        el.shadow(vec![t.shadow_sm()])
-                                                                    })
+                                                                    .rounded(rem(8.))
                                                                     .when(is_focused, |el| {
                                                                         el.border(px(1.5))
                                                                             .border_color(rgba(
@@ -1497,17 +1510,13 @@ pub fn render_settings_modal(
                                                                     .justify_center()
                                                                     .cursor_pointer()
                                                                     .font_family(FONT_UI)
-                                                                    .font_weight(if selected {
-                                                                        FontWeight::MEDIUM
-                                                                    } else {
-                                                                        FontWeight::NORMAL
-                                                                    })
-                                                                    .text_size(rem(12.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(rem(12.5))
                                                                     .text_color(rgba(if selected {
-                                                                        t.text_primary
+                                                                        t.text_secondary
                                                                     } else {
                                                                         lerp_rgb(
-                                                                            t.text_muted,
+                                                                            t.text_faint,
                                                                             t.text_secondary,
                                                                             hov,
                                                                         )

@@ -36,10 +36,10 @@ use super::overlay_manager::{
     create_modal_focus_ring, event_popover_focus_ring, settings_modal_focus_ring,
 };
 use super::note_editor::{
-    ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState, SpeakerPickerState,
-    col_for_pos_in_block, col_for_pos_in_speaker_chip_block, estimate_block_editor_offset_rem,
-    find_first_note_search_match, has_speaker_chips, render_block_editor, render_enhanced_view,
-    shape_text_line,
+    AtMenuState, ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState,
+    SpeakerPickerState, col_for_pos_in_block, col_for_pos_in_speaker_chip_block,
+    estimate_block_editor_offset_rem, find_first_note_search_match, has_speaker_chips,
+    render_block_editor, render_enhanced_view, shape_text_line,
 };
 use super::pages::{
     CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
@@ -531,7 +531,9 @@ pub struct RootView {
     delete_modal: Option<DeleteConfirmModalState>,
     speaker_merge_modal: Option<SpeakerMergeModalState>,
     sidebar_item_menu: Option<SidebarItemMenu>,
+    last_sidebar_item_menu: Option<SidebarItemMenu>,
     sidebar_item_menu_progress: f32,
+    last_tab_context_menu: Option<(i64, f32, f32)>,
 
     // Peeklet-identical delayed + fade-in tooltip state
     toolbar_tooltip_hover: Option<String>,
@@ -550,6 +552,8 @@ pub struct RootView {
     note_selecting: bool,
     slash_menu: Option<SlashMenuState>,
     speaker_picker: Option<SpeakerPickerState>,
+    at_menu: Option<AtMenuState>,
+    last_at_menu: Option<(AtMenuState, Vec<crate::events::DateSuggestion>)>,
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     title_cursor: usize,
     title_anchor: Option<usize>,
@@ -889,7 +893,9 @@ impl RootView {
             tray_command_task: None,
             untouched_new_meeting_id: None,
             sidebar_item_menu: None,
+            last_sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
+            last_tab_context_menu: None,
             toolbar_tooltip_hover: None,
             toolbar_tooltip_display: None,
             toolbar_tooltip_visible: None,
@@ -904,6 +910,8 @@ impl RootView {
             note_selecting: false,
             slash_menu: None,
             speaker_picker: None,
+            at_menu: None,
+            last_at_menu: None,
             block_text_bounds: Rc::new(RefCell::new(HashMap::new())),
             title_cursor: 0,
             title_anchor: None,
@@ -1117,9 +1125,21 @@ impl RootView {
     }
 
     pub fn set_reduce_motion_mode(&mut self, mode: ReduceMotionMode, cx: &mut Context<Self>) {
+        let prev = self.reduce_motion_mode;
         let was_reduced = self.reduced_motion_enabled();
         self.reduce_motion_mode = mode;
         self.store.set("ui.reduce_motion", mode.as_str());
+        let to_pos = |m: ReduceMotionMode| match m {
+            ReduceMotionMode::System => 0.0_f32,
+            ReduceMotionMode::On => 1.0_f32,
+            ReduceMotionMode::Off => 2.0_f32,
+        };
+        if prev != mode {
+            self.fades
+                .entry("settings-motion-pos".to_string())
+                .or_insert(to_pos(prev));
+            self.animate_fade("settings-motion-pos", to_pos(mode), cx);
+        }
         if !was_reduced && self.reduced_motion_enabled() {
             self.snap_active_animations_for_reduced_motion(cx);
         } else {
@@ -4004,12 +4024,68 @@ impl RootView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn commit_at_date_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(am) = self.at_menu.take() else {
+            return;
+        };
+        let Some(query) = self.note_doc.at_query(am.block_idx, am.at_col) else {
+            cx.notify();
+            return;
+        };
+        let today = chrono::Local::now().date_naive();
+        let suggs = crate::events::parse_at_date_suggestions(&query, today);
+        let Some(chosen) = suggs.get(index).or_else(|| suggs.first()).cloned() else {
+            cx.notify();
+            return;
+        };
+
+        let prev = self.note_doc.to_markdown();
+        if let Some(b) = self.note_doc.blocks.get_mut(am.block_idx) {
+            let s_byte = NoteDoc::byte_index_at(&b.text, am.at_col);
+            let e_byte = NoteDoc::byte_index_at(&b.text, self.note_doc.cursor_col);
+            let before = b.text[..s_byte].trim_end().to_string();
+            let after = b.text[e_byte..].trim_start().to_string();
+            let checked = match b.kind {
+                super::note_editor::BlockKind::Checklist { checked } => Some(checked),
+                super::note_editor::BlockKind::Event { checked } => checked,
+                _ => None,
+            };
+            b.kind = super::note_editor::BlockKind::Event { checked };
+            b.text = before;
+            if !after.is_empty() {
+                if b.trailing_text.is_empty() {
+                    b.trailing_text = after;
+                } else {
+                    b.trailing_text = format!("{after} {}", b.trailing_text);
+                }
+            }
+            b.schedule = Some(chosen.schedule);
+            self.note_doc.cursor_block = am.block_idx;
+            self.note_doc.cursor_col = b.text.chars().count();
+            self.note_doc.anchor = None;
+        }
+        // Enter trailing-text stage right after the newly spawned `@date` chip
+        self.event_edit_block = Some(am.block_idx);
+        self.event_edit_stage = 2;
+        self.invalidate_note_block_height(am.block_idx);
+        // Trigger smooth fade + slide spawn animation on the new event chip
+        let spawn_key = format!("evt-chip-spawn-{}", am.block_idx);
+        self.fades.insert(spawn_key.clone(), 0.0);
+        self.animate_fade(&spawn_key, 1.0, cx);
+        self.push_undo(prev);
+        self.redo_stack.clear();
+        self.save_active_notes(cx);
+        self.mark_home_events_dirty();
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
     pub fn begin_note_block_select(
         &mut self,
         idx: usize,
         click_x: f32,
         click_y: f32,
-        double_click: bool,
+        click_count: usize,
         shift: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4026,10 +4102,11 @@ impl RootView {
         self.folder_picker_open = false;
         self.remove_overlay(OverlayKind::FolderPicker);
         self.slash_menu = None;
+        self.at_menu = None;
         self.close_speaker_picker();
         self.close_menu(cx);
         self.focus_target = FocusTarget::Notes;
-        if double_click {
+        if click_count >= 3 {
             self.note_doc.select_block(idx);
             self.note_selecting = false;
         } else {
@@ -4064,8 +4141,13 @@ impl RootView {
             } else {
                 0
             };
-            self.note_doc.set_cursor(idx, col, shift);
-            self.note_selecting = true;
+            if click_count == 2 {
+                self.note_doc.select_word_at(idx, col);
+                self.note_selecting = false;
+            } else {
+                self.note_doc.set_cursor(idx, col, shift);
+                self.note_selecting = true;
+            }
         }
         self.reset_caret_blink();
         cx.notify();
@@ -6263,7 +6345,7 @@ impl RootView {
         idx: usize,
         click_x: f32,
         click_y: f32,
-        double_click: bool,
+        click_count: usize,
         shift: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -6278,7 +6360,7 @@ impl RootView {
         self.remove_overlay(OverlayKind::FolderPicker);
         self.close_menu(cx);
         self.focus_target = FocusTarget::Notes;
-        if double_click {
+        if click_count >= 3 {
             self.enhanced_doc.select_block(idx);
             self.enhanced_selecting = false;
         } else {
@@ -6300,8 +6382,13 @@ impl RootView {
             } else {
                 0
             };
-            self.enhanced_doc.set_cursor(idx, col, shift);
-            self.enhanced_selecting = true;
+            if click_count == 2 {
+                self.enhanced_doc.select_word_at(idx, col);
+                self.enhanced_selecting = false;
+            } else {
+                self.enhanced_doc.set_cursor(idx, col, shift);
+                self.enhanced_selecting = true;
+            }
         }
         cx.notify();
     }
@@ -9828,10 +9915,68 @@ impl RootView {
                     }
                 }
 
+                if let Some(am) = self.at_menu.clone() {
+                    if let Some(q) = self.note_doc.at_query(am.block_idx, am.at_col) {
+                        let today = chrono::Local::now().date_naive();
+                        let suggs = crate::events::parse_at_date_suggestions(&q, today);
+                        if !suggs.is_empty() {
+                            match key {
+                                "escape" => {
+                                    self.at_menu = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                "up" => {
+                                    if let Some(m) = self.at_menu.as_mut() {
+                                        m.selected = if m.selected == 0 {
+                                            suggs.len() - 1
+                                        } else {
+                                            m.selected - 1
+                                        };
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                "down" => {
+                                    if let Some(m) = self.at_menu.as_mut() {
+                                        m.selected = (m.selected + 1) % suggs.len();
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                "enter" | "tab" => {
+                                    let idx = am.selected.min(suggs.len() - 1);
+                                    self.commit_at_date_suggestion(idx, cx);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        } else if key == "escape" {
+                            self.at_menu = None;
+                            cx.notify();
+                            return;
+                        }
+                    } else {
+                        self.at_menu = None;
+                    }
+                }
+
                 let extend = mods.shift;
                 let typed_slash = key_char == Some("/");
+                let typed_at = key_char == Some("@");
                 let col_before = self.note_doc.cursor_col;
                 let block_before = self.note_doc.cursor_block;
+                let prev_char_before_at = self
+                    .note_doc
+                    .blocks
+                    .get(block_before)
+                    .and_then(|b| {
+                        if col_before == 0 {
+                            None
+                        } else {
+                            b.text.chars().nth(col_before - 1)
+                        }
+                    });
 
                 // Inline Event block flow:
                 // - Stage 0 (before `@date`): typing edits event title; 1st Enter / Tab opens date popover
@@ -9920,12 +10065,24 @@ impl RootView {
                 );
                 if clear_slash_menu {
                     self.slash_menu = None;
+                    self.at_menu = None;
                 }
 
                 if typed_slash && changed {
+                    self.at_menu = None;
                     self.slash_menu = Some(SlashMenuState {
                         block_idx: block_before,
                         slash_col: col_before,
+                        selected: 0,
+                    });
+                } else if typed_at
+                    && changed
+                    && prev_char_before_at.is_none_or(|c| c.is_whitespace())
+                {
+                    self.slash_menu = None;
+                    self.at_menu = Some(AtMenuState {
+                        block_idx: block_before,
+                        at_col: col_before,
                         selected: 0,
                     });
                 } else if let Some(sm) = self.slash_menu.as_mut() {
@@ -9939,6 +10096,32 @@ impl RootView {
                             }
                         }
                         None => self.slash_menu = None,
+                    }
+                } else if let Some(am) = self.at_menu.clone() {
+                    // Auto-convert `->` typed inside `@...` into a crisp `→` range arrow!
+                    if key_char == Some(">") {
+                        if let Some(b) = self.note_doc.blocks.get_mut(am.block_idx) {
+                            let cur_b = NoteDoc::byte_index_at(&b.text, self.note_doc.cursor_col);
+                            if cur_b >= 2 && b.text.get(cur_b - 2..cur_b) == Some("->") {
+                                b.text.replace_range(cur_b - 2..cur_b, "→");
+                                self.note_doc.cursor_col =
+                                    self.note_doc.cursor_col.saturating_sub(1);
+                            }
+                        }
+                    }
+                    match self.note_doc.at_query(am.block_idx, am.at_col) {
+                        Some(q) => {
+                            let today = chrono::Local::now().date_naive();
+                            let suggs = crate::events::parse_at_date_suggestions(&q, today);
+                            if let Some(m) = self.at_menu.as_mut() {
+                                if !suggs.is_empty() {
+                                    m.selected = m.selected.min(suggs.len() - 1);
+                                } else {
+                                    m.selected = 0;
+                                }
+                            }
+                        }
+                        None => self.at_menu = None,
                     }
                 }
 
@@ -10927,9 +11110,53 @@ impl RootView {
                                             this.remove_overlay(OverlayKind::FolderPicker);
                                             this.close_menu(cx);
                                             this.focus_target = FocusTarget::Title;
-                                            if ev.click_count >= 2 {
+                                            if ev.click_count >= 3 {
                                                 this.title_anchor = Some(0);
                                                 this.title_cursor = title_for_down.chars().count();
+                                                this.title_selecting = false;
+                                            } else if ev.click_count == 2 {
+                                                let col = this.title_col_for_x(
+                                                    &title_for_down,
+                                                    ev.position.x.as_f32(),
+                                                    window,
+                                                );
+                                                let chars: Vec<char> =
+                                                    title_for_down.chars().collect();
+                                                let len = chars.len();
+                                                if len == 0 {
+                                                    this.title_anchor = None;
+                                                    this.title_cursor = 0;
+                                                } else {
+                                                    let c = col.min(len - 1);
+                                                    let is_word =
+                                                        |ch: char| ch.is_alphanumeric() || ch == '_';
+                                                    let (s, e) = if is_word(chars[c]) {
+                                                        let mut s = c;
+                                                        while s > 0 && is_word(chars[s - 1]) {
+                                                            s -= 1;
+                                                        }
+                                                        let mut e = c + 1;
+                                                        while e < len && is_word(chars[e]) {
+                                                            e += 1;
+                                                        }
+                                                        (s, e)
+                                                    } else if chars[c].is_whitespace() {
+                                                        let mut s = c;
+                                                        while s > 0 && chars[s - 1].is_whitespace()
+                                                        {
+                                                            s -= 1;
+                                                        }
+                                                        let mut e = c + 1;
+                                                        while e < len && chars[e].is_whitespace() {
+                                                            e += 1;
+                                                        }
+                                                        (s, e)
+                                                    } else {
+                                                        (c, c + 1)
+                                                    };
+                                                    this.title_anchor = Some(s);
+                                                    this.title_cursor = e;
+                                                }
                                                 this.title_selecting = false;
                                             } else {
                                                 let col = this.title_col_for_x(
@@ -11189,6 +11416,15 @@ impl RootView {
                                                 self.last_note_col_width.set(self.note_col_width);
                                                 self.invalidate_note_block_layout();
                                             }
+                                            let at_menu_fade = self.fade("at-menu-fade");
+                                            let at_menu_h = self.fade("at-menu-h");
+                                            let at_menu_arg = self
+                                                .last_at_menu
+                                                .as_ref()
+                                                .filter(|_| at_menu_fade > 0.005)
+                                                .map(|(am, suggs)| {
+                                                    (am, suggs.as_slice(), at_menu_fade, at_menu_h)
+                                                });
                                             render_block_editor(
                                                 t,
                                                 root.clone(),
@@ -11203,6 +11439,7 @@ impl RootView {
                                                 self.note_col_width,
                                                 self.slash_menu.as_ref(),
                                                 self.speaker_picker.as_ref(),
+                                                at_menu_arg,
                                                 &self.transcript_search_query,
                                                 (self.event_edit_stage == 2)
                                                     .then_some(self.event_edit_block)
@@ -11897,7 +12134,8 @@ impl Render for RootView {
         }
         let icon_picker_progress = self.fade("col-icon-picker");
 
-        // Smooth fade-in / fade-out for Folder picker modal & Recording settings modal
+        // Smooth fade-in / fade-out for Folder picker modal, Create/Rename modal popovers,
+        // Sidebar item menu, and Tab context menu
         let fp_target = if self.folder_picker_open { 1.0 } else { 0.0 };
         let cur_fp_target = self
             .fade_targets
@@ -11906,6 +12144,113 @@ impl Render for RootView {
             .unwrap_or_else(|| self.fade("folder-picker-fade"));
         if (cur_fp_target - fp_target).abs() > 0.001 {
             self.animate_fade("folder-picker-fade", fp_target, cx);
+        }
+
+        let (cm_icon_open, cm_space_open, cm_tpl_open) = self
+            .create_modal
+            .as_ref()
+            .map(|m| (m.picker_open, m.space_dropdown_open, m.template_dropdown_open))
+            .unwrap_or((false, false, false));
+        for (key, open) in [
+            ("cm-icon-pop", cm_icon_open),
+            ("cm-space-dd", cm_space_open),
+            ("cm-tpl-dd", cm_tpl_open),
+        ] {
+            let target = if open { 1.0 } else { 0.0 };
+            let cur = self
+                .fade_targets
+                .get(key)
+                .copied()
+                .unwrap_or_else(|| self.fade(key));
+            if (cur - target).abs() > 0.001 {
+                self.animate_fade(key, target, cx);
+            }
+        }
+
+        if let Some(m) = self.sidebar_item_menu {
+            self.last_sidebar_item_menu = Some(m);
+        }
+        let sb_menu_target = if self.sidebar_item_menu.is_some() { 1.0 } else { 0.0 };
+        let cur_sb_menu = self
+            .fade_targets
+            .get("sb-item-menu-fade")
+            .copied()
+            .unwrap_or_else(|| self.fade("sb-item-menu-fade"));
+        if (cur_sb_menu - sb_menu_target).abs() > 0.001 {
+            self.animate_fade("sb-item-menu-fade", sb_menu_target, cx);
+        }
+        let sb_menu_fade = self.fade("sb-item-menu-fade");
+        if sb_menu_target == 0.0 && sb_menu_fade <= 0.005 {
+            self.last_sidebar_item_menu = None;
+        }
+
+        if let Some(m) = self.tab_context_menu {
+            self.last_tab_context_menu = Some(m);
+        }
+        let tab_ctx_target = if self.tab_context_menu.is_some() { 1.0 } else { 0.0 };
+        let cur_tab_ctx = self
+            .fade_targets
+            .get("tab-ctx-menu-fade")
+            .copied()
+            .unwrap_or_else(|| self.fade("tab-ctx-menu-fade"));
+        if (cur_tab_ctx - tab_ctx_target).abs() > 0.001 {
+            self.animate_fade("tab-ctx-menu-fade", tab_ctx_target, cx);
+        }
+        let tab_ctx_fade = self.fade("tab-ctx-menu-fade");
+        if tab_ctx_target == 0.0 && tab_ctx_fade <= 0.005 {
+            self.last_tab_context_menu = None;
+        }
+
+        // Smooth fade + slide + dynamic height glide for the Notion-style `@` date mention dropdown
+        let active_at_suggs: Option<(AtMenuState, Vec<crate::events::DateSuggestion>)> =
+            if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes {
+                self.at_menu.clone().and_then(|am| {
+                    let q = self.note_doc.at_query(am.block_idx, am.at_col)?;
+                    let today = chrono::Local::now().date_naive();
+                    let suggs = crate::events::parse_at_date_suggestions(&q, today);
+                    if suggs.is_empty() {
+                        None
+                    } else {
+                        Some((am, suggs))
+                    }
+                })
+            } else {
+                None
+            };
+        let at_menu_open_now = active_at_suggs.is_some();
+        if let Some((am, suggs)) = active_at_suggs {
+            let count = suggs.len();
+            let target_h = super::dropdown::PANEL_PADDING_Y * 2.0
+                + (count as f32) * super::dropdown::ENTRY_HEIGHT
+                + (count.saturating_sub(1) as f32) * 2.0
+                + 2.0;
+            if !self.fades.contains_key("at-menu-h")
+                || self.fade("at-menu-fade") <= 0.01
+            {
+                self.fades.insert("at-menu-h".to_string(), target_h);
+            } else {
+                let cur_h_t = self
+                    .fade_targets
+                    .get("at-menu-h")
+                    .copied()
+                    .unwrap_or_else(|| self.fade("at-menu-h"));
+                if (cur_h_t - target_h).abs() > 0.5 {
+                    self.animate_fade("at-menu-h", target_h, cx);
+                }
+            }
+            self.last_at_menu = Some((am, suggs));
+        }
+        let at_fade_target = if at_menu_open_now { 1.0 } else { 0.0 };
+        let cur_at_fade = self
+            .fade_targets
+            .get("at-menu-fade")
+            .copied()
+            .unwrap_or_else(|| self.fade("at-menu-fade"));
+        if (cur_at_fade - at_fade_target).abs() > 0.001 {
+            self.animate_fade("at-menu-fade", at_fade_target, cx);
+        }
+        if at_fade_target == 0.0 && self.fade("at-menu-fade") <= 0.005 {
+            self.last_at_menu = None;
         }
 
         let target_rem = px(16.0 * self.ui_scale);
@@ -12295,8 +12640,11 @@ impl Render for RootView {
             }
         };
 
-        // Tab right-click context menu (Peeklet's `context_menu.rs`)
-        let tab_ctx_overlay = self.tab_context_menu.map(|(tab_id, x, y)| {
+        // Tab right-click context menu (Peeklet's `context_menu.rs`, with smooth fade-out)
+        let active_tab_ctx = self
+            .tab_context_menu
+            .or_else(|| (tab_ctx_fade > 0.005).then_some(self.last_tab_context_menu).flatten());
+        let tab_ctx_overlay = active_tab_ctx.map(|(tab_id, x, y)| {
             let is_pinned = self
                 .tabs
                 .iter()
@@ -12371,7 +12719,7 @@ impl Render for RootView {
                 x,
                 y,
                 176.0,
-                self.tab_context_menu_progress,
+                tab_ctx_fade,
                 entries,
                 self.overlays
                     .visual_focus_index_of(OverlayKind::TabContextMenu),
@@ -12636,19 +12984,26 @@ impl Render for RootView {
             })
             // Peeklet's `context_menu.rs` tab right-click menu
             .children(tab_ctx_overlay)
-            // Sidebar Space / Folder `...` & right-click dropdown menu
-            .when_some(self.sidebar_item_menu, |el, menu| {
-                el.child(render_sidebar_item_menu(
-                    &t,
-                    root.clone(),
-                    menu,
-                    self.sidebar_item_menu_progress,
-                    self.overlays
-                        .visual_focus_index_of(OverlayKind::SidebarItemMenu),
-                    &self.fades,
-                    window,
-                ))
-            })
+            // Sidebar Space / Folder `...` & right-click dropdown menu (with smooth fade-out)
+            .when_some(
+                self.sidebar_item_menu.or_else(|| {
+                    (sb_menu_fade > 0.005)
+                        .then_some(self.last_sidebar_item_menu)
+                        .flatten()
+                }),
+                |el, menu| {
+                    el.child(render_sidebar_item_menu(
+                        &t,
+                        root.clone(),
+                        menu,
+                        sb_menu_fade,
+                        self.overlays
+                            .visual_focus_index_of(OverlayKind::SidebarItemMenu),
+                        &self.fades,
+                        window,
+                    ))
+                },
+            )
             // Centered fade-in Create / Rename Space & Folder modal
             .when_some(self.create_modal.as_ref(), |el, modal| {
                 let sub_popover_focus = if modal.picker_open {

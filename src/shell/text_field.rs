@@ -544,8 +544,8 @@ pub fn render_text_field_content(
                         cx,
                     );
 
-                    // 3. Exact-positioned blinking caret
-                    if show_caret {
+                    // 3. Exact-positioned blinking caret (hidden whenever text is selected)
+                    if show_caret && sel_range.is_none() {
                         let cx_off = if is_empty {
                             0.0
                         } else {

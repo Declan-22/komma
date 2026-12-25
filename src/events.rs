@@ -1104,6 +1104,585 @@ fn find_time_in_prose(tokens: &[&str]) -> (Option<NaiveTime>, Option<NaiveTime>)
     (None, None)
 }
 
+/// One live semantic suggestion shown in the Notion-style `@` inline date/event dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateSuggestion {
+    /// Primary label shown in the dropdown (e.g. `"Today"`, `"Today · 11:00 AM"`, `"Next Monday"`).
+    pub label: String,
+    /// Muted date preview shown on the right (e.g. `"Dec 25"`, `"Mon, Dec 28"`).
+    pub sublabel: String,
+    /// Low-opacity ghost autocomplete suffix rendered directly after the user's cursor
+    /// (e.g. typing `@today 11` shows `:00 AM` in faint ghost text).
+    pub ghost_suffix: Option<String>,
+    /// Resolved schedule committed when the user presses Enter / Tab or clicks the row.
+    pub schedule: EventSchedule,
+}
+
+fn next_weekday_after(today: NaiveDate, target: chrono::Weekday, force_next_week: bool) -> NaiveDate {
+    let cur = today.weekday().num_days_from_monday() as i64;
+    let tgt = target.num_days_from_monday() as i64;
+    let mut delta = (tgt - cur).rem_euclid(7);
+    if delta == 0 {
+        delta = 7;
+    }
+    if force_next_week && delta < 7 {
+        delta += 7;
+    }
+    today + chrono::Duration::days(delta)
+}
+
+fn fmt_short_sublabel(d: NaiveDate) -> String {
+    d.format("%a, %b %-d").to_string()
+}
+
+fn fmt_span_sublabel(start: NaiveDate, end: Option<NaiveDate>) -> String {
+    if let Some(ed) = end.filter(|&e| e > start) {
+        if start.month() == ed.month() {
+            format!("{} – {}", start.format("%b %-d"), ed.format("%-d"))
+        } else {
+            format!("{} – {}", start.format("%b %-d"), ed.format("%b %-d"))
+        }
+    } else {
+        fmt_short_sublabel(start)
+    }
+}
+
+/// Parse a time token typed inside `@...` (e.g. `"11"`, `"11:30"`, `"11a"`, `"11am"`, `"2:15p"`, `"14:00"`).
+/// Returns `(primary_time, optional_alt_time, ghost_suffix_for_primary)`.
+fn parse_at_time_with_ghost(
+    raw: &str,
+    min_after: Option<NaiveTime>,
+) -> Option<(NaiveTime, Option<NaiveTime>, Option<String>)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (digits, mer_kind) = if let Some(d) = lower.strip_suffix("am") {
+        (d.trim(), 1u8) // explicit am
+    } else if let Some(d) = lower.strip_suffix("pm") {
+        (d.trim(), 2u8) // explicit pm
+    } else if let Some(d) = lower.strip_suffix('a') {
+        (d.trim(), 3u8) // partial 'a'
+    } else if let Some(d) = lower.strip_suffix('p') {
+        (d.trim(), 4u8) // partial 'p'
+    } else {
+        (lower.as_str(), 0u8) // no meridiem yet
+    };
+
+    let (h_raw, m_raw, has_colon) = if let Some((h_s, m_s)) = digits.split_once(':') {
+        if m_s.is_empty() {
+            // e.g. "11:" -> treat as 11:00 with ghost "00 AM"
+            let h: u32 = h_s.parse().ok()?;
+            (h, 0u32, true)
+        } else if m_s.len() == 1 {
+            // e.g. "11:3" -> 11:30
+            let h: u32 = h_s.parse().ok()?;
+            let m: u32 = m_s.parse::<u32>().ok()? * 10;
+            (h, m, true)
+        } else {
+            let h: u32 = h_s.parse().ok()?;
+            let m: u32 = m_s.parse().ok()?;
+            (h, m, true)
+        }
+    } else {
+        let h: u32 = digits.parse().ok()?;
+        (h, 0u32, false)
+    };
+
+    if m_raw >= 60 || h_raw > 23 {
+        return None;
+    }
+
+    // 24-hour explicit (e.g. 14:00 or 0:30)
+    if (h_raw == 0 || h_raw >= 13) && mer_kind == 0 {
+        let t = NaiveTime::from_hms_opt(h_raw, m_raw, 0)?;
+        let ghost = if !has_colon {
+            Some(":00".to_string())
+        } else if digits.ends_with(':') {
+            Some("00".to_string())
+        } else {
+            None
+        };
+        return Some((t, None, ghost));
+    }
+
+    if h_raw == 0 || h_raw > 12 {
+        return None;
+    }
+
+    let make_12h = |h12: u32, pm: bool| -> Option<NaiveTime> {
+        let h24 = match (h12, pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        NaiveTime::from_hms_opt(h24, m_raw, 0)
+    };
+
+    let build_ghost = |pm: bool| -> Option<String> {
+        let ampm = if pm { "PM" } else { "AM" };
+        match mer_kind {
+            1 | 2 => None,
+            3 | 4 => Some("m".to_string()),
+            _ => {
+                if !has_colon {
+                    Some(format!(":00 {ampm}"))
+                } else if digits.ends_with(':') {
+                    Some(format!("00 {ampm}"))
+                } else if digits.split_once(':').is_some_and(|(_, m)| m.len() == 1) {
+                    Some(format!("0 {ampm}"))
+                } else {
+                    Some(format!(" {ampm}"))
+                }
+            }
+        }
+    };
+
+    match mer_kind {
+        1 | 3 => {
+            let t = make_12h(h_raw, false)?;
+            Some((t, None, build_ghost(false)))
+        }
+        2 | 4 => {
+            let t = make_12h(h_raw, true)?;
+            Some((t, None, build_ghost(true)))
+        }
+        _ => {
+            let am_t = make_12h(h_raw, false)?;
+            let pm_t = make_12h(h_raw, true)?;
+            // Smart default meridiem:
+            // - If we have a start time (`min_after`), prefer whichever of AM/PM comes AFTER it.
+            // - Otherwise 7..=11 defaults to AM, while 12 and 1..=6 default to PM.
+            let default_pm = if let Some(st) = min_after {
+                if am_t > st {
+                    false
+                } else {
+                    true
+                }
+            } else {
+                h_raw == 12 || (1..=6).contains(&h_raw)
+            };
+            let (primary, alt) = if default_pm {
+                (pm_t, am_t)
+            } else {
+                (am_t, pm_t)
+            };
+            Some((primary, Some(alt), build_ghost(default_pm)))
+        }
+    }
+}
+
+/// Try to parse a single date phrase (no time) and return matching `(label, date, ghost_suffix)` candidates.
+fn match_date_phrase(raw: &str, today: NaiveDate) -> Vec<(String, NaiveDate, Option<String>)> {
+    let q = raw.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+
+    // Exact numeric MM/DD or MM-DD
+    if let Some((ms, ds)) = q.split_once('/').or_else(|| q.split_once('-')) {
+        if let (Ok(m), Ok(d)) = (ms.trim().parse::<u32>(), ds.trim().parse::<u32>()) {
+            if let Some(mut date) = NaiveDate::from_ymd_opt(today.year(), m, d) {
+                if date < today {
+                    if let Some(next_yr) = NaiveDate::from_ymd_opt(today.year() + 1, m, d) {
+                        date = next_yr;
+                    }
+                }
+                return vec![(format_short_date_span(date, None, today), date, None)];
+            }
+        }
+    }
+
+    // "in N days" / "in N weeks"
+    if let Some(rest) = q.strip_prefix("in ") {
+        let mut parts = rest.split_whitespace();
+        if let Some(n_str) = parts.next() {
+            if let Ok(n) = n_str.parse::<i64>() {
+                let unit = parts.next().unwrap_or("days");
+                let days = if unit.starts_with('w') { n * 7 } else { n };
+                if (0..=365).contains(&days) {
+                    let date = today + chrono::Duration::days(days);
+                    let lbl = format_short_date_span(date, None, today);
+                    return vec![(lbl, date, None)];
+                }
+            }
+        }
+    }
+
+    // Month name + day (e.g. "dec 28", "jan 5", "january 12")
+    let months: [(&str, u32); 12] = [
+        ("january", 1),
+        ("february", 2),
+        ("march", 3),
+        ("april", 4),
+        ("may", 5),
+        ("june", 6),
+        ("july", 7),
+        ("august", 8),
+        ("september", 9),
+        ("october", 10),
+        ("november", 11),
+        ("december", 12),
+    ];
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if tokens.len() == 2 {
+        if let Some(&(_, m_num)) = months
+            .iter()
+            .find(|&&(name, _)| tokens[0].len() >= 3 && name.starts_with(tokens[0]))
+        {
+            let day_clean = tokens[1]
+                .trim_end_matches("st")
+                .trim_end_matches("nd")
+                .trim_end_matches("rd")
+                .trim_end_matches("th");
+            if let Ok(d) = day_clean.parse::<u32>() {
+                if let Some(mut date) = NaiveDate::from_ymd_opt(today.year(), m_num, d) {
+                    if date < today {
+                        if let Some(next_yr) = NaiveDate::from_ymd_opt(today.year() + 1, m_num, d) {
+                            date = next_yr;
+                        }
+                    }
+                    return vec![(format_short_date_span(date, None, today), date, None)];
+                }
+            }
+        }
+    }
+
+    // Relative keywords & weekday prefixes
+    let (force_next, core) = if let Some(rest) = q.strip_prefix("next ") {
+        (true, rest.trim())
+    } else if let Some(rest) = q.strip_prefix("this ") {
+        (false, rest.trim())
+    } else {
+        (false, q.as_str())
+    };
+
+    let mut out: Vec<(String, NaiveDate, Option<String>)> = Vec::new();
+    let suffix_of = |full: &str, typed: &str| -> Option<String> {
+        if full.len() > typed.len() && full.starts_with(typed) {
+            Some(full[typed.len()..].to_string())
+        } else {
+            None
+        }
+    };
+
+    if !force_next && !q.starts_with("this ") {
+        if "today".starts_with(core) {
+            out.push(("Today".to_string(), today, suffix_of("today", core)));
+        }
+        if "tomorrow".starts_with(core) {
+            out.push((
+                "Tomorrow".to_string(),
+                today + chrono::Duration::days(1),
+                suffix_of("tomorrow", core),
+            ));
+        }
+        if "yesterday".starts_with(core) {
+            out.push((
+                "Yesterday".to_string(),
+                today - chrono::Duration::days(1),
+                suffix_of("yesterday", core),
+            ));
+        }
+    }
+    if q == "next" || "next week".starts_with(&q) {
+        let d = today + chrono::Duration::days(7);
+        out.push(("Next week".to_string(), d, suffix_of("next week", &q)));
+    }
+
+    let weekdays: [(&str, &str, chrono::Weekday); 7] = [
+        ("monday", "Monday", chrono::Weekday::Mon),
+        ("tuesday", "Tuesday", chrono::Weekday::Tue),
+        ("wednesday", "Wednesday", chrono::Weekday::Wed),
+        ("thursday", "Thursday", chrono::Weekday::Thu),
+        ("friday", "Friday", chrono::Weekday::Fri),
+        ("saturday", "Saturday", chrono::Weekday::Sat),
+        ("sunday", "Sunday", chrono::Weekday::Sun),
+    ];
+    for &(lower_wd, title_wd, wd) in &weekdays {
+        if !core.is_empty() && lower_wd.starts_with(core) {
+            let d = next_weekday_after(today, wd, force_next);
+            let lbl = if force_next {
+                format!("Next {title_wd}")
+            } else {
+                title_wd.to_string()
+            };
+            out.push((lbl, d, suffix_of(lower_wd, core)));
+        }
+    }
+
+    out
+}
+
+/// Split a query like `"today 11am"` or `"dec 28 3:30"` into `(date_part, optional_time_part)`.
+fn split_date_and_time_query(s: &str) -> (&str, Option<&str>) {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return ("", None);
+    }
+    // Check if the last whitespace-separated token looks like a time (starts with a digit and isn't a day number after a month)
+    if let Some(last_space) = trimmed.rfind(char::is_whitespace) {
+        let left = trimmed[..last_space].trim();
+        let right = trimmed[last_space..].trim();
+        let looks_time = right.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && !right.contains('/')
+            && !right.contains('-');
+        if looks_time && !left.is_empty() {
+            // Guard: if `left` is a pure month name ("dec") and `right` is a plain integer ("28"),
+            // keep them together as a date ("dec 28"), NOT date="dec" + time="28"!
+            let left_lower = left.to_ascii_lowercase();
+            let is_month_only = [
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ]
+            .iter()
+            .any(|m| left_lower.starts_with(m) && !left_lower.contains(' '));
+            let is_plain_day = right.chars().all(|c| c.is_ascii_digit());
+            if !(is_month_only && is_plain_day) {
+                return (left, Some(right));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+/// Semantic Notion-style `@` date & time suggestion generator.
+/// Supports:
+/// - `@` -> Today, Tomorrow, Next week
+/// - `@to` -> Today, Tomorrow (with ghost suffix)
+/// - `@mon` / `@next mon` -> upcoming Monday
+/// - `@today 11` -> Today · 11:00 AM (with ghost `:00 AM`) & Today · 11:00 PM
+/// - `@today 11 → 1` / `@today 11 -> 1` -> Today · 11:00 AM – 1:00 PM (with ghost `:00 PM`)
+/// - `@today → fri` -> date range Today – Fri
+pub fn parse_at_date_suggestions(query: &str, today: NaiveDate) -> Vec<DateSuggestion> {
+    let q = query.trim_start();
+    if q.is_empty() {
+        let tom = today + chrono::Duration::days(1);
+        let next_wk = today + chrono::Duration::days(7);
+        return vec![
+            DateSuggestion {
+                label: "Today".to_string(),
+                sublabel: fmt_short_sublabel(today),
+                ghost_suffix: None,
+                schedule: EventSchedule::on_date(today),
+            },
+            DateSuggestion {
+                label: "Tomorrow".to_string(),
+                sublabel: fmt_short_sublabel(tom),
+                ghost_suffix: None,
+                schedule: EventSchedule::on_date(tom),
+            },
+            DateSuggestion {
+                label: "Next week".to_string(),
+                sublabel: fmt_short_sublabel(next_wk),
+                ghost_suffix: None,
+                schedule: EventSchedule::on_date(next_wk),
+            },
+        ];
+    }
+
+    // Range syntax: `lhs → rhs` or `lhs -> rhs`
+    let range_split: Option<(&str, &str)> = q
+        .split_once('→')
+        .or_else(|| q.split_once("->"));
+
+    if let Some((lhs, rhs)) = range_split {
+        let (lhs_date_q, lhs_time_q) = split_date_and_time_query(lhs);
+        let lhs_dates = if lhs_date_q.is_empty() {
+            vec![("Today".to_string(), today, None)]
+        } else {
+            match_date_phrase(lhs_date_q, today)
+        };
+        let Some((lhs_lbl, start_date, _)) = lhs_dates.into_iter().next() else {
+            return Vec::new();
+        };
+        let start_time_res = lhs_time_q.and_then(|tq| parse_at_time_with_ghost(tq, None));
+        let rhs_trim = rhs.trim();
+
+        // Case A: time range on same date (e.g. `@today 11 → 1`, `@today 11am → 2pm`)
+        if let Some((st, _, _)) = start_time_res {
+            if rhs_trim.is_empty() {
+                // User just typed `→` — suggest +1 hour default end time
+                let default_et = NaiveTime::from_hms_opt((st.hour() + 1) % 24, st.minute(), 0);
+                let sched = EventSchedule {
+                    start_date,
+                    start_time: Some(st),
+                    end_date: None,
+                    end_time: default_et,
+                };
+                let ghost = default_et.map(|et| format!(" {}", format_12h(et)));
+                return vec![DateSuggestion {
+                    label: sched.format_chip(today),
+                    sublabel: fmt_short_sublabel(start_date),
+                    ghost_suffix: ghost,
+                    schedule: sched,
+                }];
+            }
+            if let Some((et_primary, et_alt, ghost)) = parse_at_time_with_ghost(rhs_trim, Some(st)) {
+                let mut out = Vec::new();
+                let s1 = EventSchedule {
+                    start_date,
+                    start_time: Some(st),
+                    end_date: None,
+                    end_time: Some(et_primary),
+                };
+                out.push(DateSuggestion {
+                    label: s1.format_chip(today),
+                    sublabel: fmt_short_sublabel(start_date),
+                    ghost_suffix: ghost,
+                    schedule: s1,
+                });
+                if let Some(et2) = et_alt {
+                    if et2 > st {
+                        let s2 = EventSchedule {
+                            start_date,
+                            start_time: Some(st),
+                            end_date: None,
+                            end_time: Some(et2),
+                        };
+                        out.push(DateSuggestion {
+                            label: s2.format_chip(today),
+                            sublabel: fmt_short_sublabel(start_date),
+                            ghost_suffix: None,
+                            schedule: s2,
+                        });
+                    }
+                }
+                return out;
+            }
+        }
+
+        // Case B: date range (e.g. `@today → fri`, `@dec 26 → dec 29`)
+        if rhs_trim.is_empty() {
+            let next_day = start_date + chrono::Duration::days(1);
+            let sched = EventSchedule {
+                start_date,
+                start_time: None,
+                end_date: Some(next_day),
+                end_time: None,
+            };
+            return vec![DateSuggestion {
+                label: format!("{lhs_lbl} → {}", format_short_date_span(next_day, None, today)),
+                sublabel: fmt_span_sublabel(start_date, Some(next_day)),
+                ghost_suffix: Some(format!(" {}", format_short_date_span(next_day, None, today))),
+                schedule: sched,
+            }];
+        }
+        let rhs_dates = match_date_phrase(rhs_trim, start_date);
+        let mut out = Vec::new();
+        for (rhs_lbl, mut end_date, ghost) in rhs_dates.into_iter().take(3) {
+            if end_date < start_date {
+                end_date = start_date + chrono::Duration::days(7);
+            }
+            let sched = EventSchedule {
+                start_date,
+                start_time: None,
+                end_date: if end_date > start_date {
+                    Some(end_date)
+                } else {
+                    None
+                },
+                end_time: None,
+            };
+            out.push(DateSuggestion {
+                label: format!("{lhs_lbl} – {rhs_lbl}"),
+                sublabel: fmt_span_sublabel(start_date, sched.end_date),
+                ghost_suffix: ghost,
+                schedule: sched,
+            });
+        }
+        return out;
+    }
+
+    // Single date (optionally followed by a time, e.g. `today 11` or `mon 2:30`)
+    let (date_q, time_q) = split_date_and_time_query(q);
+    let date_matches = match_date_phrase(date_q, today);
+
+    // If user typed a pure time with no date (e.g. `@11` or `@3pm`), anchor to Today!
+    if date_matches.is_empty() && time_q.is_none() {
+        if let Some((primary, alt, ghost)) = parse_at_time_with_ghost(date_q, None) {
+            let mut out = Vec::new();
+            let s1 = EventSchedule {
+                start_date: today,
+                start_time: Some(primary),
+                end_date: None,
+                end_time: None,
+            };
+            out.push(DateSuggestion {
+                label: s1.format_chip(today),
+                sublabel: fmt_short_sublabel(today),
+                ghost_suffix: ghost,
+                schedule: s1,
+            });
+            if let Some(t2) = alt {
+                let s2 = EventSchedule {
+                    start_date: today,
+                    start_time: Some(t2),
+                    end_date: None,
+                    end_time: None,
+                };
+                out.push(DateSuggestion {
+                    label: s2.format_chip(today),
+                    sublabel: fmt_short_sublabel(today),
+                    ghost_suffix: None,
+                    schedule: s2,
+                });
+            }
+            return out;
+        }
+        return Vec::new();
+    }
+
+    if let Some(tq) = time_q {
+        let Some((_, date, _)) = date_matches.into_iter().next() else {
+            return Vec::new();
+        };
+        if let Some((primary, alt, ghost)) = parse_at_time_with_ghost(tq, None) {
+            let mut out = Vec::new();
+            let s1 = EventSchedule {
+                start_date: date,
+                start_time: Some(primary),
+                end_date: None,
+                end_time: None,
+            };
+            out.push(DateSuggestion {
+                label: s1.format_chip(today),
+                sublabel: fmt_short_sublabel(date),
+                ghost_suffix: ghost,
+                schedule: s1,
+            });
+            if let Some(t2) = alt {
+                let s2 = EventSchedule {
+                    start_date: date,
+                    start_time: Some(t2),
+                    end_date: None,
+                    end_time: None,
+                };
+                out.push(DateSuggestion {
+                    label: s2.format_chip(today),
+                    sublabel: fmt_short_sublabel(date),
+                    ghost_suffix: None,
+                    schedule: s2,
+                });
+            }
+            return out;
+        }
+        return Vec::new();
+    }
+
+    date_matches
+        .into_iter()
+        .take(5)
+        .map(|(label, date, ghost)| DateSuggestion {
+            label,
+            sublabel: fmt_short_sublabel(date),
+            ghost_suffix: ghost,
+            schedule: EventSchedule::on_date(date),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
