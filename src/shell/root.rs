@@ -606,11 +606,17 @@ pub struct RootView {
     page_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     settings_dict_scroll: ScrollHandle,
+    settings_appearance_scroll: ScrollHandle,
+    settings_dict_panel_scroll: ScrollHandle,
     speaker_clips_scroll: ScrollHandle,
     #[allow(dead_code)]
     audio_settings_scroll: ScrollHandle,
     recording_settings_scroll: ScrollHandle,
     diarize_speakers_scroll: ScrollHandle,
+    event_popover_scroll: ScrollHandle,
+    home_events_scroll: ScrollHandle,
+    #[allow(dead_code)]
+    event_modal_scroll: ScrollHandle,
     smooth_scroll: SmoothScrollController,
     autoscroll: Option<AutoScrollState>,
     autoscroll_animating: bool,
@@ -972,10 +978,15 @@ impl RootView {
             page_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             settings_dict_scroll: ScrollHandle::new(),
+            settings_appearance_scroll: ScrollHandle::new(),
+            settings_dict_panel_scroll: ScrollHandle::new(),
             speaker_clips_scroll: ScrollHandle::new(),
             audio_settings_scroll: ScrollHandle::new(),
             recording_settings_scroll: ScrollHandle::new(),
             diarize_speakers_scroll: ScrollHandle::new(),
+            event_popover_scroll: ScrollHandle::new(),
+            home_events_scroll: ScrollHandle::new(),
+            event_modal_scroll: ScrollHandle::new(),
             smooth_scroll: SmoothScrollController::new(),
             autoscroll: None,
             autoscroll_animating: false,
@@ -2705,14 +2716,20 @@ impl RootView {
         if self.settings_modal_open {
             self.settings_modal_open = false;
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictList);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsAppearance);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsDictPanel);
             self.remove_overlay(OverlayKind::SettingsModal);
             cx.notify();
         }
     }
 
     pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.settings_tab == SettingsTab::Appearance && tab != SettingsTab::Appearance {
+            self.cancel_scroll_animation(SmoothScrollId::SettingsAppearance);
+        }
         if self.settings_tab == SettingsTab::Dictionary && tab != SettingsTab::Dictionary {
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictList);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsDictPanel);
         }
         self.settings_tab = tab;
         if tab == SettingsTab::Dictionary {
@@ -4692,6 +4709,8 @@ impl RootView {
             self.animate_fade("home-wk-slide", 1.0, cx);
         }
         self.home_calendar_date = date;
+        self.cancel_scroll_animation(SmoothScrollId::HomeEventsList);
+        self.home_events_scroll.set_offset(point(px(0.), px(0.)));
         for i in 0..7u32 {
             let key = format!("home-wk-sel-{i}");
             self.fades
@@ -4791,6 +4810,7 @@ impl RootView {
 
     pub fn close_event_modal(&mut self, cx: &mut Context<Self>) {
         if self.event_modal.take().is_some() {
+            self.cancel_event_overlay_scroll();
             self.remove_overlay(OverlayKind::EventPopover);
             cx.notify();
         }
@@ -4800,6 +4820,7 @@ impl RootView {
         let Some(modal) = self.event_modal.take() else {
             return;
         };
+        self.cancel_event_overlay_scroll();
         self.remove_overlay(OverlayKind::EventPopover);
         let title = modal.title.as_str().trim().to_string();
         let sched = modal.to_schedule();
@@ -4899,6 +4920,7 @@ impl RootView {
 
     pub fn delete_event_modal(&mut self, cx: &mut Context<Self>) {
         if let Some(modal) = self.event_modal.take() {
+            self.cancel_event_overlay_scroll();
             self.remove_overlay(OverlayKind::EventPopover);
             if let Some(EventSource::Standalone(id)) = modal.source {
                 self.store.delete_standalone_event(id);
@@ -4911,6 +4933,7 @@ impl RootView {
 
     pub fn open_event_modal_source_note(&mut self, cx: &mut Context<Self>) {
         if let Some(modal) = self.event_modal.take() {
+            self.cancel_event_overlay_scroll();
             if let Some(EventSource::NoteBlock { meeting_id, .. }) = modal.source {
                 self.open_or_focus(TabTarget::Meeting(meeting_id), cx);
             }
@@ -8110,6 +8133,11 @@ impl RootView {
         self.cancel_scroll_animation(SmoothScrollId::RecordingSettingsModal);
     }
 
+    fn cancel_event_overlay_scroll(&mut self) {
+        self.cancel_scroll_animation(SmoothScrollId::EventPopover);
+        self.cancel_scroll_animation(SmoothScrollId::EventModalBody);
+    }
+
     fn close_speaker_picker(&mut self) {
         self.speaker_picker = None;
         self.cancel_scroll_animation(SmoothScrollId::SpeakerPickerMenu);
@@ -8866,6 +8894,7 @@ impl RootView {
                     .as_ref()
                     .map(|m| (m.has_time, m.has_end_time, m.range_mode))
                 else {
+                    self.cancel_event_overlay_scroll();
                     self.remove_overlay(OverlayKind::EventPopover);
                     return;
                 };
@@ -12542,6 +12571,7 @@ impl Render for RootView {
                     self.home_week_prev_start,
                     self.home_week_slide_dir,
                     &self.home_scheduled_cache,
+                    &self.home_events_scroll,
                     &self.fades,
                 );
                 let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
@@ -13121,6 +13151,7 @@ impl Render for RootView {
                     &t,
                     root.clone(),
                     modal,
+                    &self.event_popover_scroll,
                     vis_ctrl,
                     window,
                 ))
@@ -13141,6 +13172,8 @@ impl Render for RootView {
                     self.close_to_tray,
                     self.reduce_motion_mode,
                     &self.dictionary,
+                    &self.settings_appearance_scroll,
+                    &self.settings_dict_panel_scroll,
                     &self.settings_dict_scroll,
                     &self.dict_term_input,
                     &self.dict_hint_input,
@@ -16277,9 +16310,9 @@ mod tests {
     #[test]
     fn overlay_scroll_handles_cancel_on_close_coexist_and_reset_on_speaker_switch() {
         gpui_platform::headless().run(|cx| {
-            let (win, _space_id, _folder_id, _meeting_id) = setup_meeting_in_window(cx);
+            let (win, _space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
 
-            win.update(cx, |root, _window, cx| {
+            win.update(cx, |root, window, cx| {
                 // Seed two speaker profiles for speaker clips & picker tests
                 let sp_a = root
                     .store
@@ -16310,16 +16343,56 @@ mod tests {
                     800.0,
                     -60.0
                 ));
+                assert!(!root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SettingsAppearance,
+                    800.0,
+                    -60.0
+                ));
+                assert!(!root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SettingsDictPanel,
+                    800.0,
+                    -60.0
+                ));
                 assert!(root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
                 assert!(root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictList));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SettingsAppearance));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictPanel));
 
-                // Closing settings modal cancels SettingsDictList without disturbing SpeakerClipsList
+                // Closing settings modal cancels all settings tracks without disturbing SpeakerClipsList
                 root.close_settings(cx);
                 assert!(!root.settings_modal_open);
                 assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictList));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsAppearance));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictPanel));
                 assert!(root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
                 assert!((root.speaker_clips_scroll.offset().y.as_f32() - (-96.0)).abs() < 0.01);
                 assert!((root.settings_dict_scroll.offset().y.as_f32() - (-140.0)).abs() < 0.01);
+
+                // Switching settings tabs cancels only the outgoing tab's scroll tracks
+                root.toggle_settings(cx);
+                root.set_settings_tab(SettingsTab::Appearance, cx);
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SettingsAppearance,
+                    800.0,
+                    -60.0,
+                );
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SettingsDictPanel,
+                    800.0,
+                    -60.0,
+                );
+                root.set_settings_tab(SettingsTab::Dictionary, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsAppearance));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictPanel));
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SettingsDictList,
+                    800.0,
+                    -60.0,
+                );
+                root.set_settings_tab(SettingsTab::Appearance, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictList));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictPanel));
+                root.close_settings(cx);
 
                 // 2) Switching active speaker ID in #sp-clips-scroll-{sp_id} cancels animation
                 //    and resets scroll offset to 0.
@@ -16439,6 +16512,126 @@ mod tests {
                 assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Transcript));
                 assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
                 root.cancel_scroll_animation(SmoothScrollId::Meeting);
+
+                // 8) Event popover / modal dismissal paths cancel EventPopover & EventModalBody
+                let enqueue_event_tracks = |root: &mut RootView| {
+                    root.smooth_scroll.enqueue_mock_for_test(
+                        SmoothScrollId::EventPopover,
+                        600.0,
+                        -60.0,
+                    );
+                    root.smooth_scroll.enqueue_mock_for_test(
+                        SmoothScrollId::EventModalBody,
+                        600.0,
+                        -60.0,
+                    );
+                    assert!(root.smooth_scroll.is_animating(SmoothScrollId::EventPopover));
+                    assert!(root.smooth_scroll.is_animating(SmoothScrollId::EventModalBody));
+                };
+
+                // 8a) close_event_modal
+                root.open_event_modal(
+                    EventSource::NoteBlock {
+                        meeting_id,
+                        is_enhanced: false,
+                        block_idx: 0,
+                    },
+                    "Close Test".into(),
+                    None,
+                    false,
+                    false,
+                    cx,
+                );
+                enqueue_event_tracks(root);
+                root.close_event_modal(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventModalBody));
+
+                // 8b) save_event_modal
+                root.open_event_modal(
+                    EventSource::NoteBlock {
+                        meeting_id,
+                        is_enhanced: false,
+                        block_idx: 0,
+                    },
+                    "Save Test".into(),
+                    None,
+                    false,
+                    false,
+                    cx,
+                );
+                enqueue_event_tracks(root);
+                root.save_event_modal(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventModalBody));
+
+                // 8c) delete_event_modal
+                root.open_event_modal(
+                    EventSource::NoteBlock {
+                        meeting_id,
+                        is_enhanced: false,
+                        block_idx: 0,
+                    },
+                    "Delete Test".into(),
+                    None,
+                    false,
+                    false,
+                    cx,
+                );
+                enqueue_event_tracks(root);
+                root.delete_event_modal(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventModalBody));
+
+                // 8d) open_event_modal_source_note
+                root.open_event_modal(
+                    EventSource::NoteBlock {
+                        meeting_id,
+                        is_enhanced: false,
+                        block_idx: 0,
+                    },
+                    "Open Source Test".into(),
+                    None,
+                    false,
+                    false,
+                    cx,
+                );
+                enqueue_event_tracks(root);
+                root.open_event_modal_source_note(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventModalBody));
+
+                // 8e) stale OverlayKind::EventPopover cleanup during key_down
+                root.event_modal = None;
+                root.push_overlay(OverlayKind::EventPopover, 0);
+                enqueue_event_tracks(root);
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert!(!root.overlays.contains(OverlayKind::EventPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::EventModalBody));
+
+                // 9) set_home_calendar_date / shift_home_calendar_day cancels HomeEventsList and resets offset
+                root.home_events_scroll.set_offset(point(px(0.), px(-120.)));
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::HomeEventsList,
+                    600.0,
+                    -60.0,
+                );
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::HomeEventsList));
+                let next_day = root.home_calendar_date + chrono::Duration::days(1);
+                root.set_home_calendar_date(next_day, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::HomeEventsList));
+                assert!(root.home_events_scroll.offset().y.as_f32().abs() < 0.01);
+
+                root.home_events_scroll.set_offset(point(px(0.), px(-84.)));
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::HomeEventsList,
+                    600.0,
+                    -60.0,
+                );
+                root.shift_home_calendar_day(-1, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::HomeEventsList));
+                assert!(root.home_events_scroll.offset().y.as_f32().abs() < 0.01);
                 assert!(!root.smooth_scroll.has_active_tracks());
             })
             .unwrap();

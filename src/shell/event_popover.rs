@@ -2,14 +2,15 @@
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime};
 use gpui::{
-    AnyElement, BoxShadow, FontWeight, MouseButton, Point, WeakEntity, Window, deferred, div,
-    prelude::*, px, rgba, svg,
+    AnyElement, BoxShadow, FontWeight, MouseButton, Point, ScrollHandle, WeakEntity, Window,
+    deferred, div, prelude::*, px, rgba, svg,
 };
 
 use super::ClickableControl;
 use super::calendar_ui::EventModalState;
 use super::overlay_manager::EventPopoverControl;
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use crate::events::format_12h;
 use crate::theme::{FONT_MONO, FONT_UI, Theme, rem, with_alpha};
 
@@ -27,6 +28,7 @@ pub fn render_event_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
     state: &EventModalState,
+    scroll: &ScrollHandle,
     focused_control: Option<EventPopoverControl>,
     window: &Window,
 ) -> AnyElement {
@@ -98,6 +100,7 @@ pub fn render_event_popover(
             .child(
                 div()
                     .id("event-popover-card")
+                    .track_scroll(scroll)
                     .absolute()
                     .left(px(left_px))
                     .top(px(top_px))
@@ -124,15 +127,21 @@ pub fn render_event_popover(
                         spread_radius: px(0.),
                         inset: false,
                     }])
-                    .p(rem(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(rem(8.))
                     // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside popover card from triggering outside catcher
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    // Start Date / Time Pill
+                    .child(
+                        smooth_scroll_wrapper(
+                            SmoothScrollId::EventPopover,
+                            scroll.clone(),
+                            root.clone(),
+                        )
+                        .p(rem(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(rem(8.))
+                        // Start Date / Time Pill
                     .child(render_date_time_pill(
                         t,
                         "ep-start",
@@ -508,6 +517,7 @@ pub fn render_event_popover(
                                 });
                             })
                             .child("Clear"),
+                        ),
                     ),
             ),
     )
