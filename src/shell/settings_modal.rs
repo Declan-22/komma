@@ -121,6 +121,8 @@ pub fn render_settings_modal(
     close_to_tray: bool,
     reduce_motion_mode: ReduceMotionMode,
     dictionary: &[DictionaryEntry],
+    appearance_scroll: &ScrollHandle,
+    dict_panel_scroll: &ScrollHandle,
     dict_scroll: &ScrollHandle,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
@@ -238,6 +240,7 @@ pub fn render_settings_modal(
             t,
             root.clone(),
             dictionary,
+            dict_panel_scroll,
             dict_scroll,
             dict_term,
             dict_hint,
@@ -439,18 +442,22 @@ pub fn render_settings_modal(
                     } else {
                         div()
                             .id("settings-appearance-scroll")
+                            .track_scroll(appearance_scroll)
                             .flex_1()
                             .min_w(px(0.))
                             .min_h(px(0.))
                             .overflow_y_scroll()
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(
-                                div()
-                                    .w_full()
-                                    .p(rem(14.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(rem(8.))
+                                smooth_scroll_wrapper(
+                                    SmoothScrollId::SettingsAppearance,
+                                    appearance_scroll.clone(),
+                                    root.clone(),
+                                )
+                                .p(rem(14.))
+                                .flex()
+                                .flex_col()
+                                .gap(rem(8.))
                                     .child(
                                         div()
                                             .pl(rem(10.))
@@ -1572,6 +1579,7 @@ fn render_dictionary_tab(
     t: &Theme,
     root: WeakEntity<RootView>,
     dictionary: &[DictionaryEntry],
+    dict_panel_scroll: &ScrollHandle,
     dict_scroll: &ScrollHandle,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
@@ -1648,25 +1656,32 @@ fn render_dictionary_tab(
 
     div()
         .id("settings-dict-panel-scroll")
+        .track_scroll(dict_panel_scroll)
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .overflow_y_scroll()
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        .p(rem(14.))
-        .flex()
-        .flex_col()
-        .gap(rem(8.))
         .child(
-            div()
-                .pl(rem(10.))
-                .font_family(FONT_UI)
-                .font_weight(FontWeight::NORMAL)
-                .text_size(rem(13.))
-                .text_color(rgba(t.text_muted))
-                .child("Dictionary"),
-        )
-        // Add-term elevated card
+            smooth_scroll_wrapper(
+                SmoothScrollId::SettingsDictPanel,
+                dict_panel_scroll.clone(),
+                root.clone(),
+            )
+            .p(rem(14.))
+            .flex()
+            .flex_col()
+            .gap(rem(8.))
+            .child(
+                div()
+                    .pl(rem(10.))
+                    .font_family(FONT_UI)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_size(rem(13.))
+                    .text_color(rgba(t.text_muted))
+                    .child("Dictionary"),
+            )
+            // Add-term elevated card
         .child(
             div()
                 .w_full()
@@ -1991,6 +2006,7 @@ fn render_dictionary_tab(
                     col.into_any_element()
                 }),
                 ),
+        ),
         )
         .into_any_element()
 }

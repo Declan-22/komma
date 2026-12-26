@@ -5,12 +5,13 @@ use std::collections::HashMap;
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, Timelike};
 use gpui::{
-    AnyElement, Bounds, FontWeight, MouseButton, WeakEntity, canvas, deferred, div, fill, point,
-    prelude::*, px, rgba, size as gpui_size, svg,
+    AnyElement, Bounds, FontWeight, MouseButton, ScrollHandle, WeakEntity, canvas, deferred, div,
+    fill, point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
 use super::ClickableControl;
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::events::{EventSchedule, EventSource, HomeEventItem, format_12h};
 use crate::persist::TabTarget;
@@ -322,6 +323,7 @@ pub fn render_home_coming_up(
     prev_week_start: Option<NaiveDate>,
     week_slide_dir: f32,
     scheduled: &[HomeEventItem],
+    events_scroll: &ScrollHandle,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -725,16 +727,29 @@ pub fn render_home_coming_up(
                         .min_w(px(0.))
                         .h(rem(anim_ev_h))
                         .when(needs_scroll, |el| {
-                            el.overflow_y_scroll()
+                            el.track_scroll(events_scroll)
+                                .overflow_y_scroll()
                                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         })
                         .child({
-                            let mut list = div()
-                                .w_full()
+                            let mut list = if needs_scroll {
+                                smooth_scroll_wrapper(
+                                    SmoothScrollId::HomeEventsList,
+                                    events_scroll.clone(),
+                                    root.clone(),
+                                )
                                 .min_w(px(0.))
                                 .flex()
                                 .flex_col()
-                                .gap(rem(7.));
+                                .gap(rem(7.))
+                            } else {
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rem(7.))
+                            };
                             if day_events.is_empty() {
                                 list = list.child(
                                     div()
@@ -1443,6 +1458,7 @@ pub fn render_event_modal(
     root: WeakEntity<RootView>,
     state: &EventModalState,
     all_scheduled: &[HomeEventItem],
+    modal_scroll: &ScrollHandle,
 ) -> AnyElement {
     let p = state.progress.clamp(0.0, 1.0);
     let now = Local::now();
@@ -1673,18 +1689,22 @@ pub fn render_event_modal(
                     .child(
                         div()
                             .id("event-modal-body-scroll")
+                            .track_scroll(modal_scroll)
                             .flex_1()
                             .min_h(px(0.))
                             .w_full()
                             .overflow_y_scroll()
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_stretch()
+                                smooth_scroll_wrapper(
+                                    SmoothScrollId::EventModalBody,
+                                    modal_scroll.clone(),
+                                    root.clone(),
+                                )
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_stretch()
                                     // Left column: Month picker + Date Range + Time controls
                                     .child(
                                         div()

@@ -22,6 +22,11 @@ pub enum SmoothScrollId {
     AudioSettingsPopover,
     RecordingSettingsModal,
     DiarizeSpeakersList,
+    EventPopover,
+    HomeEventsList,
+    EventModalBody,
+    SettingsAppearance,
+    SettingsDictPanel,
 }
 
 /// Exponential decay rate (1/s) tuned so a discrete mouse wheel notch (48–120 px)
@@ -594,5 +599,103 @@ mod tests {
         let noop = ctrl.apply_target_immediate(SmoothScrollId::Meeting, target, -60.0);
         assert!(!noop.any_changed);
         assert!(!ctrl.is_frame_scheduled());
+    }
+
+    #[test]
+    fn all_smooth_scroll_ids_enqueue_animate_and_cancel_independently() {
+        const ALL_IDS: [SmoothScrollId; 16] = [
+            SmoothScrollId::Meeting,
+            SmoothScrollId::Page,
+            SmoothScrollId::Sidebar,
+            SmoothScrollId::Transcript,
+            SmoothScrollId::SpeakerMergeList,
+            SmoothScrollId::SettingsDictList,
+            SmoothScrollId::SpeakerClipsList,
+            SmoothScrollId::SpeakerPickerMenu,
+            SmoothScrollId::AudioSettingsPopover,
+            SmoothScrollId::RecordingSettingsModal,
+            SmoothScrollId::DiarizeSpeakersList,
+            SmoothScrollId::EventPopover,
+            SmoothScrollId::HomeEventsList,
+            SmoothScrollId::EventModalBody,
+            SmoothScrollId::SettingsAppearance,
+            SmoothScrollId::SettingsDictPanel,
+        ];
+
+        let mut ctrl = SmoothScrollController::new();
+        let t0 = Instant::now();
+        let mut states = Vec::with_capacity(ALL_IDS.len());
+
+        for (idx, &id) in ALL_IDS.iter().enumerate() {
+            let (target, state) = mock_target(0.0, 1000.0);
+            let scheduled = ctrl.enqueue_target(id, target, -60.0, t0);
+            assert_eq!(
+                scheduled,
+                idx == 0,
+                "only the first enqueued track should schedule the frame loop"
+            );
+            assert!(ctrl.is_animating(id));
+            states.push((id, state));
+        }
+        assert!(ctrl.is_frame_scheduled());
+
+        // Step one frame and confirm every variant moved smoothly.
+        let t1 = t0 + Duration::from_millis(16);
+        let step1 = ctrl.step(t1);
+        assert!(step1.any_changed);
+        assert!(step1.meeting_changed);
+        assert!(step1.keep_animating);
+        for (id, state) in &states {
+            let y = state.borrow().offset_y;
+            assert!(
+                y < -5.0 && y > -60.0,
+                "expected {id:?} to move smoothly on first frame, got {y}"
+            );
+        }
+
+        // Cancel each of the five newly enrolled variants one by one without disturbing others.
+        let newly_enrolled = [
+            SmoothScrollId::EventPopover,
+            SmoothScrollId::HomeEventsList,
+            SmoothScrollId::EventModalBody,
+            SmoothScrollId::SettingsAppearance,
+            SmoothScrollId::SettingsDictPanel,
+        ];
+        for (i, &id) in newly_enrolled.iter().enumerate() {
+            ctrl.cancel(id);
+            assert!(!ctrl.is_animating(id));
+            for &remaining in &newly_enrolled[i + 1..] {
+                assert!(
+                    ctrl.is_animating(remaining),
+                    "canceling {id:?} must not cancel {remaining:?}"
+                );
+            }
+            assert!(ctrl.is_animating(SmoothScrollId::Meeting));
+        }
+
+        // Remaining tracks continue animating and settle cleanly.
+        let mut now = t1;
+        for _ in 0..60 {
+            now += Duration::from_millis(16);
+            if !ctrl.step(now).keep_animating {
+                break;
+            }
+        }
+        assert!(!ctrl.has_active_tracks());
+        assert!(!ctrl.is_frame_scheduled());
+        for (id, state) in &states {
+            let y = state.borrow().offset_y;
+            if newly_enrolled.contains(id) {
+                assert!(
+                    y > -55.0,
+                    "canceled track {id:?} should not have settled to -60.0, got {y}"
+                );
+            } else {
+                assert!(
+                    (y - (-60.0)).abs() < 0.01,
+                    "active track {id:?} should settle at -60.0, got {y}"
+                );
+            }
+        }
     }
 }
