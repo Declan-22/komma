@@ -83,7 +83,9 @@ use crate::persist::{
     DictionaryEntry, FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel,
     SpeakerProfileRecord, StandaloneEventRecord, Store, TabRecord, TabTarget, TranscriptSegment,
 };
-use crate::reduced_motion::{ReduceMotionMode, os_prefers_reduced_motion};
+use crate::reduced_motion::{
+    ReduceMotionMode, os_prefers_reduced_motion, os_probe_should_run_in_background,
+};
 use crate::theme::{
     self, FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha,
 };
@@ -693,6 +695,8 @@ pub struct RootView {
     pub close_to_tray: bool,
     pub reduce_motion_mode: ReduceMotionMode,
     os_reduced_motion: bool,
+    os_reduced_motion_in_flight: bool,
+    os_reduced_motion_rerun_queued: bool,
     tray_menu_window: Option<gpui::WindowHandle<super::tray_menu::TrayMenuView>>,
     tray_command_task: Option<gpui::Task<()>>,
     /// Tracks a freshly created meeting that has not yet been edited; if the user leaves
@@ -803,7 +807,13 @@ impl RootView {
             .as_deref()
             .map(ReduceMotionMode::from_str)
             .unwrap_or(ReduceMotionMode::System);
-        let os_reduced_motion = os_prefers_reduced_motion();
+        let os_reduced_motion =
+            if reduce_motion_mode == ReduceMotionMode::System && !os_probe_should_run_in_background()
+            {
+                os_prefers_reduced_motion()
+            } else {
+                false
+            };
         let copy_notes_raw_default = store
             .get("copy.notes_default")
             .is_some_and(|v| v == "raw");
@@ -889,6 +899,8 @@ impl RootView {
             close_to_tray,
             reduce_motion_mode,
             os_reduced_motion,
+            os_reduced_motion_in_flight: false,
+            os_reduced_motion_rerun_queued: false,
             tray_menu_window: None,
             tray_command_task: None,
             untouched_new_meeting_id: None,
@@ -1049,6 +1061,11 @@ impl RootView {
         );
         view.sync_active_meeting();
         view.refresh_model_readiness(cx);
+        if os_probe_should_run_in_background()
+            && view.reduce_motion_mode == ReduceMotionMode::System
+        {
+            view.refresh_os_reduced_motion(cx);
+        }
         view.sync_tray_recording_state();
         // Owned async tray command receiver — zero idle wakeups, woken immediately on tray events
         view.tray_command_task = Some(cx.spawn(async move |this, cx| {
@@ -1145,21 +1162,67 @@ impl RootView {
         } else {
             cx.notify();
         }
+        if mode == ReduceMotionMode::System {
+            self.refresh_os_reduced_motion(cx);
+        }
     }
 
-    /// Refreshes the cached OS reduced-motion preference (e.g. on window focus).
-    pub fn refresh_os_reduced_motion(&mut self, cx: &mut Context<Self>) {
-        let next_os = os_prefers_reduced_motion();
+    fn apply_os_reduced_motion(&mut self, next_os: bool, cx: &mut Context<Self>) {
         if next_os == self.os_reduced_motion {
             return;
         }
         let was_reduced = self.reduced_motion_enabled();
         self.os_reduced_motion = next_os;
+        if self.reduce_motion_mode != ReduceMotionMode::System {
+            return;
+        }
         if !was_reduced && self.reduced_motion_enabled() {
             self.snap_active_animations_for_reduced_motion(cx);
         } else {
             cx.notify();
         }
+    }
+
+    /// Refreshes the cached OS reduced-motion preference (e.g. on window focus).
+    ///
+    /// Skips probing when `reduce_motion_mode` overrides the OS preference (`On`/`Off`).
+    /// On Linux, offloads the blocking subprocess/file probe to the background executor
+    /// with single-flight coalescing; macOS and Windows stay synchronous on the main thread.
+    pub fn refresh_os_reduced_motion(&mut self, cx: &mut Context<Self>) {
+        if self.reduce_motion_mode != ReduceMotionMode::System {
+            return;
+        }
+        if !os_probe_should_run_in_background() {
+            let next_os = os_prefers_reduced_motion();
+            self.apply_os_reduced_motion(next_os, cx);
+            return;
+        }
+        if !begin_os_reduced_motion_refresh(
+            &mut self.os_reduced_motion_in_flight,
+            &mut self.os_reduced_motion_rerun_queued,
+        ) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let next_os = cx
+                .background_executor()
+                .spawn(async move { os_prefers_reduced_motion() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let should_rerun = finish_os_reduced_motion_refresh(
+                    &mut root.os_reduced_motion_in_flight,
+                    &mut root.os_reduced_motion_rerun_queued,
+                );
+                if root.reduce_motion_mode != ReduceMotionMode::System {
+                    return;
+                }
+                root.apply_os_reduced_motion(next_os, cx);
+                if should_rerun {
+                    root.refresh_os_reduced_motion(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn snap_active_animations_for_reduced_motion(&mut self, cx: &mut Context<Self>) {
@@ -13511,6 +13574,27 @@ fn finish_audio_devices_refresh(in_flight: &mut bool, rerun_queued: &mut bool) -
     should_rerun
 }
 
+/// Coalesce overlapping `refresh_os_reduced_motion` probes so at most one background
+/// probe runs at a time, with at most one follow-up rerun queued if another refresh arrives mid-probe.
+fn begin_os_reduced_motion_refresh(in_flight: &mut bool, rerun_queued: &mut bool) -> bool {
+    if *in_flight {
+        *rerun_queued = true;
+        return false;
+    }
+    *in_flight = true;
+    *rerun_queued = false;
+    true
+}
+
+/// Complete an active `refresh_os_reduced_motion` probe. Returns `true` iff a follow-up rerun was
+/// queued while the probe was in flight and should now be started.
+fn finish_os_reduced_motion_refresh(in_flight: &mut bool, rerun_queued: &mut bool) -> bool {
+    *in_flight = false;
+    let should_rerun = *rerun_queued;
+    *rerun_queued = false;
+    should_rerun
+}
+
 /// Apply an asynchronously enumerated audio devices snapshot into the cache.
 /// Returns `true` iff `cx.notify()` should be called (initial load completed or device lists changed).
 fn apply_audio_devices_snapshot(
@@ -17487,6 +17571,122 @@ mod tests {
                 assert!(!root.reduced_motion_enabled());
 
                 root.close_settings(cx);
+            })
+            .unwrap();
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn refresh_os_reduced_motion_coalesces_overlapping_calls_into_single_followup() {
+        let mut in_flight = false;
+        let mut rerun_queued = false;
+
+        // First call starts immediately.
+        assert!(begin_os_reduced_motion_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(in_flight);
+        assert!(!rerun_queued);
+
+        // Overlapping calls coalesce into a single queued follow-up rerun.
+        for _ in 0..4 {
+            assert!(!begin_os_reduced_motion_refresh(
+                &mut in_flight,
+                &mut rerun_queued
+            ));
+            assert!(in_flight);
+            assert!(rerun_queued);
+        }
+
+        // Finishing the active probe signals exactly one follow-up rerun.
+        assert!(finish_os_reduced_motion_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(!in_flight);
+        assert!(!rerun_queued);
+
+        // Start the queued follow-up probe.
+        assert!(begin_os_reduced_motion_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(in_flight);
+        assert!(!rerun_queued);
+
+        // Completing the follow-up with no further arrivals schedules no additional probe.
+        assert!(!finish_os_reduced_motion_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(!in_flight);
+        assert!(!rerun_queued);
+    }
+
+    #[test]
+    fn refresh_os_reduced_motion_skips_non_system_modes_and_refreshes_on_system_switch() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, _meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, _window, cx| {
+                // Reset in-flight flags so we can observe mode-gating cleanly.
+                root.os_reduced_motion_in_flight = false;
+                root.os_reduced_motion_rerun_queued = false;
+
+                // In On mode, refresh_os_reduced_motion must skip probing completely.
+                root.set_reduce_motion_mode(ReduceMotionMode::On, cx);
+                assert!(!root.os_reduced_motion_in_flight);
+                assert!(!root.os_reduced_motion_rerun_queued);
+                root.refresh_os_reduced_motion(cx);
+                assert!(!root.os_reduced_motion_in_flight);
+                assert!(!root.os_reduced_motion_rerun_queued);
+
+                // In Off mode, refresh_os_reduced_motion must also skip probing completely.
+                root.set_reduce_motion_mode(ReduceMotionMode::Off, cx);
+                assert!(!root.os_reduced_motion_in_flight);
+                assert!(!root.os_reduced_motion_rerun_queued);
+                root.refresh_os_reduced_motion(cx);
+                assert!(!root.os_reduced_motion_in_flight);
+                assert!(!root.os_reduced_motion_rerun_queued);
+
+                // Switching back to System must trigger a refresh so skipped probes do not leave stale state.
+                let started = Instant::now();
+                root.set_reduce_motion_mode(ReduceMotionMode::System, cx);
+                let dispatch_elapsed = started.elapsed();
+
+                if os_probe_should_run_in_background() {
+                    assert!(
+                        root.os_reduced_motion_in_flight,
+                        "switching to System on Linux must launch a background probe"
+                    );
+                    assert!(!root.os_reduced_motion_rerun_queued);
+                    assert!(
+                        dispatch_elapsed < Duration::from_millis(5),
+                        "UI-thread background dispatch should be sub-millisecond, got {dispatch_elapsed:?}"
+                    );
+
+                    // Overlapping focus refresh while in flight must coalesce rather than spawn concurrently.
+                    let coalesce_started = Instant::now();
+                    root.refresh_os_reduced_motion(cx);
+                    let coalesce_elapsed = coalesce_started.elapsed();
+                    assert!(root.os_reduced_motion_in_flight);
+                    assert!(root.os_reduced_motion_rerun_queued);
+                    assert!(
+                        coalesce_elapsed < Duration::from_millis(5),
+                        "coalesced refresh dispatch should be sub-millisecond, got {coalesce_elapsed:?}"
+                    );
+
+                    // Switching away from System while a probe is in flight must not keep rerunning
+                    // once the in-flight probe settles.
+                    root.set_reduce_motion_mode(ReduceMotionMode::Off, cx);
+                    assert!(!root.reduced_motion_enabled());
+                }
             })
             .unwrap();
 

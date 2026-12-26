@@ -50,6 +50,15 @@ pub fn os_prefers_reduced_motion() -> bool {
     platform::os_prefers_reduced_motion()
 }
 
+/// Returns `true` on platforms where [`os_prefers_reduced_motion`] performs
+/// blocking subprocess or filesystem I/O and should run on a background thread.
+///
+/// macOS (`NSWorkspace`) and Windows (`SystemParametersInfoW`) use fast
+/// in-process queries and remain synchronous on the main thread.
+pub const fn os_probe_should_run_in_background() -> bool {
+    cfg!(target_os = "linux")
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ffi::c_void;
@@ -125,29 +134,45 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use std::path::PathBuf;
-    use std::process::Command;
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use super::{parse_gtk_enable_animations, parse_kde_animation_factor};
 
+    const GSETTINGS_TIMEOUT: Duration = Duration::from_millis(500);
+    const GSETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
     pub fn os_prefers_reduced_motion() -> bool {
-        // 1. GNOME / freedesktop gsettings
-        if let Ok(output) = Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-            .output()
+        let config_dir = xdg_config_dir();
+        os_prefers_reduced_motion_with(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "enable-animations"],
+            GSETTINGS_TIMEOUT,
+            config_dir.as_deref(),
+        )
+    }
+
+    pub(crate) fn os_prefers_reduced_motion_with(
+        gsettings_bin: &str,
+        gsettings_args: &[&str],
+        gsettings_timeout: Duration,
+        config_dir: Option<&Path>,
+    ) -> bool {
+        // 1. GNOME / freedesktop gsettings (bounded wait so D-Bus stalls cannot pin a worker)
+        if let Some(stdout) =
+            run_command_stdout_with_timeout(gsettings_bin, gsettings_args, gsettings_timeout)
         {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                match stdout.trim() {
-                    "false" => return true,
-                    "true" => return false,
-                    _ => {}
-                }
+            match stdout.trim() {
+                "false" => return true,
+                "true" => return false,
+                _ => {}
             }
         }
 
         // 2. GTK 4 / GTK 3 settings.ini
-        if let Some(config_dir) = xdg_config_dir() {
+        if let Some(config_dir) = config_dir {
             for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
                 if let Ok(contents) = std::fs::read_to_string(config_dir.join(rel)) {
                     if let Some(enabled) = parse_gtk_enable_animations(&contents) {
@@ -165,6 +190,50 @@ mod platform {
         }
 
         false
+    }
+
+    pub(crate) fn run_command_stdout_with_timeout(
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Option<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut stdout = String::new();
+                    if let Some(mut pipe) = child.stdout.take() {
+                        let _ = pipe.read_to_string(&mut stdout);
+                    }
+                    return Some(stdout);
+                }
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(GSETTINGS_POLL_INTERVAL.min(deadline - now));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
     }
 
     fn xdg_config_dir() -> Option<PathBuf> {
@@ -275,5 +344,82 @@ mod tests {
             Some(false)
         );
         assert_eq!(parse_kde_animation_factor("[KDE]\nOther=0\n"), None);
+    }
+
+    #[test]
+    fn os_probe_background_flag_matches_target_os() {
+        assert_eq!(os_probe_should_run_in_background(), cfg!(target_os = "linux"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_probe_handles_gsettings_timeout_and_falls_back_to_config_files() {
+        use std::time::{Duration, Instant};
+
+        // Fast gsettings output is respected directly without reading config files.
+        assert!(platform::os_prefers_reduced_motion_with(
+            "sh",
+            &["-c", "printf 'false\\n'"],
+            Duration::from_millis(500),
+            None,
+        ));
+        assert!(!platform::os_prefers_reduced_motion_with(
+            "sh",
+            &["-c", "printf 'true\\n'"],
+            Duration::from_millis(500),
+            None,
+        ));
+
+        // Create temporary XDG config directory with GTK 4 settings.ini.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "komma-reduced-motion-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let gtk4_dir = tmp_dir.join("gtk-4.0");
+        std::fs::create_dir_all(&gtk4_dir).unwrap();
+        std::fs::write(
+            gtk4_dir.join("settings.ini"),
+            "[Settings]\ngtk-enable-animations = 0\n",
+        )
+        .unwrap();
+
+        // A stalled gsettings subprocess must be killed/reaped promptly and fall back to GTK config.
+        let started = Instant::now();
+        let reduced = platform::os_prefers_reduced_motion_with(
+            "sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(60),
+            Some(&tmp_dir),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            reduced,
+            "timed-out gsettings must fall back to gtk-4.0/settings.ini"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "bounded gsettings wait took too long: {elapsed:?}"
+        );
+
+        // Remove GTK config and verify KDE kdeglobals fallback after timeout.
+        std::fs::remove_dir_all(&gtk4_dir).unwrap();
+        std::fs::write(
+            tmp_dir.join("kdeglobals"),
+            "[KDE]\nAnimationDurationFactor=0\n",
+        )
+        .unwrap();
+        let reduced_kde = platform::os_prefers_reduced_motion_with(
+            "sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(60),
+            Some(&tmp_dir),
+        );
+        assert!(
+            reduced_kde,
+            "timed-out gsettings must fall back to kdeglobals when GTK config is absent"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
