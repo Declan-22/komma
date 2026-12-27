@@ -2397,7 +2397,6 @@ dependencies = [
 [[package]]
 name = "gpui_windows"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed.git?rev=91bf967e279fba3b326c096aeb66053cb2373547#91bf967e279fba3b326c096aeb66053cb2373547"
 dependencies = [
  "accesskit",
  "accesskit_windows",
