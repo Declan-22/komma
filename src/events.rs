@@ -5,9 +5,44 @@
 //!    so editing or checking them from Home or the Calendar popup stays 100% in sync with the note.
 //! 2. As standalone events in SQLite (`standalone_events`), created via `+ New` on Home.
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, Timelike};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, Timelike};
 
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, StandaloneEventRecord};
+
+const MIN_EVENT_YEAR: i32 = 1;
+const MAX_EVENT_YEAR: i32 = 9999;
+
+/// Parse a bounded 4-digit ISO-8601 date (`YYYY-MM-DD`, years `1..=9999`),
+/// rejecting signed extended-year syntax (e.g. `-262143-01-01`, `+262142-12-31`).
+fn parse_bounded_iso_date(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    let (year_str, _) = s.split_once('-')?;
+    if year_str.len() != 4 || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+    (MIN_EVENT_YEAR..=MAX_EVENT_YEAR)
+        .contains(&date.year())
+        .then_some(date)
+}
+
+/// Checked signed day offset for `NaiveDate` that never panics on out-of-range dates or offsets.
+pub(crate) fn checked_shift_days(date: NaiveDate, delta_days: i64) -> Option<NaiveDate> {
+    if delta_days >= 0 {
+        date.checked_add_days(Days::new(delta_days as u64))
+    } else {
+        date.checked_sub_days(Days::new(delta_days.unsigned_abs()))
+    }
+}
+
+/// Saturating signed day offset for `NaiveDate`, clamping to `NaiveDate::MIN` / `NaiveDate::MAX`.
+pub(crate) fn saturating_shift_days(date: NaiveDate, delta_days: i64) -> NaiveDate {
+    checked_shift_days(date, delta_days).unwrap_or(if delta_days >= 0 {
+        NaiveDate::MAX
+    } else {
+        NaiveDate::MIN
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventSchedule {
@@ -107,11 +142,11 @@ impl EventSchedule {
             };
 
         let (start_date, end_date) = if let Some((a, b)) = date_part.split_once("..") {
-            let sd = NaiveDate::parse_from_str(a.trim(), "%Y-%m-%d").ok()?;
-            let ed = NaiveDate::parse_from_str(b.trim(), "%Y-%m-%d").ok()?;
+            let sd = parse_bounded_iso_date(a)?;
+            let ed = parse_bounded_iso_date(b)?;
             (sd, if ed > sd { Some(ed) } else { None })
         } else {
-            let sd = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+            let sd = parse_bounded_iso_date(date_part)?;
             (sd, None)
         };
 
@@ -288,9 +323,9 @@ fn format_short_date_span(start: NaiveDate, end: Option<NaiveDate>, today: Naive
     let fmt_single = |d: NaiveDate| -> String {
         if d == today {
             "Today".to_string()
-        } else if d == today + chrono::Duration::days(1) {
+        } else if today.succ_opt() == Some(d) {
             "Tomorrow".to_string()
-        } else if d == today - chrono::Duration::days(1) {
+        } else if today.pred_opt() == Some(d) {
             "Yesterday".to_string()
         } else if d.year() == today.year() {
             d.format("%b %-d").to_string()
@@ -1029,7 +1064,7 @@ fn infer_schedule_from_prose(text: &str, ref_date: NaiveDate) -> Option<EventSch
         let tok = tokens[i].trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
         // ISO date: YYYY-MM-DD
         if tok.len() == 10 {
-            if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
+            if let Some(d) = parse_bounded_iso_date(tok) {
                 found_date = Some(d);
                 break;
             }
@@ -1059,7 +1094,7 @@ fn infer_schedule_from_prose(text: &str, ref_date: NaiveDate) -> Option<EventSch
                                 // If month is earlier in the year by >60 days, assume next year.
                                 let candidate = NaiveDate::from_ymd_opt(ref_date.year(), month, day);
                                 if let Some(c) = candidate {
-                                    if c + chrono::Duration::days(60) < ref_date {
+                                    if c.checked_add_days(Days::new(60)).is_some_and(|d| d < ref_date) {
                                         ref_date.year() + 1
                                     } else {
                                         ref_date.year()
@@ -1161,7 +1196,7 @@ fn next_weekday_after(today: NaiveDate, target: chrono::Weekday, force_next_week
     if force_next_week && delta < 7 {
         delta += 7;
     }
-    today + chrono::Duration::days(delta)
+    saturating_shift_days(today, delta)
 }
 
 fn fmt_short_sublabel(d: NaiveDate) -> String {
@@ -1372,9 +1407,10 @@ fn match_date_phrase(raw: &str, today: NaiveDate) -> Vec<(String, NaiveDate, Opt
                 let unit = parts.next().unwrap_or("days");
                 let days = if unit.starts_with('w') { n * 7 } else { n };
                 if (0..=365).contains(&days) {
-                    let date = today + chrono::Duration::days(days);
-                    let lbl = format_short_date_span(date, None, today);
-                    return vec![(lbl, date, None)];
+                    if let Some(date) = today.checked_add_days(Days::new(days as u64)) {
+                        let lbl = format_short_date_span(date, None, today);
+                        return vec![(lbl, date, None)];
+                    }
                 }
             }
         }
@@ -1451,23 +1487,20 @@ fn match_date_phrase(raw: &str, today: NaiveDate) -> Vec<(String, NaiveDate, Opt
             out.push(("Today".to_string(), today, suffix_of("today", core)));
         }
         if "tomorrow".starts_with(core) {
-            out.push((
-                "Tomorrow".to_string(),
-                today + chrono::Duration::days(1),
-                suffix_of("tomorrow", core),
-            ));
+            if let Some(tom) = today.succ_opt() {
+                out.push(("Tomorrow".to_string(), tom, suffix_of("tomorrow", core)));
+            }
         }
         if "yesterday".starts_with(core) {
-            out.push((
-                "Yesterday".to_string(),
-                today - chrono::Duration::days(1),
-                suffix_of("yesterday", core),
-            ));
+            if let Some(yest) = today.pred_opt() {
+                out.push(("Yesterday".to_string(), yest, suffix_of("yesterday", core)));
+            }
         }
     }
     if q == "next" || "next week".starts_with(&q) {
-        let d = today + chrono::Duration::days(7);
-        out.push(("Next week".to_string(), d, suffix_of("next week", &q)));
+        if let Some(d) = today.checked_add_days(Days::new(7)) {
+            out.push(("Next week".to_string(), d, suffix_of("next week", &q)));
+        }
     }
 
     let weekdays: [(&str, &str, chrono::Weekday); 7] = [
@@ -1590,28 +1623,29 @@ fn split_date_and_time_query(s: &str) -> (&str, Option<&str>) {
 pub fn parse_at_date_suggestions(query: &str, today: NaiveDate) -> Vec<DateSuggestion> {
     let q = query.trim_start();
     if q.is_empty() {
-        let tom = today + chrono::Duration::days(1);
-        let next_wk = today + chrono::Duration::days(7);
-        return vec![
-            DateSuggestion {
-                label: "Today".to_string(),
-                sublabel: fmt_short_sublabel(today),
-                ghost_suffix: None,
-                schedule: EventSchedule::on_date(today),
-            },
-            DateSuggestion {
+        let mut out = vec![DateSuggestion {
+            label: "Today".to_string(),
+            sublabel: fmt_short_sublabel(today),
+            ghost_suffix: None,
+            schedule: EventSchedule::on_date(today),
+        }];
+        if let Some(tom) = today.succ_opt() {
+            out.push(DateSuggestion {
                 label: "Tomorrow".to_string(),
                 sublabel: fmt_short_sublabel(tom),
                 ghost_suffix: None,
                 schedule: EventSchedule::on_date(tom),
-            },
-            DateSuggestion {
+            });
+        }
+        if let Some(next_wk) = today.checked_add_days(Days::new(7)) {
+            out.push(DateSuggestion {
                 label: "Next week".to_string(),
                 sublabel: fmt_short_sublabel(next_wk),
                 ghost_suffix: None,
                 schedule: EventSchedule::on_date(next_wk),
-            },
-        ];
+            });
+        }
+        return out;
     }
 
     // Range syntax: `lhs → rhs`, `lhs -> rhs`, `lhs – rhs` (plus pending `lhs -` before `>`)
@@ -1717,7 +1751,9 @@ pub fn parse_at_date_suggestions(query: &str, today: NaiveDate) -> Vec<DateSugge
         // Case B: multi-day date range, with optional start & end times
         // (e.g. `@today → fri`, `@dec 26 → dec 29`, `@today 9am → tomorrow 5pm`)
         if rhs_trim.is_empty() {
-            let next_day = start_date + chrono::Duration::days(1);
+            let Some(next_day) = start_date.checked_add_days(Days::new(1)) else {
+                return Vec::new();
+            };
             let sched = EventSchedule {
                 start_date,
                 start_time: start_time_opt,
@@ -1744,7 +1780,10 @@ pub fn parse_at_date_suggestions(query: &str, today: NaiveDate) -> Vec<DateSugge
         if let Some(rtq) = rhs_time_q {
             if let Some((_, mut end_date, _)) = rhs_dates.into_iter().next() {
                 if end_date < start_date {
-                    end_date = start_date + chrono::Duration::days(7);
+                    let Some(shifted) = start_date.checked_add_days(Days::new(7)) else {
+                        return out;
+                    };
+                    end_date = shifted;
                 }
                 if let Some((et_primary, et_alt, ghost)) = parse_at_time_with_ghost(rtq, None) {
                     let s1 = EventSchedule {
@@ -1780,7 +1819,10 @@ pub fn parse_at_date_suggestions(query: &str, today: NaiveDate) -> Vec<DateSugge
 
         for (_, mut end_date, ghost) in rhs_dates.into_iter().take(3) {
             if end_date < start_date {
-                end_date = start_date + chrono::Duration::days(7);
+                let Some(shifted) = start_date.checked_add_days(Days::new(7)) else {
+                    continue;
+                };
+                end_date = shifted;
             }
             let sched = EventSchedule {
                 start_date,
@@ -2328,5 +2370,98 @@ mod tests {
         assert!(scheduled.iter().any(|item| item.title == "Standalone En-dash"
             && item.schedule.as_ref().and_then(|s| s.start_time) == t12
             && item.schedule.as_ref().and_then(|s| s.end_time) == t13));
+    }
+
+    #[test]
+    fn schedule_parse_rejects_out_of_range_and_extended_years() {
+        let rejected = [
+            "-262143-01-01",
+            "-262143-01-01..-262143-01-02",
+            "+262142-12-31",
+            "2026-12-21..+262142-12-31",
+            "-2026-12-21",
+            "+2026-12-21",
+            "0000-01-01",
+            "10000-01-01",
+        ];
+
+        for raw in rejected {
+            assert_eq!(
+                EventSchedule::parse(raw),
+                None,
+                "EventSchedule::parse should reject {raw}"
+            );
+            let (_, _, bracketed_sched, _) = parse_event_line(&format!("[{raw}] Boundary Event"));
+            assert_eq!(
+                bracketed_sched, None,
+                "parse_event_line should reject bracketed {raw}"
+            );
+            let (_, _, trailing_sched, _) = parse_event_line(&format!("Boundary Event @{{{raw}}}"));
+            assert_eq!(
+                trailing_sched, None,
+                "parse_event_line should reject trailing {raw}"
+            );
+        }
+
+        // Valid 4-digit ISO dates and ranges continue to parse cleanly.
+        let single = EventSchedule::parse("2026-12-21").expect("valid ISO date should parse");
+        assert_eq!(
+            single.start_date,
+            NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()
+        );
+        assert_eq!(single.end_date, None);
+
+        let range =
+            EventSchedule::parse("2026-12-21..2026-12-25").expect("valid ISO range should parse");
+        assert_eq!(
+            range.start_date,
+            NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()
+        );
+        assert_eq!(
+            range.end_date,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap())
+        );
+
+        let (_, title, parsed_range, _) =
+            parse_event_line("[2026-12-21..2026-12-25] Holiday Break");
+        assert_eq!(title, "Holiday Break");
+        assert_eq!(parsed_range, Some(range));
+
+        assert_eq!(
+            EventSchedule::parse("0001-01-01").map(|s| s.start_date),
+            NaiveDate::from_ymd_opt(1, 1, 1)
+        );
+        assert_eq!(
+            EventSchedule::parse("9999-12-31").map(|s| s.start_date),
+            NaiveDate::from_ymd_opt(9999, 12, 31)
+        );
+    }
+
+    #[test]
+    fn date_shift_and_suggestions_handle_naive_date_boundaries_without_panicking() {
+        assert_eq!(checked_shift_days(NaiveDate::MIN, -1), None);
+        assert_eq!(checked_shift_days(NaiveDate::MAX, 1), None);
+        assert_eq!(checked_shift_days(NaiveDate::MIN, i64::MIN), None);
+        assert_eq!(checked_shift_days(NaiveDate::MAX, i64::MAX), None);
+        assert_eq!(saturating_shift_days(NaiveDate::MIN, -1), NaiveDate::MIN);
+        assert_eq!(saturating_shift_days(NaiveDate::MAX, 1), NaiveDate::MAX);
+        assert_eq!(
+            saturating_shift_days(NaiveDate::MIN, i64::MIN),
+            NaiveDate::MIN
+        );
+        assert_eq!(
+            saturating_shift_days(NaiveDate::MAX, i64::MAX),
+            NaiveDate::MAX
+        );
+
+        for boundary in [NaiveDate::MIN, NaiveDate::MAX] {
+            let _ = parse_at_date_suggestions("", boundary);
+            let _ = parse_at_date_suggestions("today -> ", boundary);
+            let _ = parse_at_date_suggestions("today -> yesterday", boundary);
+            let _ = parse_at_date_suggestions("today -> yesterday 5pm", boundary);
+            let _ = parse_at_date_suggestions("tomorrow", boundary);
+            let _ = parse_at_date_suggestions("yesterday", boundary);
+            let _ = parse_at_date_suggestions("next week", boundary);
+        }
     }
 }

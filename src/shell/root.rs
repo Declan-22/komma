@@ -5502,7 +5502,8 @@ impl RootView {
         let changed_week = (old_date - date).num_days().abs() >= 7
             || old_date.iso_week() != date.iso_week();
         if changed_week {
-            let old_week_start = old_date - chrono::Duration::days(old_dow as i64);
+            let old_week_start =
+                crate::events::saturating_shift_days(old_date, -(old_dow as i64));
             self.home_week_prev_start = Some(old_week_start);
             self.home_week_slide_dir = if date > old_date { 1.0 } else { -1.0 };
             self.fades.insert("home-wk-slide".to_string(), 0.0);
@@ -5522,7 +5523,7 @@ impl RootView {
     }
 
     pub fn shift_home_calendar_day(&mut self, delta_days: i64, cx: &mut Context<Self>) {
-        let next = self.home_calendar_date + chrono::Duration::days(delta_days);
+        let next = crate::events::saturating_shift_days(self.home_calendar_date, delta_days);
         self.set_home_calendar_date(next, cx);
     }
 

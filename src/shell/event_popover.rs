@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use gpui::{
     AnyElement, BoxShadow, FontWeight, MouseButton, Point, ScrollHandle, WeakEntity, Window,
     canvas, deferred, div, prelude::*, px, rgba, svg,
@@ -555,8 +555,8 @@ pub fn render_event_popover(
                             })
                     };
 
-                    let prev_d = view_date - Duration::days(1);
-                    let next_d = view_date + Duration::days(1);
+                    let prev_d = view_date.pred_opt();
+                    let next_d = view_date.succ_opt();
 
                     el.child(
                         div()
@@ -589,8 +589,8 @@ pub fn render_event_popover(
                                         "ep-nav-l",
                                         "Previous day",
                                         CHEV_L_SVG,
-                                        true,
-                                        prev_d,
+                                        prev_d.is_some(),
+                                        prev_d.unwrap_or(view_date),
                                         root.clone(),
                                     ))
                                     .child(
@@ -621,8 +621,8 @@ pub fn render_event_popover(
                                         "ep-nav-r",
                                         "Next day",
                                         CHEV_R_SVG,
-                                        true,
-                                        next_d,
+                                        next_d.is_some(),
+                                        next_d.unwrap_or(view_date),
                                         root.clone(),
                                     ))
                                     .child(nav_btn(
