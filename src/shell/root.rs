@@ -9,21 +9,25 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local};
+use chrono::Local;
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseMoveEvent, Point, Render, ScrollHandle, Window, canvas, deferred, div, fill,
-    point, prelude::*, px, rgba, size as gpui_size, svg,
+    AnyElement, Bounds, ClipboardItem, Context, FocusHandle, Font, FontFeatures, FontStyle,
+    FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseMoveEvent, Point, Render,
+    ScrollHandle, StyledText, TextRun, Window, canvas, deferred, div, fill, point, prelude::*, px,
+    rgba, size as gpui_size, svg,
 };
 
 use super::ClickableControl;
 use super::calendar_ui::{
-    EventModalState, compute_home_events_height, render_home_coming_up,
+    EventModalState, TimelineDragMode, compute_home_events_height, render_home_coming_up,
 };
 use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
-use super::event_popover::render_event_popover;
+use super::event_popover::{
+    EP_INPUT_FONT_REM, EP_MDAY_H_REM, EP_SUGG_ROW_H_REM, TIMELINE_HOUR_H_REM,
+    peer_day_block_range, render_event_popover,
+};
 use super::menu::{MenuItem, default_menus};
 use super::modals::{
     CreateModalField, CreateModalKind, CreateModalState, DeleteConfirmModalState, DeleteTarget,
@@ -560,7 +564,7 @@ pub struct RootView {
     title_cursor: usize,
     title_anchor: Option<usize>,
     title_selecting: bool,
-    title_origin_x: Rc<Cell<f32>>,
+    title_bounds: Rc<Cell<(f32, f32, f32)>>,
     undo_stack: VecDeque<String>,
     redo_stack: Vec<String>,
     pending_saves: PendingSaveState,
@@ -682,6 +686,7 @@ pub struct RootView {
     home_week_prev_start: Option<chrono::NaiveDate>,
     home_week_slide_dir: f32,
     pub event_modal: Option<EventModalState>,
+    last_event_modal: Option<EventModalState>,
     /// Stage while editing an inline Event block:
     /// 0 = typing event name before `@date`, 1 = inside `@date` modal, 2 = after `@date` on same line.
     event_edit_stage: u8,
@@ -890,6 +895,7 @@ impl RootView {
             home_week_prev_start: None,
             home_week_slide_dir: 1.0,
             event_modal: None,
+            last_event_modal: None,
             event_edit_stage: 0,
             event_edit_block: None,
             settings_modal_open: false,
@@ -934,7 +940,7 @@ impl RootView {
             title_cursor: 0,
             title_anchor: None,
             title_selecting: false,
-            title_origin_x: Rc::new(Cell::new(0.0)),
+            title_bounds: Rc::new(Cell::new((0.0, 0.0, 0.0))),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             pending_saves: PendingSaveState::default(),
@@ -1162,14 +1168,16 @@ impl RootView {
             ReduceMotionMode::On => 1.0_f32,
             ReduceMotionMode::Off => 2.0_f32,
         };
+        if !was_reduced && self.reduced_motion_enabled() {
+            self.snap_active_animations_for_reduced_motion(cx);
+        }
         if prev != mode {
             self.fades
                 .entry("settings-motion-pos".to_string())
                 .or_insert(to_pos(prev));
-            self.animate_fade("settings-motion-pos", to_pos(mode), cx);
-        }
-        if !was_reduced && self.reduced_motion_enabled() {
-            self.snap_active_animations_for_reduced_motion(cx);
+            // Always slide the Reduce Motion toggle's own pill smoothly for tactile feedback,
+            // even when transitioning into `On`.
+            self.animate_fade_always("settings-motion-pos", to_pos(mode), cx);
         } else {
             cx.notify();
         }
@@ -1475,6 +1483,10 @@ impl RootView {
             cx.notify();
             return;
         }
+        self.animate_fade_always(key, target, cx);
+    }
+
+    fn animate_fade_always(&mut self, key: &str, target: f32, cx: &mut Context<Self>) {
         self.fade_targets.insert(key.to_string(), target);
         if self.fade_animating {
             return;
@@ -1498,14 +1510,30 @@ impl RootView {
                                 0.14
                             } else if k == "rec-pill-exp" || k == "tab-left-fade" {
                                 0.18
-                            } else if k.starts_with("vtab-exp-") {
+                            } else if k.starts_with("vtab-exp-") || k == "settings-motion-pos" {
                                 0.24
                             } else if k.starts_with("tr-chk-val-") {
                                 0.26
                             } else if k == "tr-jump-pill" {
                                 0.28
-                            } else if k == "home-wk-slide" || k == "home-ev-h" {
-                                0.30
+                            } else if k == "home-wk-slide"
+                                || k == "home-ev-h"
+                                || k == "ep-drawer-w"
+                                || k == "ep-modal-fade"
+                                || k == "ep-sugg-h"
+                                || k == "ep-mday-h"
+                                || k == "ep-ad-h"
+                                || k == "ep-mday-pos"
+                                || k == "ep-date-anim"
+                                || k == "ep-blk-op"
+                                || k == "ep-blk-start"
+                                || k == "ep-blk-end"
+                                || k == "ep-pos-x"
+                                || k == "ep-pos-y"
+                                || k == "ep-active-border"
+                                || k == "ep-prev-border"
+                            {
+                                0.24
                             } else {
                                 0.44
                             };
@@ -1516,10 +1544,23 @@ impl RootView {
                                 || k.starts_with("vtab-exp-")
                                 || k.starts_with("tr-chk-val-")
                                 || k == "home-wk-slide"
+                                || k == "ep-drawer-w"
+                                || k == "ep-modal-fade"
+                                || k == "ep-mday-pos"
+                                || k == "ep-date-anim"
+                                || k == "ep-blk-op"
                             {
                                 0.01
-                            } else if k == "home-ev-h" {
-                                0.6
+                            } else if k == "home-ev-h"
+                                || k == "ep-sugg-h"
+                                || k == "ep-mday-h"
+                                || k == "ep-ad-h"
+                                || k == "ep-blk-start"
+                                || k == "ep-blk-end"
+                                || k == "ep-pos-x"
+                                || k == "ep-pos-y"
+                            {
+                                0.5
                             } else {
                                 0.02
                             };
@@ -1927,7 +1968,7 @@ impl RootView {
         let map = self.tab_widths.borrow();
         let count = self.tabs.len();
         let overlap = if count > 1 { (count - 1) as f32 } else { 0.0 };
-        let strip_pad = (28.0 * self.ui_scale).ceil();
+        let strip_pad = (28.0 * 1.15 * self.ui_scale).ceil();
         strip_pad
             + self
                 .tabs
@@ -4123,35 +4164,34 @@ impl RootView {
         if let Some(b) = self.note_doc.blocks.get_mut(am.block_idx) {
             let s_byte = NoteDoc::byte_index_at(&b.text, am.at_col);
             let e_byte = NoteDoc::byte_index_at(&b.text, self.note_doc.cursor_col);
-            let before = b.text[..s_byte].trim_end().to_string();
-            let after = b.text[e_byte..].trim_start().to_string();
+            let token = format!("@{}", chosen.schedule.format_chip(today));
+            let token_chars = token.chars().count();
+            let needs_trailing_space = b
+                .text
+                .get(e_byte..)
+                .is_none_or(|rest| !rest.starts_with(char::is_whitespace));
+            let replacement = if needs_trailing_space {
+                format!("{token} ")
+            } else {
+                token
+            };
+            b.text.replace_range(s_byte..e_byte, &replacement);
             let checked = match b.kind {
                 super::note_editor::BlockKind::Checklist { checked } => Some(checked),
                 super::note_editor::BlockKind::Event { checked } => checked,
                 _ => None,
             };
             b.kind = super::note_editor::BlockKind::Event { checked };
-            b.text = before;
-            if !after.is_empty() {
-                if b.trailing_text.is_empty() {
-                    b.trailing_text = after;
-                } else {
-                    b.trailing_text = format!("{after} {}", b.trailing_text);
-                }
-            }
             b.schedule = Some(chosen.schedule);
+            b.event_span = Some((am.at_col, am.at_col + token_chars));
+            b.trailing_text.clear();
             self.note_doc.cursor_block = am.block_idx;
-            self.note_doc.cursor_col = b.text.chars().count();
+            self.note_doc.cursor_col = am.at_col + token_chars + usize::from(needs_trailing_space);
             self.note_doc.anchor = None;
         }
-        // Enter trailing-text stage right after the newly spawned `@date` chip
-        self.event_edit_block = Some(am.block_idx);
-        self.event_edit_stage = 2;
+        self.event_edit_block = None;
+        self.event_edit_stage = 0;
         self.invalidate_note_block_height(am.block_idx);
-        // Trigger smooth fade + slide spawn animation on the new event chip
-        let spawn_key = format!("evt-chip-spawn-{}", am.block_idx);
-        self.fades.insert(spawn_key.clone(), 0.0);
-        self.animate_fade(&spawn_key, 1.0, cx);
         self.push_undo(prev);
         self.redo_stack.clear();
         self.save_active_notes(cx);
@@ -4224,6 +4264,15 @@ impl RootView {
             if click_count == 2 {
                 self.note_doc.select_word_at(idx, col);
                 self.note_selecting = false;
+            } else if click_count == 1
+                && !shift
+                && self.is_pos_in_event_span(idx, click_x, click_y, window).is_some()
+            {
+                // Act like a clickable button: open the event popover WITHOUT placing a text caret inside `@date`.
+                let anchor_pos = self.is_pos_in_event_span(idx, click_x, click_y, window);
+                self.note_selecting = false;
+                self.open_event_modal_for_current_note_block_at(idx, false, anchor_pos, cx);
+                return;
             } else {
                 self.note_doc.set_cursor(idx, col, shift);
                 self.note_selecting = true;
@@ -4231,6 +4280,107 @@ impl RootView {
         }
         self.reset_caret_blink();
         cx.notify();
+    }
+
+    /// Returns `Some((anchor_x, anchor_bottom_y))` if `(px_x, px_y)` lies directly over
+    /// block `idx`'s committed inline `@date` token, or `None` otherwise.
+    fn is_pos_in_event_span(
+        &self,
+        idx: usize,
+        px_x: f32,
+        px_y: f32,
+        window: &mut Window,
+    ) -> Option<(f32, f32)> {
+        let b = self.note_doc.blocks.get(idx)?;
+        let (es, ee) = b.event_span?;
+        let (ox, oy, w, _) = self.block_text_bounds.borrow().get(&idx).copied()?;
+        let rel_x = px_x - ox;
+        let rel_y = px_y - oy;
+        let scale = window.rem_size().as_f32() / 16.0;
+        let (base_size, base_line_h, weight) = match b.kind.heading_level() {
+            1 => (17.5, 26.0, FontWeight::BOLD),
+            2 => (15.0, 23.0, FontWeight::SEMIBOLD),
+            _ => (14.5, 22.0, FontWeight::NORMAL),
+        };
+        let line_h = base_line_h * scale;
+        let s_b = NoteDoc::byte_index_at(&b.text, es);
+        let e_b = NoteDoc::byte_index_at(&b.text, ee);
+        let font = Font {
+            family: FONT_UI.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight,
+            style: FontStyle::Normal,
+        };
+        let run = TextRun {
+            len: b.text.len(),
+            font,
+            color: rgba(0xffffffff).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let wrap_opt = if w > 10.0 { Some(px(w)) } else { None };
+        let lines = window
+            .text_system()
+            .shape_text(
+                b.text.clone().into(),
+                px(base_size * scale),
+                &[run],
+                wrap_opt,
+                None,
+            )
+            .ok()?;
+        let wl = lines.first()?;
+        let p0 = wl.position_for_index(s_b, px(line_h))?;
+        let p1 = wl.position_for_index(e_b, px(line_h))?;
+        let (x0, y0) = (p0.x.as_f32(), p0.y.as_f32());
+        let (x1, y1) = (p1.x.as_f32(), p1.y.as_f32());
+        let hit = if (y0 - y1).abs() < 1.0 {
+            rel_y >= y0 && rel_y < y0 + line_h && rel_x >= x0 && rel_x <= x1
+        } else {
+            (rel_y >= y0 && rel_y < y0 + line_h && rel_x >= x0)
+                || (rel_y >= y1 && rel_y < y1 + line_h && rel_x <= x1)
+                || (rel_y >= y0 + line_h && rel_y < y1)
+        };
+        if hit {
+            Some((ox + x0, oy + y1 + line_h + 6.0))
+        } else {
+            None
+        }
+    }
+
+    pub fn update_event_span_hover(
+        &mut self,
+        idx: usize,
+        move_x: f32,
+        move_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inside = self.is_pos_in_event_span(idx, move_x, move_y, window).is_some();
+        let key = format!("evt-span-hov-{idx}");
+        let target = if inside { 1.0 } else { 0.0 };
+        let cur = self
+            .fade_targets
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| self.fade(&key));
+        if (cur - target).abs() > 0.001 {
+            self.animate_fade(&key, target, cx);
+        }
+    }
+
+    pub fn clear_event_span_hover(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let key = format!("evt-span-hov-{idx}");
+        let cur = self
+            .fade_targets
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| self.fade(&key));
+        if cur > 0.001 {
+            self.animate_fade(&key, 0.0, cx);
+        }
     }
 
     pub fn drag_extend_note_select(
@@ -4325,6 +4475,20 @@ impl RootView {
         Duration::from_millis(rem_ms.max(1) as u64)
     }
 
+    /// True when no modal/popover dialog is currently open on top of the main view.
+    fn no_modal_open(&self) -> bool {
+        self.create_modal.as_ref().is_none_or(|m| m.closing)
+            && self.speaker_merge_modal.as_ref().is_none_or(|m| m.closing)
+            && !self.settings_modal_open
+            && self.delete_modal.is_none()
+            && self.event_modal.is_none()
+    }
+
+    /// True only when no modal or overlay is occluding the main page's text inputs.
+    fn background_inputs_active(&self) -> bool {
+        self.no_modal_open() && self.overlays.is_empty()
+    }
+
     fn has_active_caret(&self, window: &Window) -> bool {
         self.has_active_caret_for_focus(window.is_window_active(), self.focus.is_focused(window))
     }
@@ -4345,8 +4509,11 @@ impl RootView {
         if self.settings_modal_open {
             return self.settings_tab == SettingsTab::Dictionary;
         }
-        if self.delete_modal.is_some() || self.event_modal.is_some() {
+        if self.delete_modal.is_some() {
             return false;
+        }
+        if self.event_modal.is_some() {
+            return true;
         }
         if !self.overlays.is_empty() {
             return false;
@@ -4726,6 +4893,168 @@ impl RootView {
         self.set_home_calendar_date(next, cx);
     }
 
+    fn container_color_for_meeting(&self, meeting_id: i64) -> Option<u32> {
+        let m = self.meetings.iter().find(|m| m.id == meeting_id)?;
+        if let Some(fid) = m.folder_id {
+            if let Some(f) = self.folders.iter().find(|f| f.id == fid) {
+                return Some(f.color);
+            }
+        }
+        if let Some(s) = self.spaces.iter().find(|s| s.id == m.space_id) {
+            return Some(s.color);
+        }
+        None
+    }
+
+    fn init_event_popover_state(&mut self, mut st: EventModalState, cx: &mut Context<Self>) {
+        // Clear any lingering tooltip from background buttons before opening the popover
+        self.toolbar_tooltip_hover = None;
+        self.toolbar_tooltip_display = None;
+        self.toolbar_tooltip_progress = 0.0;
+        if self.home_events_dirty {
+            self.home_scheduled_cache = collect_scheduled_home_items(
+                &self.meetings,
+                &self.standalone_events,
+                &self.spaces,
+                &self.folders,
+            );
+            self.home_events_dirty = false;
+        }
+        let has_blk = st.day_block_range().is_some();
+        let (s_mins, e_mins) = st
+            .day_block_range()
+            .map(|(s, e, _, _)| (s, e))
+            .unwrap_or_else(|| (st.start_minutes(), st.end_minutes()));
+        self.fades.insert("ep-blk-start".to_string(), s_mins);
+        self.fade_targets.insert("ep-blk-start".to_string(), s_mins);
+        self.fades.insert("ep-blk-end".to_string(), e_mins);
+        self.fade_targets.insert("ep-blk-end".to_string(), e_mins);
+        let blk_op = if has_blk { 1.0 } else { 0.0 };
+        self.fades.insert("ep-blk-op".to_string(), blk_op);
+        self.fade_targets.insert("ep-blk-op".to_string(), blk_op);
+        self.fades.remove("ep-pos-x");
+        self.fade_targets.remove("ep-pos-x");
+        self.fades.remove("ep-pos-y");
+        self.fade_targets.remove("ep-pos-y");
+        self.fades.insert("ep-active-border".to_string(), 1.0);
+        self.fade_targets.remove("ep-active-border");
+        self.fades.remove("ep-prev-border");
+        self.fade_targets.remove("ep-prev-border");
+        self.fades.insert("ep-sugg-h".to_string(), 0.0);
+        self.fade_targets.insert("ep-sugg-h".to_string(), 0.0);
+        let init_mday_h = EP_MDAY_H_REM;
+        self.fades.insert("ep-mday-h".to_string(), init_mday_h);
+        self.fade_targets.insert("ep-mday-h".to_string(), init_mday_h);
+        self.fades.insert("ep-date-anim".to_string(), 1.0);
+        self.fade_targets.insert("ep-date-anim".to_string(), 1.0);
+        self.fades.insert("ep-date-dir".to_string(), 1.0);
+        let init_ad_h = if st.has_date && !has_blk { 29.0 } else { 0.0 };
+        self.fades.insert("ep-ad-h".to_string(), init_ad_h);
+        self.fade_targets.insert("ep-ad-h".to_string(), init_ad_h);
+        if self.fade("ep-modal-fade") <= 0.01 {
+            self.fades.insert("ep-modal-fade".to_string(), 0.0);
+        }
+        // Auto-scroll timeline so ~1.5 hours above the event's start hour are visible
+        let scroll_hours = ((s_mins / 60.0) - 1.5).clamp(0.0, 17.0);
+        let scale = (18.4 * self.ui_scale) / 16.0;
+        self.event_popover_scroll
+            .set_offset(point(px(0.0), px(-(scroll_hours * TIMELINE_HOUR_H_REM * scale))));
+        st.progress = 1.0;
+        self.last_event_modal = Some(st.clone());
+        self.event_modal = Some(st);
+        self.push_overlay(OverlayKind::EventPopover, 0);
+        self.animate_fade("ep-modal-fade", 1.0, cx);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn event_popover_query_mouse_down(
+        &mut self,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(m) = self.event_modal.as_mut() {
+            m.query
+                .handle_mouse_down(window, abs_x, EP_INPUT_FONT_REM, clicks, shift);
+        }
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn event_popover_query_mouse_move(
+        &mut self,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(m) = self.event_modal.as_mut() {
+            if m.query
+                .handle_mouse_move(window, abs_x, EP_INPUT_FONT_REM)
+            {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_event_popover_suggestion(&mut self, sched: EventSchedule, cx: &mut Context<Self>) {
+        if let Some(m) = self.event_modal.as_mut() {
+            m.apply_schedule(&sched);
+            m.sync_query_from_schedule();
+        }
+        self.sync_event_block_anim(cx);
+    }
+
+    pub fn set_event_popover_view_date(
+        &mut self,
+        d: chrono::NaiveDate,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = self
+            .event_modal
+            .as_ref()
+            .map(|m| if d >= m.view_date { 1.0 } else { -1.0 })
+            .unwrap_or(1.0);
+        if let Some(m) = self.event_modal.as_mut() {
+            if m.view_date == d {
+                return;
+            }
+            m.view_date = d;
+            if let Some((s, e, _, _)) = m.day_block_range() {
+                self.animate_fade("ep-blk-op", 1.0, cx);
+                self.animate_fade("ep-blk-start", s, cx);
+                self.animate_fade("ep-blk-end", e, cx);
+                let scroll_hours = ((s / 60.0) - 1.5).clamp(0.0, 17.0);
+                let scale = (18.4 * self.ui_scale) / 16.0;
+                self.event_popover_scroll
+                    .set_offset(point(px(0.0), px(-(scroll_hours * TIMELINE_HOUR_H_REM * scale))));
+            } else {
+                self.animate_fade("ep-blk-op", 0.0, cx);
+            }
+        }
+        self.fades.insert("ep-date-dir".to_string(), dir);
+        self.fades.insert("ep-date-anim".to_string(), 0.0);
+        self.animate_fade("ep-date-anim", 1.0, cx);
+        cx.notify();
+    }
+
+    pub fn sync_event_block_anim(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.event_modal.as_ref() {
+            if let Some((s, e, _, _)) = m.day_block_range() {
+                self.animate_fade("ep-blk-op", 1.0, cx);
+                self.animate_fade("ep-blk-start", s, cx);
+                self.animate_fade("ep-blk-end", e, cx);
+                return;
+            } else {
+                self.animate_fade("ep-blk-op", 0.0, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
     pub fn open_event_modal(
         &mut self,
         source: EventSource,
@@ -4735,10 +5064,115 @@ impl RootView {
         checked: bool,
         cx: &mut Context<Self>,
     ) {
+        let container_color = match source {
+            EventSource::NoteBlock { meeting_id, .. } => self.container_color_for_meeting(meeting_id),
+            EventSource::Standalone(_) => None,
+        };
         let mut st = EventModalState::from_item(source, title, schedule, checkable, checked);
-        st.progress = 1.0;
-        self.event_modal = Some(st);
-        self.push_overlay(OverlayKind::EventPopover, 0);
+        st.container_color = container_color;
+        self.init_event_popover_state(st, cx);
+    }
+
+    pub fn begin_event_timeline_drag(
+        &mut self,
+        mode: TimelineDragMode,
+        mouse_y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = self.event_modal.as_mut() else {
+            return;
+        };
+        let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+        let px_per_min = (TIMELINE_HOUR_H_REM * scale) / 60.0;
+        let clicked_mins = ((mouse_y - m.timeline_origin_y.get()) / px_per_min).round() as i32;
+        m.drag_mode = Some(match mode {
+            TimelineDragMode::Move {
+                grab_offset_mins: cur_start,
+                duration_mins,
+            } => TimelineDragMode::Move {
+                grab_offset_mins: clicked_mins - cur_start,
+                duration_mins,
+            },
+            other => other,
+        });
+        cx.notify();
+    }
+
+    pub fn update_event_timeline_drag(
+        &mut self,
+        mouse_y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = self.event_modal.as_mut() else {
+            return;
+        };
+        let Some(mode) = m.drag_mode else {
+            return;
+        };
+        let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+        let px_per_min = (TIMELINE_HOUR_H_REM * scale) / 60.0;
+        let raw_mins = (mouse_y - m.timeline_origin_y.get()) / px_per_min;
+        let snap15 = |v: f32| -> i32 { ((v / 15.0).round() as i32) * 15 };
+
+        let is_multi = m.end_date.is_some_and(|ed| ed > m.start_date);
+        let cur_start = (m.start_hour * 60 + m.start_min) as i32;
+        let cur_end = if m.has_end_time {
+            ((m.end_hour * 60 + m.end_min) as i32).max(if is_multi { 15 } else { cur_start + 15 })
+        } else {
+            (cur_start + 60).min(24 * 60)
+        };
+
+        let (vis_start, vis_end) = match mode {
+            TimelineDragMode::Move {
+                grab_offset_mins,
+                duration_mins,
+            } => {
+                let dur = duration_mins.clamp(15, 24 * 60);
+                let s = snap15(raw_mins - grab_offset_mins as f32).clamp(0, 24 * 60 - dur);
+                let e = s + dur;
+                m.has_time = true;
+                m.start_hour = (s / 60).clamp(0, 23) as u32;
+                m.start_min = (s % 60).clamp(0, 59) as u32;
+                let ce = e.min(23 * 60 + 59);
+                m.end_hour = (ce / 60).clamp(0, 23) as u32;
+                m.end_min = (ce % 60).clamp(0, 59) as u32;
+                (s, e)
+            }
+            TimelineDragMode::ResizeTop => {
+                let upper = if is_multi {
+                    23 * 60 + 45
+                } else {
+                    (cur_end - 15).max(0)
+                };
+                let s = snap15(raw_mins).clamp(0, upper);
+                m.has_time = true;
+                if !is_multi {
+                    m.has_end_time = true;
+                }
+                m.start_hour = (s / 60).clamp(0, 23) as u32;
+                m.start_min = (s % 60).clamp(0, 59) as u32;
+                (s, if is_multi { 24 * 60 } else { cur_end })
+            }
+            TimelineDragMode::ResizeBottom => {
+                let lower = if is_multi { 15 } else { (cur_start + 15).min(24 * 60) };
+                let e = snap15(raw_mins).clamp(lower, 24 * 60);
+                m.has_end_time = true;
+                let ce = e.min(23 * 60 + 59);
+                m.end_hour = (ce / 60).clamp(0, 23) as u32;
+                m.end_min = (ce % 60).clamp(0, 59) as u32;
+                (if is_multi { 0 } else { cur_start }, e)
+            }
+        };
+
+        m.sync_query_from_schedule();
+
+        // Track 1:1 immediately while dragging (no lag)
+        self.fades.insert("ep-blk-start".to_string(), vis_start as f32);
+        self.fade_targets.insert("ep-blk-start".to_string(), vis_start as f32);
+        self.fades.insert("ep-blk-end".to_string(), vis_end as f32);
+        self.fade_targets.insert("ep-blk-end".to_string(), vis_end as f32);
         cx.notify();
     }
 
@@ -4761,6 +5195,16 @@ impl RootView {
         is_enhanced: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_event_modal_for_current_note_block_at(block_idx, is_enhanced, None, cx);
+    }
+
+    pub fn open_event_modal_for_current_note_block_at(
+        &mut self,
+        block_idx: usize,
+        is_enhanced: bool,
+        anchor_override: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mid) = self.active_meeting_id else {
             return;
         };
@@ -4779,16 +5223,23 @@ impl RootView {
             }
             _ => (false, false),
         };
-        let anchor = if is_enhanced {
-            self.enhanced_text_bounds
-                .borrow()
-                .get(&block_idx)
-                .map(|&(x, _, w, bottom)| (x + w + 4.0, bottom + 4.0))
+        let anchor = anchor_override.or_else(|| {
+            if is_enhanced {
+                self.enhanced_text_bounds
+                    .borrow()
+                    .get(&block_idx)
+                    .map(|&(x, _, w, bottom)| (x + w + 4.0, bottom + 4.0))
+            } else {
+                self.block_text_bounds
+                    .borrow()
+                    .get(&block_idx)
+                    .map(|&(x, _, w, bottom)| (x + w + 4.0, bottom + 4.0))
+            }
+        });
+        let event_title = if matches!(b.kind, super::note_editor::BlockKind::Event { .. }) {
+            b.split_event_text().0
         } else {
-            self.block_text_bounds
-                .borrow()
-                .get(&block_idx)
-                .map(|&(x, _, w, bottom)| (x + w + 4.0, bottom + 4.0))
+            b.text.clone()
         };
         let mut st = EventModalState::from_item(
             EventSource::NoteBlock {
@@ -4796,32 +5247,34 @@ impl RootView {
                 is_enhanced,
                 block_idx,
             },
-            b.text.clone(),
+            event_title,
             b.schedule.clone(),
             checkable,
             checked,
         );
         st.anchor = anchor;
-        st.progress = 1.0;
-        self.event_modal = Some(st);
-        self.push_overlay(OverlayKind::EventPopover, 0);
-        cx.notify();
+        st.container_color = self.container_color_for_meeting(mid);
+        self.init_event_popover_state(st, cx);
     }
 
     pub fn close_event_modal(&mut self, cx: &mut Context<Self>) {
-        if self.event_modal.take().is_some() {
+        if let Some(modal) = self.event_modal.take() {
+            self.last_event_modal = Some(modal);
             self.cancel_event_overlay_scroll();
             self.remove_overlay(OverlayKind::EventPopover);
+            self.animate_fade("ep-modal-fade", 0.0, cx);
             cx.notify();
         }
     }
 
-    pub fn save_event_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.event_modal.take() else {
-            return;
-        };
-        self.cancel_event_overlay_scroll();
-        self.remove_overlay(OverlayKind::EventPopover);
+    /// Persist edits from `modal` without closing the event popover.
+    fn persist_event_modal(&mut self, modal: &mut EventModalState) {
+        if modal.query_dirty {
+            let today = Local::now().date_naive();
+            if let Ok(parsed) = crate::events::validate_at_date_query(modal.query.as_str(), today) {
+                modal.apply_schedule(&parsed);
+            }
+        }
         let title = modal.title.as_str().trim().to_string();
         let sched = modal.to_schedule();
         let tag_str = sched.as_ref().map(|s| s.to_tag_string()).unwrap_or_default();
@@ -4869,9 +5322,55 @@ impl RootView {
                     None
                 };
                 if !is_enhanced && self.active_meeting_id == Some(meeting_id) {
-                    self.flush_pending_saves();
-                }
-                if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                    if let Some(b) = self.note_doc.blocks.get_mut(block_idx) {
+                        let (before, after) = b.split_event_text();
+                        let final_title = new_title_opt.unwrap_or(&before).to_string();
+                        if let Some(ref s) = sched {
+                            let (new_text, new_span) =
+                                super::note_editor::NoteBlock::build_inline_event_text(
+                                    &final_title,
+                                    Some(s),
+                                    &after,
+                                );
+                            b.kind = super::note_editor::BlockKind::Event {
+                                checked: new_checked_opt,
+                            };
+                            b.text = new_text;
+                            b.trailing_text.clear();
+                            b.schedule = Some(s.clone());
+                            b.event_span = Some(new_span);
+                        } else {
+                            b.kind = match new_checked_opt {
+                                Some(c) => super::note_editor::BlockKind::Checklist { checked: c },
+                                None => super::note_editor::BlockKind::Paragraph,
+                            };
+                            b.text = format!("{final_title} {after}").trim().to_string();
+                            b.trailing_text.clear();
+                            b.schedule = None;
+                            b.event_span = None;
+                        }
+                    }
+                    self.invalidate_note_block_height(block_idx);
+                    let updated = self.note_doc.to_markdown();
+                    self.pending_saves.take_all();
+                    if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                        m.raw_notes = updated.clone();
+                    }
+                    self.store.update_meeting_raw_notes(meeting_id, &updated);
+                    let end_col = self
+                        .note_doc
+                        .blocks
+                        .get(block_idx)
+                        .map(|b| {
+                            b.event_span
+                                .map(|(_, ee)| ee)
+                                .unwrap_or_else(|| b.text.chars().count())
+                        })
+                        .unwrap_or(0);
+                    self.note_doc.set_cursor(block_idx, end_col, false);
+                    self.event_edit_block = None;
+                    self.event_edit_stage = 0;
+                } else if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
                     if is_enhanced {
                         let updated = update_note_markdown_block(
                             &m.enhanced_notes,
@@ -4895,26 +5394,140 @@ impl RootView {
                         );
                         m.raw_notes = updated.clone();
                         self.store.update_meeting_raw_notes(meeting_id, &updated);
-                        if self.active_meeting_id == Some(meeting_id) {
-                            self.note_doc = NoteDoc::from_markdown(&updated);
-                            self.invalidate_note_block_layout();
-                            self.note_doc.set_cursor(
-                                block_idx,
-                                self.note_doc
-                                    .blocks
-                                    .get(block_idx)
-                                    .map(|b| b.text.chars().count())
-                                    .unwrap_or(0),
-                                false,
-                            );
-                            self.event_edit_block = Some(block_idx);
-                            self.event_edit_stage = 2;
-                        }
                     }
                 }
             }
         }
         self.mark_home_events_dirty();
+    }
+
+    /// Click a peer timeblock inside the event popover: persist current edits, open the clicked
+    /// event's note, keep the popover open, cross-fade the active focus border, and smoothly slide
+    /// the popover to the new event's screen location in that note.
+    pub fn switch_event_popover_to_peer(
+        &mut self,
+        item: crate::events::HomeEventItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut old_modal) = self.event_modal.take() else {
+            return;
+        };
+        let old_pos = {
+            let (bx, by) =
+                super::event_popover::compute_event_popover_pos(old_modal.anchor, window);
+            (
+                self.fades.get("ep-pos-x").copied().unwrap_or(bx),
+                self.fades.get("ep-pos-y").copied().unwrap_or(by),
+            )
+        };
+        let old_view_date = old_modal.view_date;
+        let old_anchor = old_modal.anchor;
+        let old_source = old_modal.source.clone();
+
+        // Persist any pending changes on the previously focused event
+        self.persist_event_modal(&mut old_modal);
+
+        // Navigate to the clicked peer's note (if it lives in a note)
+        let mut switched_meeting = false;
+        if let EventSource::NoteBlock {
+            meeting_id,
+            is_enhanced,
+            block_idx,
+        } = item.source
+        {
+            let target_mode = if is_enhanced {
+                NoteViewMode::Enhanced
+            } else {
+                NoteViewMode::MyNotes
+            };
+            if self.active_meeting_id != Some(meeting_id)
+                || !matches!(self.current_target(), Some(TabTarget::Meeting(id)) if id == meeting_id)
+            {
+                switched_meeting = true;
+                self.open_or_focus(TabTarget::Meeting(meeting_id), cx);
+                self.block_text_bounds.borrow_mut().clear();
+                self.enhanced_text_bounds.borrow_mut().clear();
+            }
+            if self.view_mode != target_mode {
+                self.view_mode = target_mode;
+                self.block_text_bounds.borrow_mut().clear();
+                self.enhanced_text_bounds.borrow_mut().clear();
+                switched_meeting = true;
+            }
+            if !is_enhanced {
+                self.scroll_note_block_into_view(block_idx, window);
+            }
+        }
+
+        // Refresh scheduled events cache so the old event appears immediately as a peer
+        self.home_scheduled_cache = collect_scheduled_home_items(
+            &self.meetings,
+            &self.standalone_events,
+            &self.spaces,
+            &self.folders,
+        );
+        self.home_events_dirty = false;
+
+        let mut next = EventModalState::from_item(
+            item.source.clone(),
+            item.title,
+            item.schedule,
+            item.checkable,
+            item.checked,
+        );
+        next.view_date = old_view_date;
+        next.anchor = old_anchor;
+        next.container_color = item.container_color;
+        next.progress = 1.0;
+        next.prev_source = old_source;
+        next.pending_reanchor = if matches!(item.source, EventSource::NoteBlock { .. }) {
+            if switched_meeting { 6 } else { 2 }
+        } else {
+            0
+        };
+
+        // Snap the new active block directly to its own time slot (so only the border transitions)
+        let has_blk = next.day_block_range().is_some();
+        let (s_mins, e_mins) = next
+            .day_block_range()
+            .map(|(s, e, _, _)| (s, e))
+            .unwrap_or_else(|| (next.start_minutes(), next.end_minutes()));
+        self.fades.insert("ep-blk-start".to_string(), s_mins);
+        self.fade_targets.insert("ep-blk-start".to_string(), s_mins);
+        self.fades.insert("ep-blk-end".to_string(), e_mins);
+        self.fade_targets.insert("ep-blk-end".to_string(), e_mins);
+        let blk_op = if has_blk { 1.0 } else { 0.0 };
+        self.fades.insert("ep-blk-op".to_string(), blk_op);
+        self.fade_targets.insert("ep-blk-op".to_string(), blk_op);
+
+        // Seed current screen coordinates so the upcoming re-anchor glides smoothly from here
+        self.fades.insert("ep-pos-x".to_string(), old_pos.0);
+        self.fade_targets.insert("ep-pos-x".to_string(), old_pos.0);
+        self.fades.insert("ep-pos-y".to_string(), old_pos.1);
+        self.fade_targets.insert("ep-pos-y".to_string(), old_pos.1);
+
+        // Cross-fade the 2px focus border from the old block to the new block
+        self.fades.insert("ep-active-border".to_string(), 0.0);
+        self.animate_fade("ep-active-border", 1.0, cx);
+        self.fades.insert("ep-prev-border".to_string(), 1.0);
+        self.animate_fade("ep-prev-border", 0.0, cx);
+
+        self.last_event_modal = Some(next.clone());
+        self.event_modal = Some(next);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn save_event_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(mut modal) = self.event_modal.take() else {
+            return;
+        };
+        self.persist_event_modal(&mut modal);
+        self.last_event_modal = Some(modal);
+        self.cancel_event_overlay_scroll();
+        self.remove_overlay(OverlayKind::EventPopover);
+        self.animate_fade("ep-modal-fade", 0.0, cx);
         cx.notify();
     }
 
@@ -8053,25 +8666,68 @@ impl RootView {
         }
     }
 
-    fn title_col_for_x(&self, title: &str, click_x: f32, window: &mut Window) -> usize {
+    fn title_col_for_pos(
+        &self,
+        title: &str,
+        click_x: f32,
+        click_y: f32,
+        window: &mut Window,
+    ) -> usize {
         if title.is_empty() {
             return 0;
         }
-        let origin_x = self.title_origin_x.get();
+        let (origin_x, origin_y, wrap_w) = self.title_bounds.get();
         let local_x = (click_x - origin_x).max(0.0);
-        if local_x <= 0.0 {
-            return 0;
-        }
+        let local_y = (click_y - origin_y).max(0.0);
         let scale = window.rem_size().as_f32() / 16.0;
-        let shaped = shape_text_line(
-            window,
-            title,
-            rgba(0xffffffff).into(),
-            30.0 * scale,
-            FontWeight::BOLD,
-            FONT_SERIF,
-        );
-        let byte_idx = shaped.closest_index_for_x(px(local_x)).min(title.len());
+        let size = 30.0 * scale;
+        let line_h = 38.0 * scale;
+        let font = Font {
+            family: FONT_SERIF.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::BOLD,
+            style: FontStyle::Normal,
+        };
+        let run = TextRun {
+            len: title.len(),
+            font,
+            color: rgba(0xffffffff).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let wrap_opt = if wrap_w > 10.0 {
+            Some(px(wrap_w))
+        } else {
+            None
+        };
+        let byte_idx = if let Ok(lines) =
+            window
+                .text_system()
+                .shape_text(title.to_string().into(), px(size), &[run], wrap_opt, None)
+        {
+            if let Some(wrapped) = lines.first() {
+                match wrapped.closest_index_for_position(
+                    point(px(local_x), px(local_y)),
+                    px(line_h),
+                ) {
+                    Ok(i) | Err(i) => i.min(title.len()),
+                }
+            } else {
+                0
+            }
+        } else {
+            let shaped = shape_text_line(
+                window,
+                title,
+                rgba(0xffffffff).into(),
+                size,
+                FontWeight::BOLD,
+                FONT_SERIF,
+            );
+            shaped.closest_index_for_x(px(local_x)).min(title.len())
+        };
         title[..byte_idx].chars().count()
     }
 
@@ -8889,187 +9545,111 @@ impl RootView {
                 }
             }
             OverlayKind::EventPopover => {
-                let Some((has_time, has_end_time, range_mode)) = self
-                    .event_modal
-                    .as_ref()
-                    .map(|m| (m.has_time, m.has_end_time, m.range_mode))
-                else {
+                if self.event_modal.is_none() {
                     self.cancel_event_overlay_scroll();
                     self.remove_overlay(OverlayKind::EventPopover);
                     return;
-                };
-                let ring = event_popover_focus_ring(has_time, has_end_time, range_mode);
-                let cur_idx = top.focus_index % ring.len();
-                let active_ctrl = ring[cur_idx];
-
+                }
+                if key == "enter" {
+                    let today = Local::now().date_naive();
+                    // If the user is actively typing and the semantic suggestions dropdown is visible,
+                    // Enter completes the top suggestion into the input without closing the modal.
+                    let mut completed_from_dropdown = false;
+                    if let Some(m) = self.event_modal.as_mut() {
+                        if m.query_dirty && !m.query.as_str().trim().is_empty() {
+                            let suggs =
+                                crate::events::parse_at_date_suggestions(m.query.as_str(), today);
+                            if let Some(first) = suggs.first() {
+                                m.error_msg = None;
+                                m.apply_schedule(&first.schedule);
+                                m.sync_query_from_schedule();
+                                completed_from_dropdown = true;
+                            }
+                        }
+                    }
+                    if completed_from_dropdown {
+                        self.sync_event_block_anim(cx);
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(m) = self.event_modal.as_mut() {
+                        match crate::events::validate_at_date_query(m.query.as_str(), today) {
+                            Ok(sched) => {
+                                m.error_msg = None;
+                                m.apply_schedule(&sched);
+                            }
+                            Err(msg) => {
+                                m.error_msg = Some(msg);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                    self.save_event_modal(cx);
+                    return;
+                }
                 if key == "tab" {
-                    let next = OverlayManager::cycle_index(cur_idx, ring.len(), mods.shift);
-                    self.overlays
-                        .set_focus_index(OverlayKind::EventPopover, next);
-                    cx.notify();
+                    let today = Local::now().date_naive();
+                    if let Some(m) = self.event_modal.as_mut() {
+                        let suggs = crate::events::parse_at_date_suggestions(m.query.as_str(), today);
+                        if let Some(first) = suggs.first() {
+                            m.apply_schedule(&first.schedule);
+                            m.sync_query_from_schedule();
+                        }
+                    }
+                    self.sync_event_block_anim(cx);
+                    self.reset_caret_blink();
                     return;
                 }
 
-                match active_ctrl {
-                    EventPopoverControl::StartDatePill => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.view_year = m.start_date.year();
-                                m.view_month = m.start_date.month();
-                                m.focused_date = m.start_date;
-                            }
-                            cx.notify();
+                let mut edited = false;
+                let mut copied_out: Option<String> = None;
+                let clip_in = if (mods.control || mods.platform) && key == "v" {
+                    cx.read_from_clipboard().and_then(|c| c.text())
+                } else {
+                    None
+                };
+                if let Some(m) = self.event_modal.as_mut() {
+                    let before_text = m.query.as_str().to_string();
+                    let handled = m.query.handle_key(
+                        key,
+                        key_char,
+                        &mods,
+                        64,
+                        || clip_in,
+                        |s| {
+                            copied_out = Some(s);
+                        },
+                    );
+                    if m.query.as_str() != before_text {
+                        edited = true;
+                        m.error_msg = None;
+                        // Auto-convert `->` to `→` inside semantic date input
+                        if key_char == Some(">") && m.query.as_str().contains("->") {
+                            let new_s = m.query.as_str().replace("->", "→");
+                            let cur = m.query.cursor.saturating_sub(1);
+                            m.query = super::text_field::TextFieldState::new(new_s);
+                            m.query.cursor = cur.min(m.query.as_str().chars().count());
                         }
+                        m.query_dirty = true;
+                        let today = Local::now().date_naive();
+                        let suggs =
+                            crate::events::parse_at_date_suggestions(m.query.as_str(), today);
+                        if let Some(first) = suggs.first() {
+                            m.apply_schedule(&first.schedule);
+                        }
+                    } else if handled {
+                        self.reset_caret_blink();
+                        cx.notify();
                     }
-                    EventPopoverControl::StartTimeDec => {
-                        if matches!(key, "enter" | "space" | "left" | "down") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.step_start_time(-15);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::StartTimeInc => {
-                        if matches!(key, "enter" | "space" | "right" | "up") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.step_start_time(15);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::EndDatePill => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                let d = m.end_date.unwrap_or(m.start_date);
-                                m.view_year = d.year();
-                                m.view_month = d.month();
-                                m.focused_date = d;
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::EndTimeDec => {
-                        if matches!(key, "enter" | "space" | "left" | "down") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.step_end_time(-15);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::EndTimeInc => {
-                        if matches!(key, "enter" | "space" | "right" | "up") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.step_end_time(15);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::NowButton => {
-                        if matches!(key, "enter" | "space") {
-                            let today = Local::now().date_naive();
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.pick_date(today);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::PrevMonthButton => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.shift_month(-1);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::NextMonthButton => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.shift_month(1);
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::CalendarGrid => match key {
-                        "left" => {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.move_focused_date(-1);
-                            }
-                            cx.notify();
-                        }
-                        "right" => {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.move_focused_date(1);
-                            }
-                            cx.notify();
-                        }
-                        "up" => {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.move_focused_date(-7);
-                            }
-                            cx.notify();
-                        }
-                        "down" => {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.move_focused_date(7);
-                            }
-                            cx.notify();
-                        }
-                        "enter" | "space" => {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                let d = m.focused_date;
-                                m.pick_date(d);
-                            }
-                            cx.notify();
-                        }
-                        _ => {}
-                    },
-                    EventPopoverControl::ToggleEndDate => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.range_mode = !m.range_mode;
-                                if m.range_mode {
-                                    if m.end_date.is_none() {
-                                        m.end_date = Some(m.start_date);
-                                    }
-                                } else {
-                                    m.end_date = None;
-                                    m.has_end_time = false;
-                                }
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::ToggleIncludeTime => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.has_time = !m.has_time;
-                                if !m.has_time {
-                                    m.has_end_time = false;
-                                } else if m.range_mode {
-                                    m.has_end_time = true;
-                                }
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::ToggleCheckbox => {
-                        if matches!(key, "enter" | "space") {
-                            if let Some(m) = self.event_modal.as_mut() {
-                                m.checkable = !m.checkable;
-                                if !m.checkable {
-                                    m.checked = false;
-                                }
-                            }
-                            cx.notify();
-                        }
-                    }
-                    EventPopoverControl::ClearButton => {
-                        if matches!(key, "enter" | "space") {
-                            self.event_edit_stage = 0;
-                            self.event_edit_block = None;
-                            self.close_event_modal(cx);
-                        }
-                    }
+                }
+                if let Some(copied) = copied_out {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                }
+                if edited {
+                    self.sync_event_block_anim(cx);
+                    self.reset_caret_blink();
                 }
             }
             OverlayKind::AppMenu => {
@@ -10036,9 +10616,49 @@ impl RootView {
                                     cx.notify();
                                     return;
                                 }
-                                "enter" | "tab" => {
+                                "tab" => {
                                     let idx = am.selected.min(suggs.len() - 1);
-                                    self.commit_at_date_suggestion(idx, cx);
+                                    let chosen = &suggs[idx];
+                                    let token = format!("@{}", chosen.schedule.format_chip(today));
+                                    let token_chars = token.chars().count();
+                                    if let Some(b) = self.note_doc.blocks.get_mut(am.block_idx) {
+                                        let s_byte = NoteDoc::byte_index_at(&b.text, am.at_col);
+                                        let e_byte =
+                                            NoteDoc::byte_index_at(&b.text, self.note_doc.cursor_col);
+                                        b.text.replace_range(s_byte..e_byte, &token);
+                                        self.note_doc.cursor_block = am.block_idx;
+                                        self.note_doc.cursor_col = am.at_col + token_chars;
+                                        self.note_doc.anchor = None;
+                                    }
+                                    self.reset_caret_blink();
+                                    cx.notify();
+                                    return;
+                                }
+                                "enter" => {
+                                    let idx = am.selected.min(suggs.len() - 1);
+                                    let chosen = &suggs[idx];
+                                    let chip_text = chosen.schedule.format_chip(today);
+                                    if q.trim().eq_ignore_ascii_case(&chip_text) {
+                                        // Already completed — second Enter commits the event chip
+                                        self.commit_at_date_suggestion(idx, cx);
+                                    } else {
+                                        // First Enter completes the suggestion into the text and keeps typing inside `@...`
+                                        let token = format!("@{chip_text}");
+                                        let token_chars = token.chars().count();
+                                        if let Some(b) = self.note_doc.blocks.get_mut(am.block_idx) {
+                                            let s_byte = NoteDoc::byte_index_at(&b.text, am.at_col);
+                                            let e_byte = NoteDoc::byte_index_at(
+                                                &b.text,
+                                                self.note_doc.cursor_col,
+                                            );
+                                            b.text.replace_range(s_byte..e_byte, &token);
+                                            self.note_doc.cursor_block = am.block_idx;
+                                            self.note_doc.cursor_col = am.at_col + token_chars;
+                                            self.note_doc.anchor = None;
+                                        }
+                                        self.reset_caret_blink();
+                                        cx.notify();
+                                    }
                                     return;
                                 }
                                 _ => {}
@@ -10070,79 +10690,7 @@ impl RootView {
                         }
                     });
 
-                // Inline Event block flow:
-                // - Stage 0 (before `@date`): typing edits event title; 1st Enter / Tab opens date popover
-                // - Stage 1 (popover open): 2nd Enter / Tab saves & moves cursor AFTER `@date` on same line (Stage 2)
-                // - Stage 2 (after `@date` on same line): typing edits `trailing_text` (NOT event title);
-                //   3rd Enter moves to the next line.
-                let on_event_block = matches!(
-                    self.note_doc.blocks.get(block_before).map(|b| &b.kind),
-                    Some(super::note_editor::BlockKind::Event { .. })
-                );
-                if on_event_block {
-                    let stage = if self.event_edit_block == Some(block_before) {
-                        self.event_edit_stage
-                    } else {
-                        0
-                    };
-                    if stage == 0 && (key == "enter" || key == "tab") {
-                        self.event_edit_block = Some(block_before);
-                        self.event_edit_stage = 1;
-                        self.open_event_modal_for_current_note_block(block_before, false, cx);
-                        return;
-                    } else if stage == 2 {
-                        if key == "enter" {
-                            self.event_edit_stage = 0;
-                            self.event_edit_block = None;
-                            // Fall through to `note_doc.enter()` to start next line
-                        } else if key == "tab" {
-                            return;
-                        } else if key == "backspace" {
-                            let has_trailing = self
-                                .note_doc
-                                .blocks
-                                .get(block_before)
-                                .is_some_and(|b| !b.trailing_text.is_empty());
-                            if has_trailing {
-                                let prev = self.note_doc.to_markdown();
-                                if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
-                                    b.trailing_text.pop();
-                                }
-                                self.push_undo(prev);
-                                self.redo_stack.clear();
-                                self.save_active_notes(cx);
-                            } else {
-                                // Empty trailing text -> step back before `@date`
-                                self.event_edit_stage = 0;
-                                self.event_edit_block = None;
-                            }
-                            self.reset_caret_blink();
-                            cx.notify();
-                            return;
-                        } else if key == "left" || key == "home" {
-                            self.event_edit_stage = 0;
-                            self.event_edit_block = None;
-                            self.reset_caret_blink();
-                            cx.notify();
-                            return;
-                        } else if !mods.control && !mods.platform && !mods.alt {
-                            if let Some(ch) = key_char {
-                                if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
-                                    let prev = self.note_doc.to_markdown();
-                                    if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
-                                        b.trailing_text.push_str(ch);
-                                    }
-                                    self.push_undo(prev);
-                                    self.redo_stack.clear();
-                                    self.save_active_notes(cx);
-                                    self.reset_caret_blink();
-                                    cx.notify();
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                } else if self.event_edit_block.is_some() {
+                if self.event_edit_block.is_some() {
                     self.event_edit_stage = 0;
                     self.event_edit_block = None;
                 }
@@ -10157,7 +10705,6 @@ impl RootView {
                 );
                 if clear_slash_menu {
                     self.slash_menu = None;
-                    self.at_menu = None;
                 }
 
                 if typed_slash && changed {
@@ -10910,6 +11457,7 @@ impl RootView {
                             self.transcript_search_open,
                             self.transcript_search_progress,
                             self.focus_target == FocusTarget::TranscriptSearch
+                                && self.background_inputs_active()
                                 && self.caret_visible(),
                             self.fade("tr-copy-done"),
                             self.view_mode == NoteViewMode::Transcript,
@@ -10932,7 +11480,9 @@ impl RootView {
                             meeting.expected_speakers,
                             self.diarize_count_editor_open,
                             &self.diarize_count_draft,
-                            self.focus_target == FocusTarget::DiarizeCount && self.caret_visible(),
+                            self.focus_target == FocusTarget::DiarizeCount
+                                && self.no_modal_open()
+                                && self.caret_visible(),
                             &self.speakers,
                             &self.diarize_speakers_scroll,
                             self.toolbar_tooltip_display.as_deref(),
@@ -11148,7 +11698,7 @@ impl RootView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .px(rem(32.))
+                    .px(rem(56.))
                     .pt(rem(26.))
                     .pb(rem(8.))
                     .child(
@@ -11161,7 +11711,8 @@ impl RootView {
                                     // Editable Libre Baskerville Serif Title with ShapedLine click-to-cursor & highlight
                                     .child({
                                         let title_str = meeting.title.clone();
-                                let title_focused = self.focus_target == FocusTarget::Title;
+                                let title_focused = self.focus_target == FocusTarget::Title
+                                    && self.background_inputs_active();
                                 let title_sel = if title_focused {
                                     self.title_selection_range().map(|(s, e)| {
                                         (
@@ -11180,7 +11731,7 @@ impl RootView {
                                 } else {
                                     None
                                 };
-                                let origin_ref = self.title_origin_x.clone();
+                                let bounds_ref = self.title_bounds.clone();
                                 let title_for_down = title_str.clone();
                                 let title_for_move = title_str.clone();
                                 let sel_color = t.selection;
@@ -11192,8 +11743,6 @@ impl RootView {
                                     .w_full()
                                     .min_h(rem(38.))
                                     .cursor_text()
-                                    .flex()
-                                    .items_center()
                                     // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start selection drag in meeting title
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -11207,9 +11756,10 @@ impl RootView {
                                                 this.title_cursor = title_for_down.chars().count();
                                                 this.title_selecting = false;
                                             } else if ev.click_count == 2 {
-                                                let col = this.title_col_for_x(
+                                                let col = this.title_col_for_pos(
                                                     &title_for_down,
                                                     ev.position.x.as_f32(),
+                                                    ev.position.y.as_f32(),
                                                     window,
                                                 );
                                                 let chars: Vec<char> =
@@ -11251,9 +11801,10 @@ impl RootView {
                                                 }
                                                 this.title_selecting = false;
                                             } else {
-                                                let col = this.title_col_for_x(
+                                                let col = this.title_col_for_pos(
                                                     &title_for_down,
                                                     ev.position.x.as_f32(),
+                                                    ev.position.y.as_f32(),
                                                     window,
                                                 );
                                                 if ev.modifiers.shift {
@@ -11276,9 +11827,10 @@ impl RootView {
                                             if this.title_selecting
                                                 && ev.pressed_button == Some(MouseButton::Left)
                                             {
-                                                let col = this.title_col_for_x(
+                                                let col = this.title_col_for_pos(
                                                     &title_for_move,
                                                     ev.position.x.as_f32(),
+                                                    ev.position.y.as_f32(),
                                                     window,
                                                 );
                                                 if this.title_anchor.is_none() {
@@ -11291,58 +11843,22 @@ impl RootView {
                                             }
                                         },
                                     ))
-                                    // Record title origin.x
+                                    // Record title bounds (origin.x, origin.y, width) for wrapped 2D hit-testing
                                     .child(
                                         canvas(
                                             |_, _, _| {},
                                             move |bounds, _, _, _| {
-                                                origin_ref.set(bounds.origin.x.as_f32());
+                                                bounds_ref.set((
+                                                    bounds.origin.x.as_f32(),
+                                                    bounds.origin.y.as_f32(),
+                                                    bounds.size.width.as_f32(),
+                                                ));
                                             },
                                         )
                                         .absolute()
                                         .inset_0(),
                                     )
-                                    // Title selection highlight behind uninterrupted text
-                                    .when_some(title_sel, |el, (s_byte, e_byte)| {
-                                        let text_for_sel = title_str.clone();
-                                        el.child(
-                                            canvas(
-                                                |_, _, _| {},
-                                                move |bounds, _, window, _| {
-                                                    let scale = window.rem_size().as_f32() / 16.0;
-                                                    let shaped = shape_text_line(
-                                                        window,
-                                                        &text_for_sel,
-                                                        rgba(0xffffffff).into(),
-                                                        30.0 * scale,
-                                                        FontWeight::BOLD,
-                                                        FONT_SERIF,
-                                                    );
-                                                    let x0 = shaped.x_for_index(s_byte);
-                                                    let x1 = shaped.x_for_index(e_byte);
-                                                    let w = (x1 - x0).max(px(6.0 * scale));
-                                                    let rect = Bounds::new(
-                                                        point(
-                                                            bounds.origin.x + x0,
-                                                            bounds.origin.y + px(2.0 * scale),
-                                                        ),
-                                                        gpui_size(
-                                                            w,
-                                                            (bounds.size.height - px(4.0 * scale))
-                                                                .max(px(8.0)),
-                                                        ),
-                                                    );
-                                                    window.paint_quad(
-                                                        fill(rect, rgba(sel_color))
-                                                            .corner_radii(px(4.0 * scale)),
-                                                    );
-                                                },
-                                            )
-                                            .absolute()
-                                            .inset_0(),
-                                        )
-                                    })
-                                    // Uninterrupted title text
+                                    // Uninterrupted title text with native multi-line wrapped selection highlight
                                     .child(
                                         div()
                                             .w_full()
@@ -11356,12 +11872,30 @@ impl RootView {
                                                 t.text_primary
                                             }))
                                             .child(if title_str.is_empty() {
-                                                "Untitled meeting".to_string()
+                                                div().child("Untitled meeting").into_any_element()
+                                            } else if let Some((s_byte, e_byte)) = title_sel {
+                                                let s = s_byte.min(title_str.len());
+                                                let e = e_byte.min(title_str.len());
+                                                if s < e {
+                                                    StyledText::new(title_str.clone())
+                                                        .with_highlights(vec![(
+                                                            s..e,
+                                                            HighlightStyle {
+                                                                background_color: Some(
+                                                                    rgba(sel_color).into(),
+                                                                ),
+                                                                ..Default::default()
+                                                            },
+                                                        )])
+                                                        .into_any_element()
+                                                } else {
+                                                    div().child(title_str.clone()).into_any_element()
+                                                }
                                             } else {
-                                                title_str.clone()
+                                                div().child(title_str.clone()).into_any_element()
                                             }),
                                     )
-                                    // DPI-snapped blinking caret on top
+                                    // DPI-snapped blinking caret positioned on the exact wrapped line
                                     .when_some(title_caret_byte, |el, c_byte| {
                                         let text_for_caret = title_str;
                                         el.child(
@@ -11369,27 +11903,71 @@ impl RootView {
                                                 |_, _, _| {},
                                                 move |bounds, _, window, _| {
                                                     let scale = window.rem_size().as_f32() / 16.0;
-                                                    let x = if text_for_caret.is_empty() || c_byte == 0 {
-                                                        px(0.0)
+                                                    let lh = 38.0 * scale;
+                                                    let pos = if text_for_caret.is_empty()
+                                                        || c_byte == 0
+                                                    {
+                                                        point(px(0.0), px(0.0))
                                                     } else {
-                                                        let shaped = shape_text_line(
-                                                            window,
-                                                            &text_for_caret,
-                                                            rgba(0xffffffff).into(),
-                                                            30.0 * scale,
-                                                            FontWeight::BOLD,
-                                                            FONT_SERIF,
-                                                        );
-                                                        shaped.x_for_index(c_byte)
+                                                        let font = Font {
+                                                            family: FONT_SERIF.into(),
+                                                            features: FontFeatures::default(),
+                                                            fallbacks: None,
+                                                            weight: FontWeight::BOLD,
+                                                            style: FontStyle::Normal,
+                                                        };
+                                                        let run = TextRun {
+                                                            len: text_for_caret.len(),
+                                                            font,
+                                                            color: rgba(0xffffffff).into(),
+                                                            background_color: None,
+                                                            underline: None,
+                                                            strikethrough: None,
+                                                        };
+                                                        window
+                                                            .text_system()
+                                                            .shape_text(
+                                                                text_for_caret.clone().into(),
+                                                                px(30.0 * scale),
+                                                                &[run],
+                                                                Some(bounds.size.width),
+                                                                None,
+                                                            )
+                                                            .ok()
+                                                            .and_then(|lines| {
+                                                                lines.first().and_then(|w| {
+                                                                    w.position_for_index(
+                                                                        c_byte,
+                                                                        px(lh),
+                                                                    )
+                                                                })
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                let shaped = shape_text_line(
+                                                                    window,
+                                                                    &text_for_caret,
+                                                                    rgba(0xffffffff).into(),
+                                                                    30.0 * scale,
+                                                                    FontWeight::BOLD,
+                                                                    FONT_SERIF,
+                                                                );
+                                                                point(
+                                                                    shaped.x_for_index(c_byte),
+                                                                    px(0.0),
+                                                                )
+                                                            })
                                                     };
                                                     let sf = window.scale_factor();
-                                                    let cx_pos = ((bounds.origin.x + x).as_f32() * sf)
+                                                    let cx_pos = ((bounds.origin.x + pos.x)
+                                                        .as_f32()
+                                                        * sf)
                                                         .round()
                                                         / sf;
                                                     let cw = (1.0 * sf).round().max(1.0) / sf;
                                                     let ch = px(30.0 * scale);
-                                                    let cy = bounds.origin.y
-                                                        + (bounds.size.height - ch) * 0.5;
+                                                    let cy = px(bounds.origin.y.as_f32()
+                                                        + pos.y.as_f32()
+                                                        + (lh - 30.0 * scale) * 0.5);
                                                     let rect = Bounds::new(
                                                         point(px(cx_pos), cy),
                                                         gpui_size(px(cw), ch),
@@ -11509,20 +12087,21 @@ impl RootView {
                                                 self.invalidate_note_block_layout();
                                             }
                                             let at_menu_fade = self.fade("at-menu-fade");
-                                            let at_menu_h = self.fade("at-menu-h");
+                                            let at_menu_open = self.at_menu.is_some();
                                             let at_menu_arg = self
                                                 .last_at_menu
                                                 .as_ref()
-                                                .filter(|_| at_menu_fade > 0.005)
+                                                .filter(|_| at_menu_open || at_menu_fade > 0.005)
                                                 .map(|(am, suggs)| {
-                                                    (am, suggs.as_slice(), at_menu_fade, at_menu_h)
+                                                    (am, suggs.as_slice(), at_menu_fade, at_menu_open)
                                                 });
                                             render_block_editor(
                                                 t,
                                                 root.clone(),
                                                 &self.note_doc,
                                                 &self.speakers,
-                                                self.focus_target == FocusTarget::Notes,
+                                                self.focus_target == FocusTarget::Notes
+                                                    && self.background_inputs_active(),
                                                 self.caret_visible(),
                                                 &self.fades,
                                                 self.block_text_bounds.clone(),
@@ -12293,7 +12872,7 @@ impl Render for RootView {
             self.last_tab_context_menu = None;
         }
 
-        // Smooth fade + slide + dynamic height glide for the Notion-style `@` date mention dropdown
+        // Pure fade in/out for the Notion-style `@` date mention dropdown
         let active_at_suggs: Option<(AtMenuState, Vec<crate::events::DateSuggestion>)> =
             if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes {
                 self.at_menu.clone().and_then(|am| {
@@ -12311,25 +12890,6 @@ impl Render for RootView {
             };
         let at_menu_open_now = active_at_suggs.is_some();
         if let Some((am, suggs)) = active_at_suggs {
-            let count = suggs.len();
-            let target_h = super::dropdown::PANEL_PADDING_Y * 2.0
-                + (count as f32) * super::dropdown::ENTRY_HEIGHT
-                + (count.saturating_sub(1) as f32) * 2.0
-                + 2.0;
-            if !self.fades.contains_key("at-menu-h")
-                || self.fade("at-menu-fade") <= 0.01
-            {
-                self.fades.insert("at-menu-h".to_string(), target_h);
-            } else {
-                let cur_h_t = self
-                    .fade_targets
-                    .get("at-menu-h")
-                    .copied()
-                    .unwrap_or_else(|| self.fade("at-menu-h"));
-                if (cur_h_t - target_h).abs() > 0.5 {
-                    self.animate_fade("at-menu-h", target_h, cx);
-                }
-            }
             self.last_at_menu = Some((am, suggs));
         }
         let at_fade_target = if at_menu_open_now { 1.0 } else { 0.0 };
@@ -12345,7 +12905,133 @@ impl Render for RootView {
             self.last_at_menu = None;
         }
 
-        let target_rem = px(16.0 * self.ui_scale);
+        // Keep event popover fade, suggestions, multi-day toggle, and all-day banner heights smoothly synced
+        let ep_modal_fade = self.fade("ep-modal-fade");
+        if let Some(mut m) = self.event_modal.clone() {
+            // If we just switched to a peer event in a note, wait until that block's screen bounds
+            // are painted, then smoothly slide the popover to the new event's screen position.
+            if m.pending_reanchor > 0 {
+                let mut resolved_anchor: Option<(f32, f32)> = None;
+                if let Some(EventSource::NoteBlock {
+                    meeting_id,
+                    is_enhanced,
+                    block_idx,
+                }) = m.source
+                {
+                    if self.active_meeting_id == Some(meeting_id) {
+                        let bounds_opt = if is_enhanced {
+                            self.enhanced_text_bounds.borrow().get(&block_idx).copied()
+                        } else {
+                            self.block_text_bounds.borrow().get(&block_idx).copied()
+                        };
+                        if let Some((x, _, _, bottom)) = bounds_opt {
+                            resolved_anchor = Some((x + 12.0, bottom + 4.0));
+                        }
+                    }
+                }
+                if let Some(new_anchor) = resolved_anchor {
+                    let (old_x, old_y) = {
+                        let (bx, by) =
+                            super::event_popover::compute_event_popover_pos(m.anchor, window);
+                        (
+                            self.fades.get("ep-pos-x").copied().unwrap_or(bx),
+                            self.fades.get("ep-pos-y").copied().unwrap_or(by),
+                        )
+                    };
+                    m.anchor = Some(new_anchor);
+                    m.pending_reanchor = 0;
+                    if let Some(em) = self.event_modal.as_mut() {
+                        em.anchor = Some(new_anchor);
+                        em.pending_reanchor = 0;
+                    }
+                    let (nx, ny) =
+                        super::event_popover::compute_event_popover_pos(Some(new_anchor), window);
+                    self.fades.insert("ep-pos-x".to_string(), old_x);
+                    self.fades.insert("ep-pos-y".to_string(), old_y);
+                    self.animate_fade("ep-pos-x", nx, cx);
+                    self.animate_fade("ep-pos-y", ny, cx);
+                } else {
+                    m.pending_reanchor = m.pending_reanchor.saturating_sub(1);
+                    if let Some(em) = self.event_modal.as_mut() {
+                        em.pending_reanchor = m.pending_reanchor;
+                    }
+                    if m.pending_reanchor > 0 {
+                        cx.notify();
+                    }
+                }
+            }
+            let today = Local::now().date_naive();
+            let sugg_count = if m.query_dirty {
+                crate::events::parse_at_date_suggestions(m.query.as_str(), today)
+                    .len()
+                    .min(3)
+            } else {
+                0
+            };
+            let target_sugg_h = if sugg_count == 0 {
+                0.0
+            } else {
+                (sugg_count as f32) * EP_SUGG_ROW_H_REM
+                    + (sugg_count.saturating_sub(1) as f32) * 2.0
+            };
+            let target_mday_h = EP_MDAY_H_REM;
+
+            let active_occurs = m.has_date
+                && m.view_date >= m.start_date
+                && m.view_date <= m.end_date.filter(|&ed| ed > m.start_date).unwrap_or(m.start_date);
+            let show_active_ad = active_occurs && m.day_block_range().is_none();
+            let peer_ad_count = self
+                .home_scheduled_cache
+                .iter()
+                .filter(|item| {
+                    m.source.as_ref() != Some(&item.source)
+                        && item.schedule.as_ref().is_some_and(|s| {
+                            s.occurs_on(m.view_date)
+                                && peer_day_block_range(s, m.view_date).is_none()
+                        })
+                })
+                .take(2)
+                .count();
+            let ad_rows = usize::from(show_active_ad) + peer_ad_count;
+            let target_ad_h = if ad_rows == 0 {
+                0.0
+            } else {
+                8.0 + (ad_rows as f32) * 21.0 + (ad_rows.saturating_sub(1) as f32) * 3.0
+            };
+            self.last_event_modal = Some(m);
+
+            let cur_sugg_t = self
+                .fade_targets
+                .get("ep-sugg-h")
+                .copied()
+                .unwrap_or_else(|| self.fade("ep-sugg-h"));
+            if (cur_sugg_t - target_sugg_h).abs() > 0.5 {
+                self.animate_fade("ep-sugg-h", target_sugg_h, cx);
+            }
+            let cur_mday_t = self
+                .fade_targets
+                .get("ep-mday-h")
+                .copied()
+                .unwrap_or_else(|| self.fade("ep-mday-h"));
+            if (cur_mday_t - target_mday_h).abs() > 0.5 {
+                self.animate_fade("ep-mday-h", target_mday_h, cx);
+            }
+            let cur_ad_t = self
+                .fade_targets
+                .get("ep-ad-h")
+                .copied()
+                .unwrap_or_else(|| self.fade("ep-ad-h"));
+            if (cur_ad_t - target_ad_h).abs() > 0.5 {
+                self.animate_fade("ep-ad-h", target_ad_h, cx);
+            }
+        } else if ep_modal_fade <= 0.005 {
+            self.last_event_modal = None;
+        }
+        let ep_sugg_h = self.fade("ep-sugg-h");
+        let ep_mday_h = self.fade("ep-mday-h");
+        let ep_ad_h = self.fade("ep-ad-h");
+
+        let target_rem = px(18.4 * self.ui_scale);
         if (window.rem_size().as_f32() - target_rem.as_f32()).abs() > 0.01 {
             window.set_rem_size(target_rem);
         }
@@ -12870,6 +13556,18 @@ impl Render for RootView {
                         this.end_tab_reorder(cx);
                     }
                 }
+                if this
+                    .event_modal
+                    .as_ref()
+                    .is_some_and(|m| m.drag_mode.is_some())
+                {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_event_timeline_drag(ev.position.y.as_f32(), window, cx);
+                    } else if let Some(m) = this.event_modal.as_mut() {
+                        m.drag_mode = None;
+                        cx.notify();
+                    }
+                }
                 if this.note_selecting {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         this.drag_extend_note_from_point(ev.position, window, cx);
@@ -12893,9 +13591,10 @@ impl Render for RootView {
                                 .find(|m| m.id == mid)
                                 .map(|m| m.title.clone())
                             {
-                                let col = this.title_col_for_x(
+                                let col = this.title_col_for_pos(
                                     &title,
                                     ev.position.x.as_f32(),
+                                    ev.position.y.as_f32(),
                                     window,
                                 );
                                 if this.title_anchor.is_none() {
@@ -12924,6 +13623,12 @@ impl Render for RootView {
                     if let Some(m) = this.create_modal.as_mut() {
                         m.name.end_drag();
                         m.description.end_drag();
+                    }
+                    if let Some(m) = this.event_modal.as_mut() {
+                        m.query.end_drag();
+                        if m.drag_mode.take().is_some() {
+                            cx.notify();
+                        }
                     }
                     if let Some(m) = this.speaker_merge_modal.as_mut() {
                         m.new_speaker_name.end_drag();
@@ -13141,21 +13846,38 @@ impl Render for RootView {
                     &self.fades,
                 ))
             })
-            .when_some(self.event_modal.as_ref(), |el, modal| {
-                let vis_ctrl = if self.overlays.is_keyboard_focus_visible() {
-                    self.current_event_popover_control()
-                } else {
-                    None
-                };
-                el.child(render_event_popover(
-                    &t,
-                    root.clone(),
-                    modal,
-                    &self.event_popover_scroll,
-                    vis_ctrl,
-                    window,
-                ))
-            })
+            .when_some(
+                self.event_modal.as_ref().or_else(|| {
+                    self.last_event_modal
+                        .as_ref()
+                        .filter(|_| ep_modal_fade > 0.005)
+                }),
+                |el, modal| {
+                    el.child(render_event_popover(
+                        &t,
+                        root.clone(),
+                        modal,
+                        &self.home_scheduled_cache,
+                        &self.event_popover_scroll,
+                        &self.fades,
+                        ep_modal_fade,
+                        ep_sugg_h,
+                        ep_mday_h,
+                        ep_ad_h,
+                        self.fades.get("ep-date-anim").copied().unwrap_or(1.0),
+                        self.fades.get("ep-date-dir").copied().unwrap_or(1.0),
+                        self.toolbar_tooltip_display.as_deref(),
+                        self.toolbar_tooltip_progress,
+                        self.event_modal.is_some(),
+                        self.create_modal.as_ref().is_none_or(|m| m.closing)
+                            && self.speaker_merge_modal.as_ref().is_none_or(|m| m.closing)
+                            && !self.settings_modal_open
+                            && self.delete_modal.is_none()
+                            && self.caret_visible(),
+                        window,
+                    ))
+                },
+            )
             .when(self.settings_modal_open || settings_modal_progress > 0.01, |el| {
                 let vis_ctrl = if self.overlays.is_keyboard_focus_visible() {
                     self.current_settings_modal_control()
@@ -13179,7 +13901,9 @@ impl Render for RootView {
                     &self.dict_hint_input,
                     &self.dict_aliases_input,
                     self.dict_focus_field,
-                    self.caret_visible(),
+                    self.create_modal.as_ref().is_none_or(|m| m.closing)
+                        && self.speaker_merge_modal.as_ref().is_none_or(|m| m.closing)
+                        && self.caret_visible(),
                     vis_ctrl,
                     settings_modal_progress,
                     &self.fades,
@@ -13197,7 +13921,7 @@ impl Render for RootView {
                     root.clone(),
                     modal,
                     &self.speakers,
-                    self.caret_visible(),
+                    self.create_modal.as_ref().is_none_or(|m| m.closing) && self.caret_visible(),
                     self.speaker_merge_scrollbar_drag.is_some(),
                     sm_ctrl.as_ref(),
                     &self.fades,

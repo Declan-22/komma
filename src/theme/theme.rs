@@ -155,6 +155,48 @@ impl Theme {
         }
     }
 
+    /// Resting background for subtle pill/action buttons on `bg_canvas`
+    /// (e.g. Today, New note, Add Speaker, Open Models Folder).
+    /// Light uses `bg_sunken` (#F3F2EC); Dark uses `bg_elevated` (#302F2B) so buttons
+    /// feel gently raised rather than sunken pits on `#282724`.
+    pub fn subtle_btn_bg(&self) -> u32 {
+        if self.is_dark() {
+            self.bg_elevated
+        } else {
+            self.bg_sunken
+        }
+    }
+
+    /// Hover background for subtle pill/action buttons on `bg_canvas`.
+    pub fn subtle_btn_hover(&self) -> u32 {
+        self.bg_hover
+    }
+
+    /// Border color for subtle pill/action buttons on `bg_canvas`.
+    pub fn subtle_btn_border(&self) -> u32 {
+        if self.is_dark() {
+            self.border_subtle
+        } else {
+            self.border_color
+        }
+    }
+
+    /// Rich, solid, saturated 100%-opaque time-block colors `(bg, fg, dot)` derived from a
+    /// folder/space `TagColor` (or the app accent when unfiled) for the day-timeline event popover.
+    pub fn time_block_color(&self, raw: Option<u32>) -> (u32, u32, u32) {
+        let base_hue = raw.map(|c| self.tag_color(c).fg).unwrap_or(self.accent);
+        if self.is_dark() {
+            let bg = lerp_rgb(self.bg_elevated, base_hue, 0.50);
+            let fg = 0xF7F5F0ff;
+            (bg, fg, base_hue)
+        } else {
+            let bg = lerp_rgb(0xEFECE4ff, base_hue, 0.50);
+            let fg = lerp_rgb(0x141412ff, base_hue, 0.16);
+            let dot = lerp_rgb(base_hue, 0x1E1D19ff, 0.15);
+            (bg, fg, dot)
+        }
+    }
+
     pub fn shadow_sm(&self) -> BoxShadow {
         BoxShadow {
             color: rgba(self.shadow_subtle).into(),

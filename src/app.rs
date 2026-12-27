@@ -41,7 +41,7 @@ pub fn run() {
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_rem_size(px(16.0 * saved_scale));
+                window.set_rem_size(px(18.4 * saved_scale));
                 let view = cx.new(move |cx| RootView::new(cx, store));
                 view.update(cx, |_root, cx| {
                     cx.observe_window_activation(window, |root, window, cx| {

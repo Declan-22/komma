@@ -131,21 +131,25 @@ pub fn render_speakers_page(
                                 .child({
                                     let root_add = root.clone();
                                     let root_hov = root.clone();
-                                    let bg = lerp_rgb(t.bg_canvas, t.bg_hover, add_fade);
-                                    let bd = lerp_rgb(t.border_subtle, t.border_color, add_fade);
+                                    let bg = lerp_rgb(
+                                        t.subtle_btn_bg(),
+                                        t.subtle_btn_hover(),
+                                        add_fade,
+                                    );
+                                    let fg = lerp_rgb(t.text_secondary, t.text_primary, add_fade);
                                     div()
                                         .id("add-speaker-btn")
-                                        .h(rem(30.))
+                                        .h(rem(28.))
                                         .px(rem(10.))
-                                        .rounded(rem(8.))
+                                        .rounded(rem(7.5))
                                         .bg(rgba(bg))
                                         .border_1()
-                                        .border_color(rgba(bd))
+                                        .border_color(rgba(t.subtle_btn_border()))
                                         .cursor_pointer()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(rem(6.))
+                                        .gap(rem(5.))
                                         .on_hover(move |hovered, _, cx| {
                                             let _ = root_hov.update(cx, |r, cx| {
                                                 r.animate_fade(
@@ -163,16 +167,16 @@ pub fn render_speakers_page(
                                         .child(
                                             svg()
                                                 .data(ICON_PLUS)
-                                                .w(rem(15.))
-                                                .h(rem(15.))
-                                                .text_color(rgba(t.text_primary)),
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .text_color(rgba(fg)),
                                         )
                                         .child(
                                             div()
                                                 .font_family(FONT_UI)
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_size(rem(12.5))
-                                                .text_color(rgba(t.text_primary))
+                                                .text_size(rem(12.))
+                                                .text_color(rgba(fg))
                                                 .child("Add Speaker"),
                                         )
                                 }),

@@ -1168,23 +1168,23 @@ fn render_new_note_button(
 ) -> AnyElement {
     let add_fade = fades.get("col-add-notes").copied().unwrap_or(0.0);
     let root_h = root.clone();
-    let bg = lerp_rgb(t.bg_canvas, t.bg_hover, add_fade);
-    let bd = lerp_rgb(t.border_subtle, t.border_color, add_fade);
+    let bg = lerp_rgb(t.subtle_btn_bg(), t.subtle_btn_hover(), add_fade);
+    let fg = lerp_rgb(t.text_secondary, t.text_primary, add_fade);
 
     div()
         .id("collection-new-meeting")
         .flex_shrink_0()
-        .h(rem(30.))
+        .h(rem(28.))
         .px(rem(10.))
-        .rounded(rem(8.))
+        .rounded(rem(7.5))
         .bg(rgba(bg))
         .border_1()
-        .border_color(rgba(bd))
+        .border_color(rgba(t.subtle_btn_border()))
         .cursor_pointer()
         .flex()
         .flex_row()
         .items_center()
-        .gap(rem(6.))
+        .gap(rem(5.))
         .on_hover(move |hovered, _, cx| {
             let _ = root_h.update(cx, |r, cx| {
                 r.animate_fade("col-add-notes", if *hovered { 1.0 } else { 0.0 }, cx);
@@ -1196,16 +1196,16 @@ fn render_new_note_button(
         .child(
             svg()
                 .data(ICON_PLUS)
-                .w(rem(15.))
-                .h(rem(15.))
-                .text_color(rgba(t.text_primary)),
+                .w(rem(14.))
+                .h(rem(14.))
+                .text_color(rgba(fg)),
         )
         .child(
             div()
                 .font_family(FONT_UI)
                 .font_weight(FontWeight::MEDIUM)
-                .text_size(rem(12.5))
-                .text_color(rgba(t.text_primary))
+                .text_size(rem(12.))
+                .text_color(rgba(fg))
                 .child("New note"),
         )
         .into_any_element()
@@ -1525,8 +1525,12 @@ pub fn render_models_page(
                                 .child({
                                     let mf_fade =
                                         fades.get("models-folder-btn").copied().unwrap_or(0.0);
-                                    let mf_bg = lerp_rgb(t.bg_canvas, t.bg_hover, mf_fade);
-                                    let mf_fg = lerp_rgb(t.text_muted, t.text_primary, mf_fade);
+                                    let mf_bg = lerp_rgb(
+                                        t.subtle_btn_bg(),
+                                        t.subtle_btn_hover(),
+                                        mf_fade,
+                                    );
+                                    let mf_fg = lerp_rgb(t.text_secondary, t.text_primary, mf_fade);
                                     let show_mf_tt = tooltip_display == Some("models-folder-btn")
                                         && tooltip_progress > 0.005;
                                     let root_mf = root.clone();
@@ -1537,10 +1541,10 @@ pub fn render_models_page(
                                         .top(px(-2.))
                                         .w(rem(27.))
                                         .h(rem(27.))
-                                        .rounded(rem(8.))
+                                        .rounded(rem(7.5))
                                         .bg(rgba(mf_bg))
-                                        .border(px(1.5))
-                                        .border_color(rgba(t.border_color))
+                                        .border_1()
+                                        .border_color(rgba(t.subtle_btn_border()))
                                         .cursor_pointer()
                                         .flex_shrink_0()
                                         .flex()

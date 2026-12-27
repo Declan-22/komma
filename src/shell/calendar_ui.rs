@@ -1,7 +1,9 @@
 //! Home "Coming up" card (List + inline Day Timeline toggle + undated Todos)
 //! and the Calendar & Time-Block Popup Modal for scheduling events & todos.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, Timelike};
 use gpui::{
@@ -37,6 +39,13 @@ const CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em"
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m18 6l-12 12M6 6l12 12" />
 </svg>"#;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineDragMode {
+    Move { grab_offset_mins: i32, duration_mins: i32 },
+    ResizeTop,
+    ResizeBottom,
+}
+
 #[derive(Clone, Debug)]
 pub struct EventModalState {
     /// `None` when creating a brand-new standalone event from Home `+ New`.
@@ -60,6 +69,26 @@ pub struct EventModalState {
     pub anchor: Option<(f32, f32)>,
     pub progress: f32,
     pub closing: bool,
+    /// Whether the left-side calendar/settings edit drawer is expanded.
+    pub settings_open: bool,
+    /// Folder or Space color (`u32`) of the owning note, used to tint the active timeline block.
+    pub container_color: Option<u32>,
+    /// Active drag/resize state on the day-timeline event block.
+    pub drag_mode: Option<TimelineDragMode>,
+    /// Screen-space Y origin of hour 00:00 inside the timeline scroll content.
+    pub timeline_origin_y: Rc<Cell<f32>>,
+    /// Live semantic date/time input at the top of the popover (powered by `parse_at_date_suggestions`).
+    pub query: TextFieldState,
+    /// Whether the user has actively edited `query` since opening the popover.
+    pub query_dirty: bool,
+    /// Which day is currently displayed in the hourly timeline (for multi-day spans).
+    pub view_date: NaiveDate,
+    /// Inline validation error shown under the semantic input when Enter fails to parse/validate.
+    pub error_msg: Option<String>,
+    /// Previously active event source when switching peer blocks (for smooth focus-border fade-out).
+    pub prev_source: Option<EventSource>,
+    /// Remaining frames to wait for newly opened note's block bounds before sliding the popover.
+    pub pending_reanchor: u8,
 }
 
 impl EventModalState {
@@ -87,6 +116,16 @@ impl EventModalState {
             anchor: None,
             progress: 0.0,
             closing: false,
+            settings_open: false,
+            container_color: None,
+            drag_mode: None,
+            timeline_origin_y: Rc::new(Cell::new(0.0)),
+            query: TextFieldState::default(),
+            query_dirty: false,
+            view_date: default_date,
+            error_msg: None,
+            prev_source: None,
+            pending_reanchor: 0,
         }
     }
 
@@ -105,23 +144,27 @@ impl EventModalState {
             .unwrap_or(today);
         let end_date = schedule.as_ref().and_then(|s| s.end_date);
         let range_mode = end_date.is_some();
-        let (has_time, start_hour, start_min, has_end_time, end_hour, end_min) =
-            if let Some(st) = schedule.as_ref().and_then(|s| s.start_time) {
-                if let Some(et) = schedule.as_ref().and_then(|s| s.end_time) {
-                    (true, st.hour(), st.minute(), true, et.hour(), et.minute())
-                } else {
-                    (
-                        true,
-                        st.hour(),
-                        st.minute(),
-                        false,
-                        (st.hour() + 1).min(23),
-                        st.minute(),
-                    )
-                }
-            } else {
-                (false, 9, 0, false, 10, 0)
-            };
+        let (has_time, start_hour, start_min, has_end_time, end_hour, end_min) = match (
+            schedule.as_ref().and_then(|s| s.start_time),
+            schedule.as_ref().and_then(|s| s.end_time),
+        ) {
+            (Some(st), Some(et)) => (true, st.hour(), st.minute(), true, et.hour(), et.minute()),
+            (Some(st), None) => (
+                true,
+                st.hour(),
+                st.minute(),
+                false,
+                (st.hour() + 1).min(23),
+                st.minute(),
+            ),
+            (None, Some(et)) => (false, 9, 0, true, et.hour(), et.minute()),
+            (None, None) => (false, 9, 0, false, 10, 0),
+        };
+
+        let initial_query = schedule
+            .as_ref()
+            .map(|s| s.format_chip(today))
+            .unwrap_or_default();
 
         Self {
             source: Some(source),
@@ -144,6 +187,117 @@ impl EventModalState {
             anchor: None,
             progress: 0.0,
             closing: false,
+            settings_open: false,
+            container_color: None,
+            drag_mode: None,
+            timeline_origin_y: Rc::new(Cell::new(0.0)),
+            query: TextFieldState::new(initial_query),
+            query_dirty: false,
+            view_date: start_date,
+            error_msg: None,
+            prev_source: None,
+            pending_reanchor: 0,
+        }
+    }
+
+    pub fn apply_schedule(&mut self, sched: &EventSchedule) {
+        self.has_date = true;
+        self.start_date = sched.start_date;
+        self.end_date = sched.end_date.filter(|&ed| ed > sched.start_date);
+        self.range_mode = self.end_date.is_some();
+        match (sched.start_time, sched.end_time) {
+            (Some(st), Some(et)) => {
+                self.has_time = true;
+                self.start_hour = st.hour();
+                self.start_min = st.minute();
+                self.has_end_time = true;
+                self.end_hour = et.hour();
+                self.end_min = et.minute();
+            }
+            (Some(st), None) => {
+                self.has_time = true;
+                self.start_hour = st.hour();
+                self.start_min = st.minute();
+                self.has_end_time = false;
+                self.end_hour = (st.hour() + 1).min(23);
+                self.end_min = st.minute();
+            }
+            (None, Some(et)) => {
+                self.has_time = false;
+                self.has_end_time = true;
+                self.end_hour = et.hour();
+                self.end_min = et.minute();
+            }
+            (None, None) => {
+                self.has_time = false;
+                self.has_end_time = false;
+            }
+        }
+        self.view_year = self.start_date.year();
+        self.view_month = self.start_date.month();
+        self.focused_date = self.start_date;
+        let max_d = self.end_date.unwrap_or(self.start_date);
+        if self.view_date < self.start_date || self.view_date > max_d {
+            self.view_date = self.start_date;
+        }
+    }
+
+    pub fn sync_query_from_schedule(&mut self) {
+        let today = Local::now().date_naive();
+        let text = self
+            .to_schedule()
+            .map(|s| s.format_chip(today))
+            .unwrap_or_default();
+        self.query = TextFieldState::new(text);
+        self.query_dirty = false;
+    }
+
+    /// Returns `Some((start_mins, end_mins, can_resize_top, can_resize_bottom))` for `self.view_date`,
+    /// properly handling both single-day timed events and multi-day spans (first day → midnight,
+    /// middle day → all-day banner, last day → midnight → end_time).
+    pub fn day_block_range(&self) -> Option<(f32, f32, bool, bool)> {
+        if !self.has_date {
+            return None;
+        }
+        let is_multi = self.end_date.is_some_and(|ed| ed > self.start_date);
+        if !is_multi {
+            if !self.has_time || self.view_date != self.start_date {
+                return None;
+            }
+            let s = self.start_minutes();
+            let e = self.end_minutes();
+            return Some((s, e, true, true));
+        }
+        let ed = self.end_date?;
+        if self.view_date == self.start_date {
+            if self.has_time {
+                Some((self.start_minutes(), 24.0 * 60.0, true, false))
+            } else {
+                None
+            }
+        } else if self.view_date == ed {
+            if self.has_end_time {
+                let e = (self.end_hour.min(23) * 60 + self.end_min.min(59)) as f32;
+                Some((0.0, e.max(15.0), false, true))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn start_minutes(&self) -> f32 {
+        (self.start_hour.min(23) * 60 + self.start_min.min(59)) as f32
+    }
+
+    pub fn end_minutes(&self) -> f32 {
+        if self.has_time && self.has_end_time {
+            let s = self.start_minutes();
+            let e = (self.end_hour.min(23) * 60 + self.end_min.min(59)) as f32;
+            e.max(s + 15.0)
+        } else {
+            (self.start_minutes() + 60.0).min(24.0 * 60.0)
         }
     }
 
@@ -156,7 +310,7 @@ impl EventModalState {
         } else {
             None
         };
-        let end_time = if self.has_time && self.has_end_time {
+        let end_time = if self.has_end_time {
             NaiveTime::from_hms_opt(self.end_hour.min(23), self.end_min.min(59), 0)
         } else {
             None
@@ -395,9 +549,13 @@ pub fn render_home_coming_up(
                             .px(rem(9.))
                             .rounded(rem(7.))
                             .opacity(today_vis.clamp(0.0, 1.0))
-                            .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_hover, today_hov)))
+                            .bg(rgba(lerp_rgb(
+                                t.subtle_btn_bg(),
+                                t.subtle_btn_hover(),
+                                today_hov,
+                            )))
                             .border_1()
-                            .border_color(rgba(t.border_color))
+                            .border_color(rgba(t.subtle_btn_border()))
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -970,10 +1128,10 @@ fn render_home_event_row(
         .schedule
         .as_ref()
         .map(|s| {
-            if let Some(tr) = s.format_time_range() {
-                tr
-            } else if s.is_multi_day() {
+            if s.is_multi_day() {
                 s.format_chip(now.date_naive())
+            } else if let Some(tr) = s.format_time_range() {
+                tr
             } else {
                 "All day".to_string()
             }

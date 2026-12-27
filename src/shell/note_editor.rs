@@ -243,13 +243,105 @@ pub struct NoteBlock {
     pub kind: BlockKind,
     pub indent: u8,
     pub text: String,
-    /// Optional text typed AFTER `@[date]` on the same line of an `Event` block
-    /// (kept separate from `text` so it is never treated as part of the event title).
+    /// Legacy trailing text (used only by read-only enhanced view).
     pub trailing_text: String,
     /// Byte ranges within `text` rendered in bold (populated for enhanced notes).
     pub bold_ranges: Vec<std::ops::Range<usize>>,
     /// Optional event date / time / range attached to `Event` blocks.
     pub schedule: Option<EventSchedule>,
+    /// Character column range `[start, end)` of the inline `@date` token inside `text`
+    /// for editable `BlockKind::Event` blocks (so cursor, wrapping, and selection work
+    /// seamlessly across the entire sentence).
+    pub event_span: Option<(usize, usize)>,
+}
+
+impl NoteBlock {
+    /// Build a unified single-string sentence `"title @date trailing"` and return
+    /// `(full_text, (date_start_col, date_end_col))`.
+    pub fn build_inline_event_text(
+        title: &str,
+        schedule: Option<&EventSchedule>,
+        trailing: &str,
+    ) -> (String, (usize, usize)) {
+        let today = chrono::Local::now().date_naive();
+        let token = match schedule {
+            Some(s) => format!("@{}", s.format_chip(today)),
+            None => "@date".to_string(),
+        };
+        let mut out = String::new();
+        let t_trim = title.trim_end();
+        if !t_trim.is_empty() {
+            out.push_str(t_trim);
+            out.push(' ');
+        }
+        let start_col = out.chars().count();
+        out.push_str(&token);
+        let end_col = out.chars().count();
+        let tr_trim = trailing.trim_start();
+        if !tr_trim.is_empty() {
+            out.push(' ');
+            out.push_str(tr_trim);
+        }
+        (out, (start_col, end_col))
+    }
+
+    /// Split an editable `Event` block's unified `text` back into `(title_before, trailing_after)`.
+    pub fn split_event_text(&self) -> (String, String) {
+        if let Some((sc, ec)) = self.event_span {
+            let s_b = NoteDoc::byte_index_at(&self.text, sc);
+            let e_b = NoteDoc::byte_index_at(&self.text, ec);
+            let before = self.text[..s_b].trim_end().to_string();
+            let after = self.text[e_b..].trim_start().to_string();
+            (before, after)
+        } else {
+            (self.text.clone(), self.trailing_text.clone())
+        }
+    }
+
+    pub fn adjust_event_span_insert(&mut self, col: usize, added: usize) {
+        if added == 0 {
+            return;
+        }
+        if let Some((s, e)) = self.event_span {
+            if col <= s {
+                self.event_span = Some((s + added, e + added));
+            } else if col < e {
+                // Edited inside the `@date` token -> revert to plain text/checklist
+                self.event_span = None;
+                self.schedule = None;
+                if let BlockKind::Event { checked } = self.kind {
+                    self.kind = match checked {
+                        Some(c) => BlockKind::Checklist { checked: c },
+                        None => BlockKind::Paragraph,
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn adjust_event_span_delete(&mut self, del_start: usize, del_end: usize) {
+        if del_start >= del_end {
+            return;
+        }
+        if let Some((s, e)) = self.event_span {
+            if del_end <= s {
+                let n = del_end - del_start;
+                self.event_span = Some((s - n, e - n));
+            } else if del_start >= e {
+                // Deletion entirely after the `@date` token; span unchanged
+            } else {
+                // Deletion touched the `@date` token -> revert to plain text/checklist
+                self.event_span = None;
+                self.schedule = None;
+                if let BlockKind::Event { checked } = self.kind {
+                    self.kind = match checked {
+                        Some(c) => BlockKind::Checklist { checked: c },
+                        None => BlockKind::Paragraph,
+                    };
+                }
+            }
+        }
+    }
 }
 
 /// Strip matched `**bold**` markers from `raw`, returning `(plain_text, bold_byte_ranges)`.
@@ -324,21 +416,25 @@ impl NoteDoc {
                     trailing_text: String::new(),
                     bold_ranges: Vec::new(),
                     schedule: None,
+                    event_span: None,
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("@event ")
                 .or_else(|| trimmed.strip_prefix("- @event "))
             {
                 let (ev_checked, title, schedule, trailing_text) = parse_event_line(rest);
+                let (full_text, span) =
+                    NoteBlock::build_inline_event_text(&title, schedule.as_ref(), &trailing_text);
                 blocks.push(NoteBlock {
                     kind: BlockKind::Event {
                         checked: ev_checked,
                     },
                     indent,
-                    text: title,
-                    trailing_text,
+                    text: full_text,
+                    trailing_text: String::new(),
                     bold_ranges: Vec::new(),
                     schedule,
+                    event_span: Some(span),
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- [x] ")
@@ -354,6 +450,7 @@ impl NoteDoc {
                     trailing_text: String::new(),
                     bold_ranges: Vec::new(),
                     schedule,
+                    event_span: None,
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- [ ] ")
@@ -367,6 +464,7 @@ impl NoteDoc {
                     trailing_text: String::new(),
                     bold_ranges: Vec::new(),
                     schedule,
+                    event_span: None,
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- ")
@@ -379,6 +477,7 @@ impl NoteDoc {
                     trailing_text: String::new(),
                     bold_ranges: Vec::new(),
                     schedule: None,
+                    event_span: None,
                 });
             } else {
                 blocks.push(NoteBlock {
@@ -388,6 +487,7 @@ impl NoteDoc {
                     trailing_text: String::new(),
                     bold_ranges: Vec::new(),
                     schedule: None,
+                    event_span: None,
                 });
             }
         }
@@ -399,6 +499,7 @@ impl NoteDoc {
                 trailing_text: String::new(),
                 bold_ranges: Vec::new(),
                 schedule: None,
+                event_span: None,
             });
         }
         let last = blocks.len() - 1;
@@ -442,13 +543,14 @@ impl NoteDoc {
                         format_checklist_markdown(&pad, checked, &b.text, b.schedule.as_ref())
                     }
                     BlockKind::Event { checked } => {
+                        let (before, after) = b.split_event_text();
                         format!(
                             "{pad}{}",
                             format_event_markdown(
                                 checked,
-                                &b.text,
+                                &before,
                                 b.schedule.as_ref(),
-                                &b.trailing_text,
+                                &after,
                             )
                         )
                     }
@@ -501,7 +603,7 @@ impl NoteDoc {
     pub fn selected_text(&self) -> Option<String> {
         let ((sb, sc), (eb, ec)) = self.selection_range()?;
         let format_event_suffix = |b: &NoteBlock| -> String {
-            if !matches!(b.kind, BlockKind::Event { .. }) {
+            if !matches!(b.kind, BlockKind::Event { .. }) || b.event_span.is_some() {
                 return String::new();
             }
             let mut s = String::new();
@@ -564,14 +666,17 @@ impl NoteDoc {
             let s = Self::byte_index_at(&b.text, sc);
             let e = Self::byte_index_at(&b.text, ec);
             b.text.drain(s..e);
+            b.adjust_event_span_delete(sc, ec);
         } else {
             let tail = {
                 let b_end = &self.blocks[eb];
                 let e = Self::byte_index_at(&b_end.text, ec);
                 b_end.text[e..].to_string()
             };
+            let prev_len = self.blocks[sb].text.chars().count();
             let s = Self::byte_index_at(&self.blocks[sb].text, sc);
             self.blocks[sb].text.truncate(s);
+            self.blocks[sb].adjust_event_span_delete(sc, prev_len);
             self.blocks[sb].text.push_str(&tail);
             self.blocks.drain((sb + 1)..=eb);
         }
@@ -717,7 +822,7 @@ impl NoteDoc {
         let e_byte = Self::byte_index_at(&b.text, self.cursor_col);
         let slice = b.text.get(s_byte..e_byte)?;
         let rest = slice.strip_prefix('@')?;
-        if rest.starts_with("speaker[") || rest.len() > 48 {
+        if rest.starts_with(' ') || rest.starts_with("speaker[") || rest.len() > 64 {
             return None;
         }
         Some(rest.to_string())
@@ -751,6 +856,7 @@ impl NoteDoc {
                 trailing_text: String::new(),
                 bold_ranges: Vec::new(),
                 schedule: None,
+                event_span: None,
             });
             self.cursor_block = 0;
             self.cursor_col = 0;
@@ -765,7 +871,9 @@ impl NoteDoc {
                 let b = &mut self.blocks[self.cursor_block];
                 let byte_idx = Self::byte_index_at(&b.text, self.cursor_col);
                 b.text.insert_str(byte_idx, clean);
-                self.cursor_col += clean.chars().count();
+                let added = clean.chars().count();
+                b.adjust_event_span_insert(self.cursor_col, added);
+                self.cursor_col += added;
             }
             for line in lines {
                 self.enter();
@@ -773,7 +881,9 @@ impl NoteDoc {
                 let b = &mut self.blocks[self.cursor_block];
                 let byte_idx = Self::byte_index_at(&b.text, self.cursor_col);
                 b.text.insert_str(byte_idx, clean);
-                self.cursor_col += clean.chars().count();
+                let added = clean.chars().count();
+                b.adjust_event_span_insert(self.cursor_col, added);
+                self.cursor_col += added;
             }
             return true;
         }
@@ -815,7 +925,9 @@ impl NoteDoc {
         }
 
         b.text.insert_str(byte_idx, s);
-        self.cursor_col += s.chars().count();
+        let added = s.chars().count();
+        b.adjust_event_span_insert(self.cursor_col, added);
+        self.cursor_col += added;
         true
     }
 
@@ -856,7 +968,33 @@ impl NoteDoc {
         }
 
         let byte_idx = Self::byte_index_at(&cur.text, self.cursor_col);
+        let prev_len = cur.text.chars().count();
         let tail = cur.text.split_off(byte_idx);
+
+        // Preserve inline `@event` metadata if Enter was pressed before the `@date` span
+        // (pushing the event down onto the new line) or after it (keeping it on the current line).
+        let (moved_event_kind, moved_schedule, moved_span) =
+            if let (BlockKind::Event { checked }, Some((es, ee))) =
+                (cur.kind.clone(), cur.event_span)
+            {
+                if self.cursor_col <= es {
+                    let sched = cur.schedule.take();
+                    cur.event_span = None;
+                    cur.kind = BlockKind::Paragraph;
+                    (
+                        Some(BlockKind::Event { checked }),
+                        sched,
+                        Some((es - self.cursor_col, ee - self.cursor_col)),
+                    )
+                } else {
+                    cur.adjust_event_span_delete(self.cursor_col, prev_len);
+                    (None, None, None)
+                }
+            } else {
+                cur.adjust_event_span_delete(self.cursor_col, prev_len);
+                (None, None, None)
+            };
+
         let next_indent = match cur.kind {
             BlockKind::Bullet | BlockKind::Checklist { .. } => cur.indent,
             BlockKind::Heading
@@ -864,13 +1002,17 @@ impl NoteDoc {
             | BlockKind::Paragraph
             | BlockKind::Event { .. } => 0,
         };
-        let next_kind = match cur.kind {
-            BlockKind::Bullet => BlockKind::Bullet,
-            BlockKind::Checklist { .. } => BlockKind::Checklist { checked: false },
-            BlockKind::Heading
-            | BlockKind::Heading2
-            | BlockKind::Paragraph
-            | BlockKind::Event { .. } => BlockKind::Paragraph,
+        let next_kind = if let Some(ev_k) = moved_event_kind {
+            ev_k
+        } else {
+            match cur.kind {
+                BlockKind::Bullet => BlockKind::Bullet,
+                BlockKind::Checklist { .. } => BlockKind::Checklist { checked: false },
+                BlockKind::Heading
+                | BlockKind::Heading2
+                | BlockKind::Paragraph
+                | BlockKind::Event { .. } => BlockKind::Paragraph,
+            }
         };
         self.cursor_block += 1;
         self.cursor_col = 0;
@@ -882,7 +1024,8 @@ impl NoteDoc {
                 text: tail,
                 trailing_text: String::new(),
                 bold_ranges: Vec::new(),
-                schedule: None,
+                schedule: moved_schedule,
+                event_span: moved_span,
             },
         );
         true
@@ -900,6 +1043,7 @@ impl NoteDoc {
             let end = Self::byte_index_at(&b.text, self.cursor_col);
             let start = Self::byte_index_at(&b.text, self.cursor_col - 1);
             b.text.drain(start..end);
+            b.adjust_event_span_delete(self.cursor_col - 1, self.cursor_col);
             self.cursor_col -= 1;
             return true;
         }
@@ -907,15 +1051,35 @@ impl NoteDoc {
             self.blocks[self.cursor_block].indent -= 1;
             return true;
         }
-        if self.blocks[self.cursor_block].kind != BlockKind::Paragraph {
-            self.blocks[self.cursor_block].kind = BlockKind::Paragraph;
+        if !matches!(
+            self.blocks[self.cursor_block].kind,
+            BlockKind::Paragraph | BlockKind::Event { checked: None }
+        ) {
+            if let BlockKind::Event { checked: Some(_) } = self.blocks[self.cursor_block].kind {
+                self.blocks[self.cursor_block].kind = BlockKind::Event { checked: None };
+            } else {
+                self.blocks[self.cursor_block].kind = BlockKind::Paragraph;
+            }
             return true;
         }
         if self.cursor_block > 0 {
             let removed = self.blocks.remove(self.cursor_block);
             self.cursor_block -= 1;
-            let prev_len = self.blocks[self.cursor_block].text.chars().count();
-            self.blocks[self.cursor_block].text.push_str(&removed.text);
+            let prev = &mut self.blocks[self.cursor_block];
+            let prev_len = prev.text.chars().count();
+            prev.text.push_str(&removed.text);
+            if prev.event_span.is_none() && removed.event_span.is_some() {
+                if let Some((es, ee)) = removed.event_span {
+                    prev.event_span = Some((es + prev_len, ee + prev_len));
+                    prev.schedule = removed.schedule;
+                    prev.kind = match prev.kind {
+                        BlockKind::Checklist { checked } => BlockKind::Event {
+                            checked: Some(checked),
+                        },
+                        _ => BlockKind::Event { checked: None },
+                    };
+                }
+            }
             self.cursor_col = prev_len;
             return true;
         }
@@ -944,6 +1108,13 @@ impl NoteDoc {
         self.prepare_move(extend);
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
+            if !extend {
+                if let Some((es, ee)) = self.blocks[self.cursor_block].event_span {
+                    if self.cursor_col > es && self.cursor_col < ee {
+                        self.cursor_col = es;
+                    }
+                }
+            }
         } else if self.cursor_block > 0 {
             self.cursor_block -= 1;
             self.cursor_col = self.blocks[self.cursor_block].text.chars().count();
@@ -963,6 +1134,13 @@ impl NoteDoc {
         let len = self.blocks[self.cursor_block].text.chars().count();
         if self.cursor_col < len {
             self.cursor_col += 1;
+            if !extend {
+                if let Some((es, ee)) = self.blocks[self.cursor_block].event_span {
+                    if self.cursor_col > es && self.cursor_col < ee {
+                        self.cursor_col = ee;
+                    }
+                }
+            }
         } else if self.cursor_block + 1 < self.blocks.len() {
             self.cursor_block += 1;
             self.cursor_col = 0;
@@ -1241,7 +1419,7 @@ pub fn render_block_editor(
     col_w_rem: f32,
     slash_menu: Option<&SlashMenuState>,
     speaker_picker: Option<&SpeakerPickerState>,
-    at_menu: Option<(&AtMenuState, &[crate::events::DateSuggestion], f32, f32)>,
+    at_menu: Option<(&AtMenuState, &[crate::events::DateSuggestion], f32, bool)>,
     search_query: &str,
     trailing_event_block: Option<usize>,
     window: &Window,
@@ -1350,12 +1528,13 @@ pub fn render_block_editor(
                         checked: Some(true)
                     }
             );
-            let ghost_suffix: Option<&str> = at_menu
-                .filter(|(am, _, fade, _)| am.block_idx == idx && *fade > 0.05 && is_active)
-                .and_then(|(am, suggs, _, _)| {
-                    suggs
+            let at_inline: Option<(usize, Option<&str>)> = at_menu
+                .filter(|(am, _, _, is_open)| am.block_idx == idx && *is_open && is_active)
+                .map(|(am, suggs, _, _)| {
+                    let gs = suggs
                         .get(am.selected.min(suggs.len().saturating_sub(1)))
-                        .and_then(|s| s.ghost_suffix.as_deref())
+                        .and_then(|s| s.ghost_suffix.as_deref());
+                    (am.at_col, gs)
                 });
             let text_inner = if !is_active && sel_cols.is_none() && has_speaker_chips(&block.text) {
                 render_text_with_speaker_chips(
@@ -1372,6 +1551,13 @@ pub fn render_block_editor(
                     root.clone(),
                 )
             } else {
+                let ev_span_with_hov = block.event_span.map(|(es, ee)| {
+                    let h = fades
+                        .get(&format!("evt-span-hov-{idx}"))
+                        .copied()
+                        .unwrap_or(0.0);
+                    (es, ee, h)
+                });
                 render_block_text(
                     &block.text,
                     &block.bold_ranges,
@@ -1383,18 +1569,17 @@ pub fn render_block_editor(
                     false,
                     search_query,
                     speakers,
-                    ghost_suffix,
+                    at_inline,
+                    ev_span_with_hov,
                     &t_copy,
                 )
             };
             // Record `(origin_x, top_y, bottom_y)` for pixel-accurate hit-testing even when
-            // dragging into the outer margins. On Event blocks, shrink-wrap text so the inline
-            // `@date` pill sits immediately after the typed event title with tight natural spacing.
-            let is_event_block = matches!(block.kind, BlockKind::Event { .. });
+            // dragging into the outer margins.
             let text_with_caret = div()
                 .relative()
-                .when(!is_event_block, |el| el.flex_1().min_w(px(0.)))
-                .when(is_event_block && block.text.is_empty(), |el| el.min_w(rem(2.)))
+                .flex_1()
+                .min_w(px(0.))
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -1447,6 +1632,7 @@ pub fn render_block_editor(
                 }
             };
 
+            let has_event_span = block.event_span.is_some();
             let on_block_move = {
                 let root = root.clone();
                 move |ev: &gpui::MouseMoveEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
@@ -1455,6 +1641,12 @@ pub fn render_block_editor(
                         let move_y = ev.position.y.as_f32();
                         let _ = root.update(cx, |r, cx| {
                             r.drag_extend_note_select(idx, move_x, move_y, window, cx);
+                        });
+                    } else if has_event_span {
+                        let move_x = ev.position.x.as_f32();
+                        let move_y = ev.position.y.as_f32();
+                        let _ = root.update(cx, |r, cx| {
+                            r.update_event_span_hover(idx, move_x, move_y, window, cx);
                         });
                     }
                 }
@@ -1489,19 +1681,76 @@ pub fn render_block_editor(
                     ))
                 })
                 .or_else(|| {
-                    let (am, suggs, fade, anim_h) = at_menu.filter(|(m, _, f, _)| {
+                    let (am, suggs, fade, _) = at_menu.filter(|(m, _, f, _)| {
                         m.block_idx == idx && *f > 0.005
                     })?;
                     if suggs.is_empty() {
                         return None;
                     }
+                    let indent_px_f = (block.indent as f32) * 20.0;
+                    let prefix_rem = match block.kind {
+                        BlockKind::Bullet => 4.0 + indent_px_f + 12.0 + 9.0,
+                        BlockKind::Checklist { .. } => 4.0 + indent_px_f + 15.0 + 9.0,
+                        _ => 0.0,
+                    };
+                    let (font_size_px, line_h_px, weight) = match block.kind.heading_level() {
+                        1 => (17.5, 26.0, FontWeight::BOLD),
+                        2 => (15.0, 23.0, FontWeight::SEMIBOLD),
+                        _ => (14.5, 22.0, FontWeight::NORMAL),
+                    };
+                    let at_byte = NoteDoc::byte_index_at(&block.text, am.at_col);
+                    let wrap_w = block_text_bounds
+                        .borrow()
+                        .get(&idx)
+                        .map(|b| b.2)
+                        .filter(|&w| w > 10.0)
+                        .unwrap_or((col_w_rem - prefix_rem).max(120.0) * scale);
+                    let at_pos = if at_byte == 0 || block.text.is_empty() {
+                        point(px(0.0), px(0.0))
+                    } else {
+                        let font = Font {
+                            family: FONT_UI.into(),
+                            features: FontFeatures::default(),
+                            fallbacks: None,
+                            weight,
+                            style: FontStyle::Normal,
+                        };
+                        let run = TextRun {
+                            len: block.text.len(),
+                            font,
+                            color: rgba(0xffffffff).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        window
+                            .text_system()
+                            .shape_text(
+                                block.text.clone().into(),
+                                px(font_size_px * scale),
+                                &[run],
+                                Some(px(wrap_w)),
+                                None,
+                            )
+                            .ok()
+                            .and_then(|lines| {
+                                lines
+                                    .first()
+                                    .and_then(|w| w.position_for_index(at_byte, px(line_h_px * scale)))
+                            })
+                            .unwrap_or_else(|| point(px(0.0), px(0.0)))
+                    };
+                    let max_left_px = ((col_w_rem - 248.0).max(0.0)) * scale;
+                    let left_px = (prefix_rem * scale + at_pos.x.as_f32()).clamp(0.0, max_left_px);
+                    let top_px = at_pos.y.as_f32() + (line_h_px + 6.0) * scale;
                     Some(render_at_date_menu(
                         &t_copy,
                         root.clone(),
                         suggs,
                         am.selected.min(suggs.len() - 1),
                         fade,
-                        anim_h,
+                        left_px,
+                        top_px,
                         fades,
                     ))
                 });
@@ -1653,10 +1902,15 @@ pub fn render_block_editor(
                 }
 
                 BlockKind::Event { checked } => {
+                    let ev_hov = fades
+                        .get(&format!("evt-span-hov-{idx}"))
+                        .copied()
+                        .unwrap_or(0.0);
                     let mut row = div()
                         .id(format!("block-{idx}"))
                         .relative()
                         .w_full()
+                        .min_h(rem(22.))
                         .pl(rem(if checked.is_some() {
                             4.0 + indent_px
                         } else {
@@ -1664,12 +1918,23 @@ pub fn render_block_editor(
                         }))
                         .flex()
                         .flex_row()
-                        .items_center()
-                        .gap(rem(2.))
-                        .cursor_text()
+                        .items_start()
+                        .when(checked.is_some(), |el| el.gap(rem(9.)))
+                        .when(ev_hov > 0.05, |el| el.cursor_pointer())
+                        .when(ev_hov <= 0.05, |el| el.cursor_text())
                         // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in event block
                         .on_mouse_down(MouseButton::Left, on_block_down)
-                        .on_mouse_move(on_block_move);
+                        .on_mouse_move(on_block_move)
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                if !*hovered {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.clear_event_span_hover(idx, cx);
+                                    });
+                                }
+                            }
+                        });
 
                     if let Some(is_checked) = checked {
                         let hov_key = format!("chk-hov-{idx}");
@@ -1688,7 +1953,7 @@ pub fn render_block_editor(
                                 .id(format!("chk-{idx}"))
                                 .mt(rem(0.5))
                                 .ml(rem(-3.5))
-                                .mr(rem(3.5))
+                                .mr(rem(-3.5))
                                 .w(rem(22.))
                                 .h(rem(22.))
                                 .flex_shrink_0()
@@ -1742,60 +2007,7 @@ pub fn render_block_editor(
                         );
                     }
 
-                    let root_trail = root.clone();
-                    let show_trail_caret =
-                        in_trailing && is_active && is_editor_focused && caret_visible;
-                    let trailing_text = block.trailing_text.clone();
-
-                    row.child(text_with_caret)
-                        .child(render_event_chip(
-                            &t_copy,
-                            root.clone(),
-                            idx,
-                            false,
-                            block.schedule.as_ref(),
-                            sel_cols.is_some_and(|(_, e)| e >= block.text.chars().count()),
-                            fades,
-                        ))
-                        // Clickable trailing area AFTER `@[date]` on the same line (not part of event title)
-                        .child(
-                            div()
-                                .id(format!("evt-trail-{idx}"))
-                                .flex_1()
-                                .min_w(rem(16.))
-                                .min_h(rem(22.))
-                                .pl(rem(2.))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .cursor_text()
-                                // ALLOW_LEFT_MOUSE_DOWN(text-caret): focus trailing text caret after event chip
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    let _ = root_trail.update(cx, |r, cx| {
-                                        r.focus_event_trailing(idx, cx);
-                                    });
-                                    cx.stop_propagation();
-                                })
-                                .when(!trailing_text.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .font_family(FONT_UI)
-                                            .text_size(rem(14.5))
-                                            .line_height(rem(22.))
-                                            .text_color(rgba(t_copy.text_primary))
-                                            .child(trailing_text),
-                                    )
-                                })
-                                .when(show_trail_caret, |el| {
-                                    el.child(
-                                        div()
-                                            .w(px(1.5))
-                                            .h(rem(17.))
-                                            .bg(rgba(t_copy.text_primary)),
-                                    )
-                                }),
-                        )
-                        .into_any_element()
+                    row.child(text_with_caret).into_any_element()
                 }
 
                 BlockKind::Bullet => div()
@@ -1978,15 +2190,17 @@ fn render_slash_menu(
     .into_any_element()
 }
 
-/// Animated Notion-style `@` semantic date/time mention dropdown with smooth fade, slide,
-/// and height transitions as suggestions appear/change.
+/// Notion-style `@` semantic date/time mention dropdown:
+/// left-aligned to the `@` character, pure fade in/out, and muted -> secondary -> primary text states.
+#[allow(clippy::too_many_arguments)]
 fn render_at_date_menu(
     t: &Theme,
     root: WeakEntity<RootView>,
     suggestions: &[crate::events::DateSuggestion],
     selected: usize,
     fade: f32,
-    animated_h: f32,
+    left_px: f32,
+    top_px: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -1994,26 +2208,15 @@ fn render_at_date_menu(
         let c = fade.clamp(0.0, 1.0);
         c * c * (3.0 - 2.0 * c)
     };
-    let target_h = PANEL_PADDING_Y * 2.0
-        + (suggestions.len() as f32) * ENTRY_HEIGHT
-        + (suggestions.len().saturating_sub(1) as f32) * 2.0
-        + 2.0;
-    let display_h = if animated_h > 4.0 {
-        animated_h
-    } else {
-        target_h
-    };
 
     deferred(super::paint_in_layer(
         div()
             .id("at-date-menu")
             .occlude()
             .absolute()
-            .top(rem(28.0 - 5.0 * (1.0 - p)))
-            .left_0()
+            .top(px(top_px))
+            .left(px(left_px))
             .w(rem(248.))
-            .h(rem(display_h))
-            .overflow_hidden()
             .rounded(rem(10.))
             .bg(rgba(t.bg_canvas))
             .border_1()
@@ -2032,6 +2235,16 @@ fn render_at_date_menu(
                 let is_sel = i == selected;
                 let hov_key = format!("at-date-opt-{i}");
                 let hov = fades.get(&hov_key).copied().unwrap_or(0.0);
+                let item_fg = if is_sel {
+                    t_copy.text_primary
+                } else {
+                    lerp_rgb(t_copy.text_muted, t_copy.text_secondary, hov)
+                };
+                let sub_fg = if is_sel {
+                    t_copy.text_muted
+                } else {
+                    lerp_rgb(t_copy.text_faint, t_copy.text_muted, hov)
+                };
                 let root_h = root.clone();
                 let root_c = root.clone();
                 div()
@@ -2075,11 +2288,7 @@ fn render_at_date_menu(
                                     .w(rem(13.))
                                     .h(rem(13.))
                                     .flex_shrink_0()
-                                    .text_color(rgba(if is_sel {
-                                        t_copy.text_primary
-                                    } else {
-                                        t_copy.text_muted
-                                    })),
+                                    .text_color(rgba(item_fg)),
                             )
                             .child(
                                 div()
@@ -2091,7 +2300,7 @@ fn render_at_date_menu(
                                     .font_family(FONT_UI)
                                     .font_weight(WEIGHT_MEDIUM)
                                     .text_size(rem(12.5))
-                                    .text_color(rgba(t_copy.text_primary))
+                                    .text_color(rgba(item_fg))
                                     .child(sugg.label.clone()),
                             ),
                     )
@@ -2101,7 +2310,7 @@ fn render_at_date_menu(
                             .whitespace_nowrap()
                             .font_family(FONT_UI)
                             .text_size(rem(11.5))
-                            .text_color(rgba(t_copy.text_muted))
+                            .text_color(rgba(sub_fg))
                             .child(sugg.sublabel.clone()),
                     )
             })),
@@ -2630,7 +2839,8 @@ fn render_block_text(
     is_muted: bool,
     search_query: &str,
     speakers: &[SpeakerProfileRecord],
-    ghost_suffix: Option<&str>,
+    at_inline: Option<(usize, Option<&str>)>,
+    event_span: Option<(usize, usize, f32)>,
     t: &Theme,
 ) -> AnyElement {
     let (font_size_px, line_h_px, caret_h_px, weight) = match heading_level {
@@ -2668,7 +2878,50 @@ fn render_block_text(
         .min_h(line_h)
         // Normal block flow (not flex) so GPUI wraps long text cleanly across lines!
         .child({
+            let ghost_suffix = at_inline.and_then(|(_, gs)| gs).filter(|s| !s.is_empty());
             let ghost_range: Option<std::ops::Range<usize>>;
+            let at_sym_range: Option<std::ops::Range<usize>>;
+            let at_body_range: Option<std::ops::Range<usize>>;
+            let at_bg_alpha: f32;
+            if let (Some((at_col, _)), Some(cb)) = (at_inline, caret_byte) {
+                let s_b = NoteDoc::byte_index_at(&text_owned, at_col);
+                if s_b < cb && text_owned.as_bytes().get(s_b) == Some(&b'@') {
+                    at_sym_range = Some(s_b..(s_b + 1));
+                    at_body_range = if s_b + 1 < cb {
+                        Some((s_b + 1)..cb)
+                    } else {
+                        None
+                    };
+                    at_bg_alpha = 1.0;
+                } else {
+                    at_sym_range = None;
+                    at_body_range = None;
+                    at_bg_alpha = 0.0;
+                }
+            } else if let Some((es, ee, ev_hov)) = event_span {
+                let s_b = NoteDoc::byte_index_at(&text_owned, es);
+                let e_b = NoteDoc::byte_index_at(&text_owned, ee);
+                if s_b < e_b
+                    && e_b <= text_owned.len()
+                    && text_owned.as_bytes().get(s_b) == Some(&b'@')
+                {
+                    at_sym_range = Some(s_b..(s_b + 1));
+                    at_body_range = if s_b + 1 < e_b {
+                        Some((s_b + 1)..e_b)
+                    } else {
+                        None
+                    };
+                    at_bg_alpha = ev_hov.clamp(0.0, 1.0);
+                } else {
+                    at_sym_range = None;
+                    at_body_range = None;
+                    at_bg_alpha = 0.0;
+                }
+            } else {
+                at_sym_range = None;
+                at_body_range = None;
+                at_bg_alpha = 0.0;
+            }
             let display_text = if text.is_empty() && heading_level > 0 && caret_col.is_none() {
                 ghost_range = None;
                 if heading_level == 1 {
@@ -2676,8 +2929,7 @@ fn render_block_text(
                 } else {
                     "Heading 2".to_string()
                 }
-            } else if let (Some(gs), Some(cb)) = (ghost_suffix.filter(|s| !s.is_empty()), caret_byte)
-            {
+            } else if let (Some(gs), Some(cb)) = (ghost_suffix, caret_byte) {
                 let mut combined = String::with_capacity(text_owned.len() + gs.len());
                 combined.push_str(&text_owned[..cb]);
                 combined.push_str(gs);
@@ -2708,11 +2960,12 @@ fn render_block_text(
                 || has_bold
                 || has_search
                 || has_spk
+                || at_sym_range.is_some()
                 || ghost_range.is_some()
             {
-                // Build sorted, non-overlapping highlight intervals combining bold + selection + find + speaker chips + ghost
+                // Build sorted, non-overlapping highlight intervals combining bold + selection + find + speaker chips + @mention + ghost
                 let mut bounds = Vec::with_capacity(
-                    bold_ranges.len() * 2 + search_ranges.len() * 2 + spk_ranges.len() * 2 + 4,
+                    bold_ranges.len() * 2 + search_ranges.len() * 2 + spk_ranges.len() * 2 + 8,
                 );
                 if has_bold {
                     for r in bold_ranges {
@@ -2742,6 +2995,14 @@ fn render_block_text(
                     bounds.push(s);
                     bounds.push(e);
                 }
+                if let Some(ref ar) = at_sym_range {
+                    bounds.push(ar.start);
+                    bounds.push(ar.end);
+                }
+                if let Some(ref br) = at_body_range {
+                    bounds.push(br.start);
+                    bounds.push(br.end);
+                }
                 if let Some(ref gr) = ghost_range {
                     bounds.push(gr.start);
                     bounds.push(gr.end);
@@ -2755,17 +3016,25 @@ fn render_block_text(
                     if a >= b {
                         continue;
                     }
+                    let in_at_sym = at_sym_range
+                        .as_ref()
+                        .is_some_and(|r| r.start <= a && b <= r.end);
+                    let in_at_body = at_body_range
+                        .as_ref()
+                        .is_some_and(|r| r.start <= a && b <= r.end);
                     let in_ghost = ghost_range
                         .as_ref()
                         .is_some_and(|gr| gr.start <= a && b <= gr.end);
                     let in_bold = !in_ghost
+                        && !in_at_sym
+                        && !in_at_body
                         && has_bold
                         && bold_ranges.iter().any(|r| r.start <= a && b <= r.end);
                     let in_sel = valid_sel.is_some_and(|(s, e)| s <= a && b <= e);
                     let in_search = !in_ghost
                         && has_search
                         && search_ranges.iter().any(|r| r.start <= a && b <= r.end);
-                    let spk_hit = if in_ghost {
+                    let spk_hit = if in_ghost || in_at_sym || in_at_body {
                         None
                     } else {
                         spk_ranges
@@ -2773,9 +3042,25 @@ fn render_block_text(
                             .find(|(r, _)| r.start <= a && b <= r.end)
                             .map(|(_, name)| name.as_str())
                     };
-                    if in_ghost || in_bold || in_sel || in_search || spk_hit.is_some() {
-                        let (spk_fg, spk_bg) = if in_ghost {
-                            (Some(rgba(with_alpha(t.text_muted, 0.42)).into()), None)
+                    if in_at_sym
+                        || in_at_body
+                        || in_ghost
+                        || in_bold
+                        || in_sel
+                        || in_search
+                        || spk_hit.is_some()
+                    {
+                        let at_bg = if at_bg_alpha > 0.005 {
+                            Some(rgba(with_alpha(t.bg_hover, at_bg_alpha)).into())
+                        } else {
+                            None
+                        };
+                        let (spk_fg, spk_bg) = if in_at_sym {
+                            (Some(rgba(t.text_muted).into()), at_bg)
+                        } else if in_at_body {
+                            (Some(rgba(t.text_secondary).into()), at_bg)
+                        } else if in_ghost {
+                            (Some(rgba(t.text_faint).into()), at_bg)
                         } else if let Some(name) = spk_hit {
                             if let Some(sp) = speakers
                                 .iter()
@@ -3321,6 +3606,7 @@ pub fn render_enhanced_view(
                                 search_query,
                                 speakers,
                                 None,
+                                b.event_span.map(|(es, ee)| (es, ee, 0.0)),
                                 &t_copy,
                             )
                         }
@@ -3361,6 +3647,7 @@ pub fn render_enhanced_view(
                             search_query,
                             speakers,
                             None,
+                            b.event_span.map(|(es, ee)| (es, ee, 0.0)),
                             &t_copy,
                         )
                     };
@@ -3892,10 +4179,7 @@ fn render_event_chip(
     div()
         .id(chip_key)
         .relative()
-        .left(px(-4.0 * (1.0 - spawn_p)))
         .opacity(spawn_p)
-        .px(rem(4.))
-        .rounded(rem(5.))
         .bg(rgba(bg))
         .flex_shrink_0()
         .flex()
@@ -3947,6 +4231,7 @@ mod tests {
                 trailing_text: String::new(),
                 bold_ranges: Vec::new(),
                 schedule: None,
+                event_span: None,
             })
             .collect();
         NoteDoc {
@@ -4044,6 +4329,7 @@ mod tests {
             trailing_text: String::new(),
             bold_ranges: Vec::new(),
             schedule: None,
+            event_span: None,
         }
     }
 

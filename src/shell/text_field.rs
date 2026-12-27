@@ -450,14 +450,45 @@ pub fn render_text_field_content(
     on_mouse_down: impl Fn(f32, usize, bool, &mut Window, &mut gpui::App) + 'static,
     on_mouse_move: impl Fn(f32, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    render_text_field_content_with_ghost(
+        id,
+        t,
+        field,
+        placeholder,
+        None,
+        font_size_rem,
+        focused,
+        caret_visible,
+        on_mouse_down,
+        on_mouse_move,
+    )
+}
+
+/// Same as `render_text_field_content`, with an optional faint inline ghost autocomplete suffix
+/// painted immediately after the typed text (0px gap, never pushed to the right or cropping input).
+#[allow(clippy::too_many_arguments)]
+pub fn render_text_field_content_with_ghost(
+    id: impl Into<gpui::ElementId>,
+    t: &Theme,
+    field: &TextFieldState,
+    placeholder: &str,
+    ghost_suffix: Option<&str>,
+    font_size_rem: f32,
+    focused: bool,
+    caret_visible: bool,
+    on_mouse_down: impl Fn(f32, usize, bool, &mut Window, &mut gpui::App) + 'static,
+    on_mouse_move: impl Fn(f32, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
     let text = field.text.clone();
     let placeholder_owned = placeholder.to_string();
+    let ghost_owned = ghost_suffix.map(|s| s.to_string());
     let is_empty = text.is_empty();
     let sel_range = if focused { field.selected_range() } else { None };
     let cursor_col = field.cursor.min(text.chars().count());
     let bounds_slot = field.bounds.clone();
     let sel_color = t.selection;
     let caret_color = t.text_primary;
+    let ghost_color = t.text_faint;
     let text_color = if is_empty { t.text_faint } else { t.text_primary };
     let show_caret = focused && caret_visible;
 
@@ -543,6 +574,30 @@ pub fn render_text_field_content(
                         window,
                         cx,
                     );
+
+                    // 2b. Optional inline ghost autocomplete painted immediately after typed text
+                    if !is_empty {
+                        if let Some(ref gs) = ghost_owned {
+                            if !gs.is_empty() {
+                                let ghost_shaped = shape_text_line(
+                                    window,
+                                    gs,
+                                    rgba(ghost_color).into(),
+                                    fpx,
+                                    FontWeight::NORMAL,
+                                    FONT_UI,
+                                );
+                                let _ = ghost_shaped.paint(
+                                    point(bounds.origin.x + shaped.width, px(text_y)),
+                                    px(line_h),
+                                    gpui::TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
 
                     // 3. Exact-positioned blinking caret (hidden whenever text is selected)
                     if show_caret && sel_range.is_none() {

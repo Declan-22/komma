@@ -206,9 +206,9 @@ pub fn render_settings_modal(
         .copied()
         .unwrap_or(motion_target_pos)
         .clamp(0.0, 2.0);
-    let w_motion_sys = 54.0_f32;
-    let w_motion_on = 34.0_f32;
-    let w_motion_off = 36.0_f32;
+    let w_motion_sys = 62.0_f32;
+    let w_motion_on = 42.0_f32;
+    let w_motion_off = 44.0_f32;
     let (motion_ind_left, motion_ind_w) = if motion_pos <= 1.0 {
         let k = smooth(motion_pos);
         (
