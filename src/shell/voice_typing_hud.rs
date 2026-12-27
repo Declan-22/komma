@@ -6,15 +6,17 @@
 //! - History: recent dictations card with dashed dividers, top gradient fade,
 //!   right-edge text fade, fixed-width mono timestamps, and flicker-free single-quad fades
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 use gpui::{
-    AnyElement, Bounds, Context, FontWeight, MouseButton, Render, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point,
-    prelude::*, px, rgba, size, svg,
+    AnyElement, Bounds, Context, FontWeight, MouseButton, Pixels, Point, Render, WeakEntity,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    canvas, div, point, prelude::*, px, rgba, size, svg,
 };
 
 use super::ClickableControl;
@@ -23,6 +25,7 @@ use super::root::RootView;
 use crate::persist::VoiceTypingHistoryEntry;
 use crate::theme::{self, FONT_MONO, FONT_UI, Theme, lerp_rgb, with_alpha};
 use crate::voice_typing_engine::VoiceTypingMeter;
+use crate::voice_typing_os::HudRegionRect;
 
 const HUD_WIN_W: f32 = 344.0;
 const HUD_WIN_H: f32 = 276.0;
@@ -78,20 +81,110 @@ fn solid_hud_border(t: &Theme) -> u32 {
     }
 }
 
+#[derive(Clone, Default)]
+struct HudContainerBounds {
+    waveform_pill: Rc<Cell<Option<Bounds<Pixels>>>>,
+    bottom_pill: Rc<Cell<Option<Bounds<Pixels>>>>,
+    preview_pill: Rc<Cell<Option<Bounds<Pixels>>>>,
+    history_card: Rc<Cell<Option<Bounds<Pixels>>>>,
+    error_pill: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HudHoverHit {
+    bottom_pill: bool,
+    preview_pill: bool,
+    history_card: bool,
+    error_pill: bool,
+}
+
+impl HudHoverHit {
+    fn any(self) -> bool {
+        self.bottom_pill || self.preview_pill || self.history_card || self.error_pill
+    }
+}
+
+fn bounds_contains_point(bounds: Option<Bounds<Pixels>>, pt: Point<Pixels>) -> bool {
+    bounds.is_some_and(|b| b.contains(&pt))
+}
+
+fn bounds_to_region_rect(b: Bounds<Pixels>) -> HudRegionRect {
+    HudRegionRect {
+        x: b.origin.x.as_f32(),
+        y: b.origin.y.as_f32(),
+        width: b.size.width.as_f32(),
+        height: b.size.height.as_f32(),
+        corner_radius: HUD_OUTER_RADIUS,
+    }
+}
+
+impl HudContainerBounds {
+    fn clear_all(&self) {
+        self.waveform_pill.set(None);
+        self.bottom_pill.set(None);
+        self.preview_pill.set(None);
+        self.history_card.set(None);
+        self.error_pill.set(None);
+    }
+
+    fn hit_test(&self, pt: Point<Pixels>) -> HudHoverHit {
+        HudHoverHit {
+            bottom_pill: bounds_contains_point(self.bottom_pill.get(), pt),
+            preview_pill: bounds_contains_point(self.preview_pill.get(), pt),
+            history_card: bounds_contains_point(self.history_card.get(), pt),
+            error_pill: bounds_contains_point(self.error_pill.get(), pt),
+        }
+    }
+
+    fn visible_region_rects(&self) -> Vec<HudRegionRect> {
+        let mut rects = Vec::with_capacity(3);
+        for slot in [
+            &self.waveform_pill,
+            &self.bottom_pill,
+            &self.preview_pill,
+            &self.history_card,
+            &self.error_pill,
+        ] {
+            if let Some(b) = slot.get() {
+                rects.push(bounds_to_region_rect(b));
+            }
+        }
+        rects
+    }
+}
+
 /// Filled 1px rounded shell (`p(1px)` + `rounded(12px)` outer, `rounded(11px)` inner `bg_elevated`).
 /// Uses pure filled rounded quads (no `border_1()` SDF stroke) so rounded corners are 100%
 /// razor-smooth on transparent Windows surfaces with zero jaggedness inside or outside.
 /// During fades (`op < 1.0`), the outer shell fades smoothly so it never darkens through `bg_elevated`.
-fn hud_box(t: &Theme, op: f32, inner: impl IntoElement) -> gpui::Div {
+fn hud_box(
+    t: &Theme,
+    op: f32,
+    bounds_slot: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    inner: impl IntoElement,
+) -> gpui::Div {
     let border_col = solid_hud_border(t);
     let shell_bg = lerp_rgb(t.bg_elevated, border_col, op);
     div()
+        .relative()
         .opacity(op)
         .p(px(1.))
         .rounded(px(HUD_OUTER_RADIUS))
         .bg(rgba(with_alpha(shell_bg, op)))
         // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside HUD from shifting window
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_some(bounds_slot, |el, slot| {
+            el.child(
+                canvas(
+                    move |bounds, _, _| {
+                        slot.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
         .child(
             div()
                 .rounded(px(HUD_INNER_RADIUS))
@@ -108,7 +201,8 @@ pub struct VoiceTypingHudView {
     meter: Arc<VoiceTypingMeter>,
     history: Vec<VoiceTypingHistoryEntry>,
     opened_at: Instant,
-    mode_changed_at: Instant,
+    non_hovered_elapsed: Duration,
+    last_tick_at: Instant,
     opacity: f32,
     /// Currently displayed upper panel (transitions cleanly to `0.0` before swapping).
     displayed_upper: UpperPanel,
@@ -118,12 +212,14 @@ pub struct VoiceTypingHudView {
     hovered_bottom: bool,
     hovered_preview: bool,
     hovered_history_card: bool,
+    hovered_error: bool,
     hovered_history_id: Option<i64>,
     row_hovs: HashMap<i64, f32>,
     hovered_history_btn: bool,
     history_btn_hov: f32,
     hovered_close_btn: bool,
     close_btn_hov: f32,
+    container_bounds: HudContainerBounds,
     _anim_task: gpui::Task<()>,
 }
 
@@ -188,110 +284,26 @@ impl VoiceTypingHudView {
                                         .await;
                                     let keep_going = this
                                         .update_in(cx, |hud: &mut Self, window, cx| {
-                                            // 1. Overall HUD fade in / out
-                                            if hud.closing {
-                                                hud.opacity = (hud.opacity - 0.09).max(0.0);
-                                                if hud.opacity <= 0.005 {
-                                                    let _ = hud.root.update(cx, |r, _| {
-                                                        r.clear_voice_typing_hud_handle();
-                                                    });
-                                                    window.remove_window();
-                                                    return false;
-                                                }
-                                            } else {
-                                                hud.opacity = (hud.opacity + 0.11).min(1.0);
+                                            let now = Instant::now();
+                                            let dt = now.saturating_duration_since(hud.last_tick_at);
+                                            hud.last_tick_at = now;
+
+                                            let os_cursor =
+                                                crate::voice_typing_os::hud_cursor_position_logical();
+                                            if !hud.advance_tick(dt, os_cursor) {
+                                                crate::voice_typing_os::clear_hud_window();
+                                                let _ = hud.root.update(cx, |r, _| {
+                                                    r.clear_voice_typing_hud_handle();
+                                                });
+                                                window.remove_window();
+                                                return false;
                                             }
 
-                                            // 2. Two-stage auto-dismiss for Copied mode (ONLY paused while
-                                            //    hovering an actual visible pill, never empty transparent space!)
-                                            let hovering_pill = hud.hovered_bottom
-                                                || hud.hovered_preview
-                                                || hud.hovered_history_card;
-                                            if !hud.closing && !hovering_pill {
-                                                let elapsed = hud.mode_changed_at.elapsed();
-                                                match hud.mode {
-                                                    VoiceTypingHudMode::Copied { .. } => {
-                                                        if elapsed >= Duration::from_millis(2200) {
-                                                            hud.preview_dismissed = true;
-                                                        }
-                                                        if elapsed >= Duration::from_millis(3800) {
-                                                            hud.closing = true;
-                                                        }
-                                                    }
-                                                    VoiceTypingHudMode::Error { .. }
-                                                        if elapsed
-                                                            >= Duration::from_millis(3800) =>
-                                                    {
-                                                        hud.closing = true;
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-
-                                            // 3. Clean sequential upper-panel fade (fade out to 0 -> swap -> fade in)
-                                            let desired_upper = match hud.mode {
-                                                VoiceTypingHudMode::History => UpperPanel::History,
-                                                VoiceTypingHudMode::Copied { .. }
-                                                    if !hud.preview_dismissed
-                                                        && hud.last_copied_text.is_some() =>
-                                                {
-                                                    UpperPanel::Preview
-                                                }
-                                                _ => UpperPanel::None,
-                                            };
-
-                                            if hud.displayed_upper == desired_upper {
-                                                let target = if desired_upper == UpperPanel::None {
-                                                    0.0
-                                                } else {
-                                                    1.0
-                                                };
-                                                if hud.upper_op < target {
-                                                    hud.upper_op =
-                                                        (hud.upper_op + 0.11).min(target);
-                                                } else if hud.upper_op > target {
-                                                    hud.upper_op =
-                                                        (hud.upper_op - 0.11).max(target);
-                                                }
-                                            } else {
-                                                // Fade current panel cleanly to 0 before switching
-                                                hud.upper_op = (hud.upper_op - 0.13).max(0.0);
-                                                if hud.upper_op <= 0.005 {
-                                                    hud.upper_op = 0.0;
-                                                    hud.displayed_upper = desired_upper;
-                                                }
-                                            }
-
-                                            // 4. Smooth hover fades on buttons & history rows
-                                            let hb_target =
-                                                if hud.hovered_history_btn { 1.0 } else { 0.0 };
-                                            hud.history_btn_hov +=
-                                                (hb_target - hud.history_btn_hov) * 0.28;
-                                            if (hb_target - hud.history_btn_hov).abs() < 0.01 {
-                                                hud.history_btn_hov = hb_target;
-                                            }
-
-                                            let cb_target =
-                                                if hud.hovered_close_btn { 1.0 } else { 0.0 };
-                                            hud.close_btn_hov +=
-                                                (cb_target - hud.close_btn_hov) * 0.28;
-                                            if (cb_target - hud.close_btn_hov).abs() < 0.01 {
-                                                hud.close_btn_hov = cb_target;
-                                            }
-
-                                            if let Some(hid) = hud.hovered_history_id {
-                                                hud.row_hovs.entry(hid).or_insert(0.0);
-                                            }
-                                            let active_hid = hud.hovered_history_id;
-                                            hud.row_hovs.retain(|&id, val| {
-                                                let target =
-                                                    if active_hid == Some(id) { 1.0 } else { 0.0 };
-                                                *val += (target - *val) * 0.28;
-                                                if (target - *val).abs() < 0.01 {
-                                                    *val = target;
-                                                }
-                                                *val > 0.005 || active_hid == Some(id)
-                                            });
+                                            let regions =
+                                                hud.container_bounds.visible_region_rects();
+                                            crate::voice_typing_os::update_hud_hit_test_regions(
+                                                &regions,
+                                            );
 
                                             cx.notify();
                                             true
@@ -303,14 +315,16 @@ impl VoiceTypingHudView {
                                 }
                             });
 
+                        let now = Instant::now();
                         Self {
                             root,
                             mode,
                             last_copied_text: initial_copied,
                             meter,
                             history,
-                            opened_at: Instant::now(),
-                            mode_changed_at: Instant::now(),
+                            opened_at: now,
+                            non_hovered_elapsed: Duration::ZERO,
+                            last_tick_at: now,
                             opacity: 0.0,
                             displayed_upper: initial_upper,
                             upper_op: initial_upper_op,
@@ -319,12 +333,14 @@ impl VoiceTypingHudView {
                             hovered_bottom: false,
                             hovered_preview: false,
                             hovered_history_card: false,
+                            hovered_error: false,
                             hovered_history_id: None,
                             row_hovs: HashMap::new(),
                             hovered_history_btn: false,
                             history_btn_hov: 0.0,
                             hovered_close_btn: false,
                             close_btn_hov: 0.0,
+                            container_bounds: HudContainerBounds::default(),
                             _anim_task,
                         }
                     })
@@ -335,6 +351,169 @@ impl VoiceTypingHudView {
             crate::voice_typing_os::show_hud_window_no_shadow(HUD_WIN_W, HUD_WIN_H);
         }
         handle
+    }
+
+    fn reset_mode_timer_and_hover(&mut self) {
+        self.non_hovered_elapsed = Duration::ZERO;
+        self.last_tick_at = Instant::now();
+        self.hovered_bottom = false;
+        self.hovered_preview = false;
+        self.hovered_history_card = false;
+        self.hovered_error = false;
+        self.hovered_history_btn = false;
+        self.hovered_close_btn = false;
+        self.hovered_history_id = None;
+    }
+
+    /// Advance one animation/timer tick. Returns `false` when the HUD has faded out completely
+    /// and should remove its window.
+    fn advance_tick(&mut self, dt: Duration, os_cursor: Option<(f32, f32)>) -> bool {
+        // 1. Overall HUD fade in / out
+        if self.closing {
+            self.opacity = (self.opacity - 0.09).max(0.0);
+            if self.opacity <= 0.005 {
+                return false;
+            }
+        } else {
+            self.opacity = (self.opacity + 0.11).min(1.0);
+        }
+
+        // 2. Authoritative container-bounds hover detection.
+        //    On Windows (`os_cursor.is_some()`), test OS client-space cursor coordinates directly
+        //    against currently visible container bounds so exiting the window edge or unmounting
+        //    an upper panel clears hover within a single tick. On non-Windows platforms, gate
+        //    GPUI `.on_hover` booleans by whether each container rendered in the current frame.
+        let hit = if let Some((cx, cy)) = os_cursor {
+            let hit = self.container_bounds.hit_test(point(px(cx), px(cy)));
+            self.hovered_bottom = hit.bottom_pill;
+            self.hovered_preview = hit.preview_pill;
+            self.hovered_history_card = hit.history_card;
+            self.hovered_error = hit.error_pill;
+            hit
+        } else {
+            if self.container_bounds.bottom_pill.get().is_none() {
+                self.hovered_bottom = false;
+            }
+            if self.container_bounds.preview_pill.get().is_none() {
+                self.hovered_preview = false;
+            }
+            if self.container_bounds.history_card.get().is_none() {
+                self.hovered_history_card = false;
+            }
+            if self.container_bounds.error_pill.get().is_none() {
+                self.hovered_error = false;
+            }
+            HudHoverHit {
+                bottom_pill: self.hovered_bottom,
+                preview_pill: self.hovered_preview,
+                history_card: self.hovered_history_card,
+                error_pill: self.hovered_error,
+            }
+        };
+
+        let hovering_pill = hit.any();
+
+        // Keep button and row visual hover states synchronized with visible container bounds.
+        if self.container_bounds.bottom_pill.get().is_none() {
+            self.hovered_history_btn = false;
+            self.history_btn_hov = 0.0;
+        } else if !hovering_pill || !hit.bottom_pill {
+            self.hovered_history_btn = false;
+        }
+
+        if self.container_bounds.preview_pill.get().is_none() {
+            self.hovered_close_btn = false;
+            self.close_btn_hov = 0.0;
+        } else if !hovering_pill || !hit.preview_pill {
+            self.hovered_close_btn = false;
+        }
+
+        if self.container_bounds.history_card.get().is_none() {
+            self.hovered_history_id = None;
+            self.row_hovs.clear();
+        } else if !hovering_pill || !hit.history_card {
+            self.hovered_history_id = None;
+        }
+
+        // 3. Paused two-stage auto-dismiss accumulator for Copied & Error modes.
+        //    Only accumulates elapsed time while not closing and not hovering a visible container.
+        if !self.closing && !hovering_pill {
+            self.non_hovered_elapsed = self.non_hovered_elapsed.saturating_add(dt);
+            let elapsed = self.non_hovered_elapsed;
+            match self.mode {
+                VoiceTypingHudMode::Copied { .. } => {
+                    if elapsed >= Duration::from_millis(2200) {
+                        self.preview_dismissed = true;
+                    }
+                    if elapsed >= Duration::from_millis(3800) {
+                        self.closing = true;
+                    }
+                }
+                VoiceTypingHudMode::Error { .. } if elapsed >= Duration::from_millis(3800) => {
+                    self.closing = true;
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Clean sequential upper-panel fade (fade out to 0 -> swap -> fade in)
+        let desired_upper = match self.mode {
+            VoiceTypingHudMode::History => UpperPanel::History,
+            VoiceTypingHudMode::Copied { .. }
+                if !self.preview_dismissed && self.last_copied_text.is_some() =>
+            {
+                UpperPanel::Preview
+            }
+            _ => UpperPanel::None,
+        };
+
+        if self.displayed_upper == desired_upper {
+            let target = if desired_upper == UpperPanel::None {
+                0.0
+            } else {
+                1.0
+            };
+            if self.upper_op < target {
+                self.upper_op = (self.upper_op + 0.11).min(target);
+            } else if self.upper_op > target {
+                self.upper_op = (self.upper_op - 0.11).max(target);
+            }
+        } else {
+            // Fade current panel cleanly to 0 before switching
+            self.upper_op = (self.upper_op - 0.13).max(0.0);
+            if self.upper_op <= 0.005 {
+                self.upper_op = 0.0;
+                self.displayed_upper = desired_upper;
+            }
+        }
+
+        // 5. Smooth hover fades on buttons & history rows
+        let hb_target = if self.hovered_history_btn { 1.0 } else { 0.0 };
+        self.history_btn_hov += (hb_target - self.history_btn_hov) * 0.28;
+        if (hb_target - self.history_btn_hov).abs() < 0.01 {
+            self.history_btn_hov = hb_target;
+        }
+
+        let cb_target = if self.hovered_close_btn { 1.0 } else { 0.0 };
+        self.close_btn_hov += (cb_target - self.close_btn_hov) * 0.28;
+        if (cb_target - self.close_btn_hov).abs() < 0.01 {
+            self.close_btn_hov = cb_target;
+        }
+
+        if let Some(hid) = self.hovered_history_id {
+            self.row_hovs.entry(hid).or_insert(0.0);
+        }
+        let active_hid = self.hovered_history_id;
+        self.row_hovs.retain(|&id, val| {
+            let target = if active_hid == Some(id) { 1.0 } else { 0.0 };
+            *val += (target - *val) * 0.28;
+            if (target - *val).abs() < 0.01 {
+                *val = target;
+            }
+            *val > 0.005 || active_hid == Some(id)
+        });
+
+        true
     }
 
     pub fn set_mode(
@@ -352,7 +531,7 @@ impl VoiceTypingHudView {
             self.history = h;
         }
         self.closing = false;
-        self.mode_changed_at = Instant::now();
+        self.reset_mode_timer_and_hover();
         cx.notify();
     }
 
@@ -361,7 +540,13 @@ impl VoiceTypingHudView {
         cx.notify();
     }
 
-    fn render_waveform_pill(&self, t: &Theme, op: f32, shimmering: bool) -> AnyElement {
+    fn render_waveform_pill(
+        &self,
+        t: &Theme,
+        op: f32,
+        shimmering: bool,
+        track_bounds: bool,
+    ) -> AnyElement {
         let levels = self.meter.snapshot();
         let t_secs = self.opened_at.elapsed().as_secs_f32();
         let shimmer_lo = lerp_rgb(t.accent, t.bg_elevated, 0.58);
@@ -400,9 +585,11 @@ impl VoiceTypingHudView {
             );
         }
 
+        let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.waveform_pill));
         hud_box(
             t,
             op,
+            slot,
             div()
                 .h(px(30.))
                 .px(px(12.))
@@ -418,6 +605,7 @@ impl VoiceTypingHudView {
         &self,
         t: &Theme,
         op: f32,
+        track_bounds: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_history_open = matches!(self.mode, VoiceTypingHudMode::History);
@@ -427,9 +615,11 @@ impl VoiceTypingHudView {
             smoothstep(self.history_btn_hov)
         };
 
+        let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.bottom_pill));
         hud_box(
             t,
             op,
+            slot,
             div()
                 .id("vt-hud-bottom-pill")
                 .h(px(30.))
@@ -479,13 +669,13 @@ impl VoiceTypingHudView {
                                 if let Some(prev) = this.last_copied_text.clone() {
                                     this.mode = VoiceTypingHudMode::Copied { text: prev };
                                     this.preview_dismissed = true;
-                                    this.mode_changed_at = Instant::now();
+                                    this.reset_mode_timer_and_hover();
                                 } else {
                                     this.start_closing(cx);
                                 }
                             } else {
                                 this.mode = VoiceTypingHudMode::History;
-                                this.mode_changed_at = Instant::now();
+                                this.reset_mode_timer_and_hover();
                             }
                             cx.notify();
                         }))
@@ -513,6 +703,7 @@ impl VoiceTypingHudView {
         hud_box(
             t,
             op,
+            Some(Rc::clone(&self.container_bounds.preview_pill)),
             div()
                 .id("vt-hud-preview-pill")
                 .max_w(px(320.))
@@ -640,7 +831,7 @@ impl VoiceTypingHudView {
                             this.mode = VoiceTypingHudMode::Copied {
                                 text: text_owned.clone(),
                             };
-                            this.mode_changed_at = Instant::now();
+                            this.reset_mode_timer_and_hover();
                             cx.notify();
                         }))
                         // Text container with smooth right-edge fade only when text overflows
@@ -706,6 +897,7 @@ impl VoiceTypingHudView {
         hud_box(
             t,
             op,
+            Some(Rc::clone(&self.container_bounds.history_card)),
             div()
                 .id("vt-hud-history-card")
                 .relative()
@@ -735,12 +927,19 @@ fn format_relative_time(now_ts: i64, then_ts: i64) -> String {
 
 impl Render for VoiceTypingHudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.container_bounds.clear_all();
+
         let t = *theme::active(cx);
         let root_op = smoothstep(self.opacity);
+        let track_primary = !(self.closing && root_op <= 0.01);
 
         let content: AnyElement = match &self.mode {
-            VoiceTypingHudMode::Listening => self.render_waveform_pill(&t, root_op, false),
-            VoiceTypingHudMode::Transcribing => self.render_waveform_pill(&t, root_op, true),
+            VoiceTypingHudMode::Listening => {
+                self.render_waveform_pill(&t, root_op, false, track_primary)
+            }
+            VoiceTypingHudMode::Transcribing => {
+                self.render_waveform_pill(&t, root_op, true, track_primary)
+            }
             VoiceTypingHudMode::Copied { .. } | VoiceTypingHudMode::History => {
                 let eff_upper_op = root_op * smoothstep(self.upper_op);
                 let upper: Option<AnyElement> = if eff_upper_op > 0.01 {
@@ -764,13 +963,15 @@ impl Render for VoiceTypingHudView {
                     .items_center()
                     .gap(px(8.))
                     .when_some(upper, |el, panel| el.child(panel))
-                    .child(self.render_copied_bottom_pill(&t, root_op, cx))
+                    .child(self.render_copied_bottom_pill(&t, root_op, track_primary, cx))
                     .into_any_element()
             }
             VoiceTypingHudMode::Error { message } => hud_box(
                 &t,
                 root_op,
+                track_primary.then(|| Rc::clone(&self.container_bounds.error_pill)),
                 div()
+                    .id("vt-hud-error-pill")
                     .max_w(px(320.))
                     .min_h(px(30.))
                     .px(px(10.))
@@ -780,6 +981,10 @@ impl Render for VoiceTypingHudView {
                     .font_family(FONT_UI)
                     .text_size(px(12.))
                     .text_color(rgba(t.error))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.hovered_error = *hovered;
+                        cx.notify();
+                    }))
                     .child(message.clone()),
             )
             .into_any_element(),
@@ -795,5 +1000,256 @@ impl Render for VoiceTypingHudView {
             .justify_end()
             .pb(px(10.))
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn make_test_hud(mode: VoiceTypingHudMode) -> VoiceTypingHudView {
+        let initial_copied = match &mode {
+            VoiceTypingHudMode::Copied { text } => Some(text.clone()),
+            _ => None,
+        };
+        let initial_upper = match &mode {
+            VoiceTypingHudMode::Copied { .. } => UpperPanel::Preview,
+            VoiceTypingHudMode::History => UpperPanel::History,
+            _ => UpperPanel::None,
+        };
+        let initial_upper_op = if initial_upper == UpperPanel::None {
+            0.0
+        } else {
+            1.0
+        };
+        let now = Instant::now();
+        VoiceTypingHudView {
+            root: WeakEntity::new_invalid(),
+            mode,
+            last_copied_text: initial_copied,
+            meter: Arc::new(VoiceTypingMeter::default()),
+            history: Vec::new(),
+            opened_at: now,
+            non_hovered_elapsed: Duration::ZERO,
+            last_tick_at: now,
+            opacity: 1.0,
+            displayed_upper: initial_upper,
+            upper_op: initial_upper_op,
+            preview_dismissed: false,
+            closing: false,
+            hovered_bottom: false,
+            hovered_preview: false,
+            hovered_history_card: false,
+            hovered_error: false,
+            hovered_history_id: None,
+            row_hovs: HashMap::new(),
+            hovered_history_btn: false,
+            history_btn_hov: 0.0,
+            hovered_close_btn: false,
+            close_btn_hov: 0.0,
+            container_bounds: HudContainerBounds::default(),
+            _anim_task: gpui::Task::ready(()),
+        }
+    }
+
+    #[test]
+    fn exiting_window_edge_clears_hover_within_one_tick_and_resumes_auto_hide() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+            text: "Hello world".into(),
+        });
+        hud.container_bounds
+            .bottom_pill
+            .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+        hud.container_bounds
+            .preview_pill
+            .set(Some(make_bounds(60.0, 190.0, 224.0, 36.0)));
+
+        // Simulate sticky GPUI hover flags left true when cursor exits bottom edge of 344x276 window.
+        hud.hovered_bottom = true;
+        hud.hovered_history_btn = true;
+        hud.history_btn_hov = 1.0;
+
+        // Cursor is outside the 344x276 window (y = 280.0).
+        let keep_going = hud.advance_tick(Duration::from_millis(16), Some((150.0, 280.0)));
+        assert!(keep_going);
+        assert!(!hud.hovered_bottom);
+        assert!(!hud.hovered_history_btn);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(16));
+    }
+
+    #[test]
+    fn hovering_copied_for_five_seconds_pauses_and_resumes_remaining_countdown() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+            text: "Transcript".into(),
+        });
+        hud.container_bounds
+            .bottom_pill
+            .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+        hud.container_bounds
+            .preview_pill
+            .set(Some(make_bounds(60.0, 190.0, 224.0, 36.0)));
+
+        // Advance 1000ms unhovered (cursor in transparent area above preview pill).
+        for _ in 0..50 {
+            assert!(hud.advance_tick(Duration::from_millis(20), Some((10.0, 10.0))));
+        }
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(1000));
+        assert!(!hud.preview_dismissed);
+        assert!(!hud.closing);
+
+        // Hover over preview pill for 5 seconds (250 ticks of 20ms).
+        for _ in 0..250 {
+            assert!(hud.advance_tick(Duration::from_millis(20), Some((120.0, 200.0))));
+        }
+        assert!(hud.hovered_preview);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(1000));
+        assert!(!hud.preview_dismissed);
+        assert!(!hud.closing);
+
+        // Move cursor off the pill; it must NOT dismiss on the next tick.
+        assert!(hud.advance_tick(Duration::from_millis(16), Some((10.0, 10.0))));
+        assert!(!hud.hovered_preview);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(1016));
+        assert!(!hud.preview_dismissed);
+        assert!(!hud.closing);
+
+        // Wait remaining ~1184ms to reach 2200ms -> preview_dismissed becomes true, not closing yet.
+        assert!(hud.advance_tick(Duration::from_millis(1184), Some((10.0, 10.0))));
+        assert!(hud.preview_dismissed);
+        assert!(!hud.closing);
+
+        // Wait remaining 1600ms to reach 3800ms -> closing becomes true.
+        assert!(hud.advance_tick(Duration::from_millis(1600), Some((10.0, 10.0))));
+        assert!(hud.closing);
+    }
+
+    #[test]
+    fn unmounting_preview_pill_with_stationary_cursor_clears_hover_and_closes_on_schedule() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+            text: "Transcript".into(),
+        });
+        hud.container_bounds
+            .bottom_pill
+            .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+        hud.container_bounds
+            .preview_pill
+            .set(Some(make_bounds(60.0, 190.0, 224.0, 36.0)));
+
+        // Cursor sits over the close button inside the preview pill.
+        let cursor = Some((270.0, 208.0));
+        hud.hovered_close_btn = true;
+        hud.close_btn_hov = 1.0;
+        assert!(hud.advance_tick(Duration::from_millis(16), cursor));
+        assert!(hud.hovered_preview);
+        assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+        // User clicks close button -> preview pill fades out and unmounts (bounds cleared to None).
+        hud.preview_dismissed = true;
+        hud.container_bounds.preview_pill.set(None);
+
+        // Stationary cursor at the same coordinates now sees no visible container -> hover clears!
+        assert!(hud.advance_tick(Duration::from_millis(16), cursor));
+        assert!(!hud.hovered_preview);
+        assert!(!hud.hovered_close_btn);
+        assert_eq!(hud.close_btn_hov, 0.0);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(16));
+
+        // Remaining time to 3800ms closes the Copied bottom pill on schedule.
+        assert!(hud.advance_tick(Duration::from_millis(3784), cursor));
+        assert!(hud.closing);
+    }
+
+    #[test]
+    fn hovering_error_pill_pauses_auto_close_timer_and_resumes_on_exit() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Error {
+            message: "Microphone unavailable".into(),
+        });
+        hud.container_bounds
+            .error_pill
+            .set(Some(make_bounds(80.0, 234.0, 184.0, 32.0)));
+
+        // Unhovered for 2000ms.
+        assert!(hud.advance_tick(Duration::from_millis(2000), Some((10.0, 10.0))));
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(2000));
+        assert!(!hud.closing);
+
+        // Hovered over Error pill for 5 seconds -> paused at 2000ms.
+        for _ in 0..250 {
+            assert!(hud.advance_tick(Duration::from_millis(20), Some((150.0, 250.0))));
+        }
+        assert!(hud.hovered_error);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(2000));
+        assert!(!hud.closing);
+
+        // Exit Error pill -> does not close on first tick; closes after remaining 1800ms.
+        assert!(hud.advance_tick(Duration::from_millis(16), Some((10.0, 10.0))));
+        assert!(!hud.hovered_error);
+        assert!(!hud.closing);
+        assert!(hud.advance_tick(Duration::from_millis(1784), Some((10.0, 10.0))));
+        assert!(hud.closing);
+    }
+
+    #[test]
+    fn history_card_unmount_and_visible_region_rects() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::History);
+        hud.container_bounds
+            .bottom_pill
+            .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+        hud.container_bounds
+            .history_card
+            .set(Some(make_bounds(16.0, 40.0, 312.0, 186.0)));
+        hud.hovered_history_id = Some(42);
+        hud.row_hovs.insert(42, 1.0);
+
+        assert_eq!(hud.container_bounds.visible_region_rects().len(), 2);
+
+        // Unmount history card while cursor stays over old history area.
+        hud.container_bounds.history_card.set(None);
+        assert!(hud.advance_tick(Duration::from_millis(16), Some((100.0, 100.0))));
+        assert!(!hud.hovered_history_card);
+        assert_eq!(hud.hovered_history_id, None);
+        assert!(hud.row_hovs.is_empty());
+        assert_eq!(hud.container_bounds.visible_region_rects().len(), 1);
+    }
+
+    #[test]
+    fn set_mode_resets_non_hovered_elapsed_and_hover_flags() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Light));
+            let view = cx.new(|_| {
+                let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+                    text: "First".into(),
+                });
+                hud.non_hovered_elapsed = Duration::from_millis(2500);
+                hud.hovered_bottom = true;
+                hud.hovered_preview = true;
+                hud.hovered_close_btn = true;
+                hud
+            });
+
+            view.update(cx, |hud, cx| {
+                hud.set_mode(
+                    VoiceTypingHudMode::Error {
+                        message: "Oops".into(),
+                    },
+                    None,
+                    cx,
+                );
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+                assert!(!hud.hovered_bottom);
+                assert!(!hud.hovered_preview);
+                assert!(!hud.hovered_close_btn);
+                assert!(!hud.closing);
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }
