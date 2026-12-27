@@ -156,7 +156,7 @@ impl HudContainerBounds {
 /// Filled 1px rounded shell (`p(1px)` + `rounded(12px)` outer, `rounded(11px)` inner `bg_elevated`).
 /// Uses pure filled rounded quads (no `border_1()` SDF stroke) so rounded corners are 100%
 /// razor-smooth on transparent Windows surfaces with zero jaggedness inside or outside.
-/// During fades (`op < 1.0`), the outer shell fades smoothly so it never darkens through `bg_elevated`.
+/// Solid colors are painted inside `.opacity(op)` so `op` is applied once across the shell.
 fn hud_box(
     t: &Theme,
     op: f32,
@@ -164,13 +164,12 @@ fn hud_box(
     inner: impl IntoElement,
 ) -> gpui::Div {
     let border_col = solid_hud_border(t);
-    let shell_bg = lerp_rgb(t.bg_elevated, border_col, op);
     div()
         .relative()
         .opacity(op)
         .p(px(1.))
         .rounded(px(HUD_OUTER_RADIUS))
-        .bg(rgba(with_alpha(shell_bg, op)))
+        .bg(rgba(border_col))
         // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside HUD from shifting window
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(bounds_slot, |el, slot| {
@@ -931,6 +930,17 @@ impl Render for VoiceTypingHudView {
 
         let t = *theme::active(cx);
         let root_op = smoothstep(self.opacity);
+        if root_op <= 0.005 {
+            return div()
+                .id("vt-hud-root")
+                .w_full()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_end()
+                .pb(px(10.));
+        }
         let track_primary = !(self.closing && root_op <= 0.01);
 
         let content: AnyElement = match &self.mode {
@@ -1245,6 +1255,102 @@ mod tests {
                 assert!(!hud.hovered_close_btn);
                 assert!(!hud.closing);
             });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn hud_box_applies_opacity_once_with_solid_outer_border() {
+        for theme in [Theme::light(), Theme::dark()] {
+            let op = 0.42_f32;
+            let mut el = hud_box(&theme, op, None, div());
+            let style = el.style();
+            assert_eq!(style.opacity, Some(op));
+            assert_eq!(
+                style.background,
+                Some(gpui::Fill::Color(rgba(solid_hud_border(&theme)).into()))
+            );
+        }
+    }
+
+    #[test]
+    fn render_skips_hud_box_when_root_opacity_at_or_below_threshold() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+
+            for (mode, expected_visible_rects) in [
+                (VoiceTypingHudMode::Listening, 1usize),
+                (
+                    VoiceTypingHudMode::Copied {
+                        text: "Hello world".into(),
+                    },
+                    2usize,
+                ),
+                (
+                    VoiceTypingHudMode::Error {
+                        message: "Mic error".into(),
+                    },
+                    1usize,
+                ),
+            ] {
+                let win = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                                0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                            ))),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            cx.new(|_| {
+                                let mut hud = make_test_hud(mode);
+                                hud.opacity = 0.0;
+                                hud
+                            })
+                        },
+                    )
+                    .expect("headless window");
+
+                // Initial frame at opacity 0.0 (root_op == 0.0 <= 0.005): must skip hud_box.
+                win.read_with(cx, |hud, _| {
+                    assert!(smoothstep(hud.opacity) <= 0.005);
+                })
+                .unwrap();
+                cx.update_window(win.into(), |_, window, cx| {
+                    let _ = window.draw(cx);
+                })
+                .unwrap();
+                win.read_with(cx, |hud, _| {
+                    assert!(
+                        hud.container_bounds.visible_region_rects().is_empty(),
+                        "zero-opacity frame should not paint any hud_box containers"
+                    );
+                })
+                .unwrap();
+
+                // Once opacity is visible (root_op == 1.0 > 0.005), hud_box containers paint.
+                win.update(cx, |hud, _, _| {
+                    hud.opacity = 1.0;
+                })
+                .unwrap();
+                cx.update_window(win.into(), |_, window, cx| {
+                    let _ = window.draw(cx);
+                })
+                .unwrap();
+                win.read_with(cx, |hud, _| {
+                    assert_eq!(
+                        hud.container_bounds.visible_region_rects().len(),
+                        expected_visible_rects
+                    );
+                })
+                .unwrap();
+
+                let _ = win.update(cx, |_, window, _| window.remove_window());
+            }
 
             cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());
