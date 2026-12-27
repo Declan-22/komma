@@ -18,6 +18,13 @@ use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session};
 
 static ASR_BACKENDS_INIT: OnceLock<()> = OnceLock::new();
 
+/// Idempotently initialize `transcribe-cpp` GPU/CPU backends (Vulkan/Metal/CPU).
+pub fn init_asr_backends() {
+    ASR_BACKENDS_INIT.get_or_init(|| {
+        let _ = transcribe_cpp::init_backends_default();
+    });
+}
+
 /// Maximum audio window (4.0 s @ 16 kHz) decoded per live partial snapshot.
 /// Caps per-partial ASR work so cumulative partial decoding scales O(N) linearly
 /// with utterance duration instead of O(N^2), while finalized utterances still

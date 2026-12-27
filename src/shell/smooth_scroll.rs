@@ -27,6 +27,7 @@ pub enum SmoothScrollId {
     EventModalBody,
     SettingsAppearance,
     SettingsDictPanel,
+    SettingsVoiceTyping,
 }
 
 /// Exponential decay rate (1/s) tuned so a discrete mouse wheel notch (48–120 px)
@@ -603,7 +604,7 @@ mod tests {
 
     #[test]
     fn all_smooth_scroll_ids_enqueue_animate_and_cancel_independently() {
-        const ALL_IDS: [SmoothScrollId; 16] = [
+        const ALL_IDS: [SmoothScrollId; 17] = [
             SmoothScrollId::Meeting,
             SmoothScrollId::Page,
             SmoothScrollId::Sidebar,
@@ -620,6 +621,7 @@ mod tests {
             SmoothScrollId::EventModalBody,
             SmoothScrollId::SettingsAppearance,
             SmoothScrollId::SettingsDictPanel,
+            SmoothScrollId::SettingsVoiceTyping,
         ];
 
         let mut ctrl = SmoothScrollController::new();

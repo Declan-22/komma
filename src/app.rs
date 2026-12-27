@@ -10,6 +10,7 @@ use crate::theme::{self, ThemeMode};
 
 pub fn run() {
     crate::tray::init();
+    crate::voice_typing_os::init_global_hook();
     application().run(move |cx: &mut App| {
         load_fonts(cx);
         let store = Store::open_default();
@@ -66,6 +67,7 @@ pub fn run() {
                         crate::tray::hide_main_window();
                         false
                     } else {
+                        crate::voice_typing_os::shutdown_global_hook();
                         crate::tray::shutdown();
                         true
                     }
@@ -104,49 +106,90 @@ fn with_root(cx: &mut App, f: impl FnOnce(&mut RootView, &mut gpui::Context<Root
 fn register_action_handlers(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| {
         with_root(cx, |root, _| root.flush_pending_saves());
+        crate::voice_typing_os::shutdown_global_hook();
         crate::tray::shutdown();
         cx.quit();
     });
     cx.on_action(|_: &ToggleTheme, cx| {
-        with_root(cx, |root, cx| root.toggle_theme(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.toggle_theme(cx);
+            }
+        });
     });
     cx.on_action(|_: &ToggleSidebar, cx| {
-        with_root(cx, |root, cx| root.toggle_sidebar(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.toggle_sidebar(cx);
+            }
+        });
     });
     cx.on_action(|_: &ToggleTranscript, cx| {
-        with_root(cx, |root, cx| root.toggle_transcript(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.toggle_transcript(cx);
+            }
+        });
     });
     cx.on_action(|_: &ToggleSettings, cx| {
-        with_root(cx, |root, cx| root.toggle_settings(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.toggle_settings(cx);
+            }
+        });
     });
     cx.on_action(|_: &ShowHome, cx| {
-        with_root(cx, |root, cx| root.open_or_focus(TabTarget::Home, cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.open_or_focus(TabTarget::Home, cx);
+            }
+        });
     });
     cx.on_action(|_: &ShowModels, cx| {
-        with_root(cx, |root, cx| root.open_or_focus(TabTarget::Models, cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.open_or_focus(TabTarget::Models, cx);
+            }
+        });
     });
     cx.on_action(|_: &NewMeeting, cx| {
-        with_root(cx, |root, cx| root.create_and_open_meeting(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.create_and_open_meeting(cx);
+            }
+        });
     });
     cx.on_action(|_: &CloseTab, cx| {
-        with_root(cx, |root, cx| root.close_active_tab(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.close_active_tab(cx);
+            }
+        });
     });
     cx.on_action(|_: &Undo, cx| {
-        with_root(cx, |root, cx| root.undo(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.undo(cx);
+            }
+        });
     });
     cx.on_action(|_: &Redo, cx| {
-        with_root(cx, |root, cx| root.redo(cx));
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.redo(cx);
+            }
+        });
     });
 }
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-n", NewMeeting, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
-        KeyBinding::new("ctrl-\\", ToggleSidebar, None),
-        KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
-        KeyBinding::new("ctrl-j", ToggleTranscript, None),
-        KeyBinding::new("ctrl-z", Undo, None),
-        KeyBinding::new("ctrl-shift-z", Redo, None),
+        KeyBinding::new("ctrl-n", NewMeeting, Some("KommaNormal")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("KommaNormal")),
+        KeyBinding::new("ctrl-\\", ToggleSidebar, Some("KommaNormal")),
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("KommaNormal")),
+        KeyBinding::new("ctrl-j", ToggleTranscript, Some("KommaNormal")),
+        KeyBinding::new("ctrl-z", Undo, Some("KommaNormal")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("KommaNormal")),
     ]);
 }

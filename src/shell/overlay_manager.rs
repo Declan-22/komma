@@ -8,7 +8,7 @@
 
 use super::modals::{CreateModalKind, SpeakerMergeScope, SpeakerMergeTarget};
 use super::root::FocusTarget;
-use super::settings_modal::SettingsTab;
+use super::settings_modal::{SettingsTab, VoiceTypingSubpage};
 
 /// Every top-level and nested overlay managed by `RootView`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +278,7 @@ pub enum SpeakerMergeControl {
 pub enum SettingsModalControl {
     NavAppearance,
     NavDictionary,
+    NavVoiceTyping,
     // Appearance tab controls
     ThemeLight,
     ThemeDark,
@@ -295,16 +296,22 @@ pub enum SettingsModalControl {
     DictHintInput,
     DictAliasesInput,
     DictDeleteEntry(i64),
+    // Voice typing tab controls
+    VoiceTypingEnableToggle,
+    VoiceTypingShortcutsRow,
+    VoiceTypingBackButton,
 }
 
 pub fn settings_modal_focus_ring(
     tab: SettingsTab,
+    voice_typing_subpage: VoiceTypingSubpage,
     is_default_scale: bool,
     dictionary_ids: &[i64],
 ) -> Vec<SettingsModalControl> {
     let mut ring = vec![
         SettingsModalControl::NavAppearance,
         SettingsModalControl::NavDictionary,
+        SettingsModalControl::NavVoiceTyping,
     ];
     match tab {
         SettingsTab::Appearance => {
@@ -330,6 +337,15 @@ pub fn settings_modal_focus_ring(
                 ring.push(SettingsModalControl::DictDeleteEntry(id));
             }
         }
+        SettingsTab::VoiceTyping => match voice_typing_subpage {
+            VoiceTypingSubpage::Main => {
+                ring.push(SettingsModalControl::VoiceTypingEnableToggle);
+                ring.push(SettingsModalControl::VoiceTypingShortcutsRow);
+            }
+            VoiceTypingSubpage::KeyboardShortcuts => {
+                ring.push(SettingsModalControl::VoiceTypingBackButton);
+            }
+        },
     }
     ring
 }
@@ -455,12 +471,18 @@ mod tests {
 
     #[test]
     fn settings_modal_appearance_ring_includes_reduce_motion_controls() {
-        let ring = settings_modal_focus_ring(SettingsTab::Appearance, true, &[]);
+        let ring = settings_modal_focus_ring(
+            SettingsTab::Appearance,
+            VoiceTypingSubpage::Main,
+            true,
+            &[],
+        );
         assert_eq!(
             ring,
             vec![
                 SettingsModalControl::NavAppearance,
                 SettingsModalControl::NavDictionary,
+                SettingsModalControl::NavVoiceTyping,
                 SettingsModalControl::ThemeLight,
                 SettingsModalControl::ThemeDark,
                 SettingsModalControl::ScaleDec,

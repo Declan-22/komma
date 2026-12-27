@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FocusHandle, Font, FontFeatures, FontStyle,
-    FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseMoveEvent, Point, Render,
+    FontWeight, HighlightStyle, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseMoveEvent,
+    Point, Render,
     ScrollHandle, StyledText, TextRun, Window, canvas, deferred, div, fill, point, prelude::*, px,
     rgba, size as gpui_size, svg,
 };
@@ -49,8 +50,19 @@ use super::pages::{
     CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
 };
 use super::settings_modal::{
-    DictField, SettingsTab, UI_SCALE_STEPS, clamp_ui_scale, render_settings_modal,
+    DictField, RemovingVoiceTypingShortcut, SettingsTab, UI_SCALE_STEPS, VoiceTypingSubpage,
+    clamp_ui_scale, render_settings_modal,
 };
+use super::voice_typing_hud::{VoiceTypingHudMode, VoiceTypingHudView};
+use crate::persist::VoiceTypingHistoryEntry;
+use crate::voice_typing::{
+    ShortcutBinding, VoiceTypingAction, VoiceTypingShortcuts, build_chord_from_gpui,
+    find_reserved_app_conflict, is_modifier_key,
+};
+use crate::voice_typing_engine::{
+    DictationCapture, DictationResult, VoiceTypingAsrWorker, VoiceTypingMeter,
+};
+use crate::voice_typing_os::{self, VoiceTypingHotkeyEvent};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
@@ -612,6 +624,7 @@ pub struct RootView {
     settings_dict_scroll: ScrollHandle,
     settings_appearance_scroll: ScrollHandle,
     settings_dict_panel_scroll: ScrollHandle,
+    settings_voice_typing_scroll: ScrollHandle,
     speaker_clips_scroll: ScrollHandle,
     #[allow(dead_code)]
     audio_settings_scroll: ScrollHandle,
@@ -695,6 +708,25 @@ pub struct RootView {
     // Settings modal & persisted UI scale
     settings_modal_open: bool,
     settings_tab: SettingsTab,
+    voice_typing_enabled: bool,
+    voice_typing_subpage: VoiceTypingSubpage,
+    voice_typing_shortcuts: VoiceTypingShortcuts,
+    voice_typing_recording: Option<(VoiceTypingAction, Option<usize>)>,
+    voice_typing_recording_last: Option<(VoiceTypingAction, Option<usize>)>,
+    voice_typing_recording_keys: Vec<String>,
+    voice_typing_removing: Vec<RemovingVoiceTypingShortcut>,
+    voice_typing_removing_seq: u64,
+    voice_typing_shortcut_error: Option<String>,
+    voice_typing_meter: Arc<VoiceTypingMeter>,
+    voice_typing_asr: VoiceTypingAsrWorker,
+    voice_typing_capture: Option<DictationCapture>,
+    voice_typing_hands_free_active: bool,
+    voice_typing_transcribing: bool,
+    voice_typing_cancel_gen: u64,
+    voice_typing_hud_window: Option<gpui::WindowHandle<VoiceTypingHudView>>,
+    voice_typing_history: Vec<VoiceTypingHistoryEntry>,
+    voice_typing_hook_task: Option<gpui::Task<()>>,
+    voice_typing_transcribe_task: Option<gpui::Task<()>>,
     dictionary: Vec<DictionaryEntry>,
     compiled_dictionary: crate::dictionary::CompiledDictionary,
     dict_term_input: TextFieldState,
@@ -813,6 +845,18 @@ impl RootView {
             .unwrap_or(1.0);
         let hide_tab_bar = store.get("ui.hide_tab_bar").as_deref() == Some("1");
         let close_to_tray = store.get("ui.close_to_tray").as_deref() != Some("0");
+        let voice_typing_enabled = store.get("voice_typing.enabled").as_deref() == Some("1");
+        let voice_typing_shortcuts = store
+            .get("voice_typing.shortcuts")
+            .as_deref()
+            .map(VoiceTypingShortcuts::decode)
+            .unwrap_or_default();
+        let voice_typing_history = store.list_voice_typing_history(50);
+        voice_typing_os::update_hook_shortcuts(&voice_typing_shortcuts);
+        voice_typing_os::set_hook_enabled(voice_typing_enabled);
+        if voice_typing_enabled {
+            VoiceTypingAsrWorker::preinit_backends();
+        }
         let reduce_motion_mode = store
             .get("ui.reduce_motion")
             .as_deref()
@@ -900,6 +944,25 @@ impl RootView {
             event_edit_block: None,
             settings_modal_open: false,
             settings_tab: SettingsTab::Appearance,
+            voice_typing_enabled,
+            voice_typing_subpage: VoiceTypingSubpage::Main,
+            voice_typing_shortcuts,
+            voice_typing_recording: None,
+            voice_typing_recording_last: None,
+            voice_typing_recording_keys: Vec::new(),
+            voice_typing_removing: Vec::new(),
+            voice_typing_removing_seq: 0,
+            voice_typing_shortcut_error: None,
+            voice_typing_meter: Arc::new(VoiceTypingMeter::default()),
+            voice_typing_asr: VoiceTypingAsrWorker::new(),
+            voice_typing_capture: None,
+            voice_typing_hands_free_active: false,
+            voice_typing_transcribing: false,
+            voice_typing_cancel_gen: 0,
+            voice_typing_hud_window: None,
+            voice_typing_history,
+            voice_typing_hook_task: None,
+            voice_typing_transcribe_task: None,
             dictionary,
             compiled_dictionary,
             dict_term_input: TextFieldState::default(),
@@ -986,6 +1049,7 @@ impl RootView {
             settings_dict_scroll: ScrollHandle::new(),
             settings_appearance_scroll: ScrollHandle::new(),
             settings_dict_panel_scroll: ScrollHandle::new(),
+            settings_voice_typing_scroll: ScrollHandle::new(),
             speaker_clips_scroll: ScrollHandle::new(),
             audio_settings_scroll: ScrollHandle::new(),
             recording_settings_scroll: ScrollHandle::new(),
@@ -1091,6 +1155,21 @@ impl RootView {
                     .update(cx, |root, cx| {
                         for cmd in cmds {
                             root.handle_tray_command(cmd, cx);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
+        // Owned async Voice Typing global hotkey receiver — zero idle wakeups
+        view.voice_typing_hook_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(events) = voice_typing_os::next_hotkey_events().await {
+                let alive = this
+                    .update(cx, |root, cx| {
+                        for ev in events {
+                            root.handle_voice_typing_hotkey(ev, cx);
                         }
                     })
                     .is_ok();
@@ -1510,7 +1589,13 @@ impl RootView {
                                 0.14
                             } else if k == "rec-pill-exp" || k == "tab-left-fade" {
                                 0.18
-                            } else if k.starts_with("vtab-exp-") || k == "settings-motion-pos" {
+                            } else if k.starts_with("vtab-exp-")
+                                || k == "settings-motion-pos"
+                                || k == "settings-vt-rec-prog"
+                                || k == "vt-err-prog"
+                                || k.starts_with("vt-rem-")
+                                || k.starts_with("vt-bind-in-")
+                            {
                                 0.24
                             } else if k.starts_with("tr-chk-val-") {
                                 0.26
@@ -1549,6 +1634,10 @@ impl RootView {
                                 || k == "ep-mday-pos"
                                 || k == "ep-date-anim"
                                 || k == "ep-blk-op"
+                                || k == "settings-vt-rec-prog"
+                                || k == "vt-err-prog"
+                                || k.starts_with("vt-rem-")
+                                || k.starts_with("vt-bind-in-")
                             {
                                 0.01
                             } else if k == "home-ev-h"
@@ -1568,6 +1657,11 @@ impl RootView {
                                 if target == 0.0 {
                                     root.fades.remove(&k);
                                     root.fade_targets.remove(&k);
+                                    if k.starts_with("vt-rem-") {
+                                        root.voice_typing_removing.retain(|r| r.fade_key != k);
+                                    } else if k == "vt-err-prog" {
+                                        root.voice_typing_shortcut_error = None;
+                                    }
                                 } else {
                                     root.fades.insert(k.clone(), target);
                                     root.fade_targets.remove(&k);
@@ -1758,7 +1852,12 @@ impl RootView {
     fn current_settings_modal_control(&self) -> Option<SettingsModalControl> {
         let dict_ids: Vec<i64> = self.dictionary.iter().map(|e| e.id).collect();
         let is_default = (self.ui_scale - 1.0).abs() < 0.01;
-        let ring = settings_modal_focus_ring(self.settings_tab, is_default, &dict_ids);
+        let ring = settings_modal_focus_ring(
+            self.settings_tab,
+            self.voice_typing_subpage,
+            is_default,
+            &dict_ids,
+        );
         let idx = self.overlays.focus_index_of(OverlayKind::SettingsModal)?;
         ring.get(idx % ring.len()).copied()
     }
@@ -2746,7 +2845,8 @@ impl RootView {
             self.settings_modal_open = true;
             let initial_focus = match self.settings_tab {
                 SettingsTab::Appearance => 0,
-                SettingsTab::Dictionary => 2, // DictTermInput
+                SettingsTab::Dictionary => 3, // DictTermInput
+                SettingsTab::VoiceTyping => 2, // NavVoiceTyping
             };
             self.push_overlay(OverlayKind::SettingsModal, initial_focus);
             cx.notify();
@@ -2756,9 +2856,24 @@ impl RootView {
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_modal_open {
             self.settings_modal_open = false;
+            self.voice_typing_recording = None;
+            self.voice_typing_recording_last = None;
+            self.voice_typing_recording_keys.clear();
+            voice_typing_os::set_hook_paused_for_recording(false);
+            self.voice_typing_removing.clear();
+            self.voice_typing_shortcut_error = None;
+            self.voice_typing_subpage = VoiceTypingSubpage::Main;
+            self.fades.remove("settings-vt-rec-prog");
+            self.fade_targets.remove("settings-vt-rec-prog");
+            self.fades.remove("vt-err-prog");
+            self.fade_targets.remove("vt-err-prog");
+            self.clear_fades_with_prefix("vt-hov-");
+            self.clear_fades_with_prefix("vt-rem-");
+            self.clear_fades_with_prefix("vt-bind-in-");
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictList);
             self.cancel_scroll_animation(SmoothScrollId::SettingsAppearance);
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictPanel);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
             self.remove_overlay(OverlayKind::SettingsModal);
             cx.notify();
         }
@@ -2772,24 +2887,542 @@ impl RootView {
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictList);
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictPanel);
         }
+        if self.settings_tab == SettingsTab::VoiceTyping && tab != SettingsTab::VoiceTyping {
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
+            self.voice_typing_recording = None;
+            self.voice_typing_recording_last = None;
+            self.voice_typing_recording_keys.clear();
+            voice_typing_os::set_hook_paused_for_recording(false);
+            self.voice_typing_removing.clear();
+            self.voice_typing_shortcut_error = None;
+            self.voice_typing_subpage = VoiceTypingSubpage::Main;
+            self.fades.remove("settings-vt-rec-prog");
+            self.fade_targets.remove("settings-vt-rec-prog");
+            self.fades.remove("vt-err-prog");
+            self.fade_targets.remove("vt-err-prog");
+            self.clear_fades_with_prefix("vt-hov-");
+            self.clear_fades_with_prefix("vt-rem-");
+            self.clear_fades_with_prefix("vt-bind-in-");
+        }
         self.settings_tab = tab;
         if tab == SettingsTab::Dictionary {
             self.dict_focus_field = DictField::Term;
-            self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
             self.reset_caret_blink();
+        } else if tab == SettingsTab::VoiceTyping {
+            self.clear_fades_with_prefix("vt-hov-");
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
         } else {
             self.overlays.set_focus_index(OverlayKind::SettingsModal, 0);
         }
         cx.notify();
     }
 
+    pub fn set_voice_typing_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.voice_typing_enabled != enabled {
+            let from = if self.voice_typing_enabled { 1.0 } else { 0.0 };
+            let to = if enabled { 1.0 } else { 0.0 };
+            self.fades
+                .entry("settings-vt-enable-pos".to_string())
+                .or_insert(from);
+            self.animate_fade("settings-vt-enable-pos", to, cx);
+            self.voice_typing_enabled = enabled;
+            self.store
+                .set("voice_typing.enabled", if enabled { "1" } else { "0" });
+            voice_typing_os::set_hook_enabled(enabled);
+            if enabled {
+                VoiceTypingAsrWorker::preinit_backends();
+            } else {
+                self.cancel_voice_typing_dictation(cx);
+                self.voice_typing_asr.unload();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_voice_typing_subpage(
+        &mut self,
+        subpage: VoiceTypingSubpage,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice_typing_recording = None;
+        self.voice_typing_recording_last = None;
+        self.voice_typing_recording_keys.clear();
+        voice_typing_os::set_hook_paused_for_recording(false);
+        self.voice_typing_removing.clear();
+        self.voice_typing_shortcut_error = None;
+        self.fades.remove("settings-vt-rec-prog");
+        self.fade_targets.remove("settings-vt-rec-prog");
+        self.fades.remove("vt-err-prog");
+        self.fade_targets.remove("vt-err-prog");
+        self.clear_fades_with_prefix("vt-hov-");
+        self.clear_fades_with_prefix("vt-rem-");
+        self.clear_fades_with_prefix("vt-bind-in-");
+        self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
+        self.settings_voice_typing_scroll
+            .set_offset(point(px(0.), px(0.)));
+        self.voice_typing_subpage = subpage;
+        self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
+        cx.notify();
+    }
+
+    pub fn is_recording_voice_typing_shortcut(&self) -> bool {
+        self.settings_modal_open && self.voice_typing_recording.is_some()
+    }
+
+    pub fn dismiss_voice_typing_shortcut_error(&mut self, cx: &mut Context<Self>) {
+        if self.voice_typing_shortcut_error.is_some() {
+            self.clear_fades_with_prefix("vt-hov-err");
+            if self.reduced_motion_enabled() {
+                self.voice_typing_shortcut_error = None;
+                self.fades.remove("vt-err-prog");
+                self.fade_targets.remove("vt-err-prog");
+                cx.notify();
+            } else {
+                self.animate_fade("vt-err-prog", 0.0, cx);
+            }
+        }
+    }
+
+    fn show_voice_typing_shortcut_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        let already_visible = self.voice_typing_shortcut_error.is_some()
+            && self.fades.get("vt-err-prog").copied().unwrap_or(0.0) > 0.5;
+        self.voice_typing_shortcut_error = Some(msg);
+        if !already_visible {
+            self.fades.insert("vt-err-prog".to_string(), 0.0);
+        }
+        self.animate_fade("vt-err-prog", 1.0, cx);
+        cx.notify();
+    }
+
+    pub fn start_voice_typing_shortcut_recording(
+        &mut self,
+        action: VoiceTypingAction,
+        slot: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_fades_with_prefix("vt-hov-");
+        self.dismiss_voice_typing_shortcut_error(cx);
+        self.voice_typing_recording = Some((action, slot));
+        self.voice_typing_recording_last = Some((action, slot));
+        self.voice_typing_recording_keys.clear();
+        voice_typing_os::set_hook_paused_for_recording(true);
+        self.fades.insert("settings-vt-rec-prog".to_string(), 0.0);
+        self.animate_fade("settings-vt-rec-prog", 1.0, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_voice_typing_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        if self.voice_typing_recording.is_some() || !self.voice_typing_recording_keys.is_empty() {
+            self.voice_typing_recording = None;
+            self.voice_typing_recording_keys.clear();
+            voice_typing_os::set_hook_paused_for_recording(false);
+            self.clear_fades_with_prefix("vt-hov-");
+            self.animate_fade("settings-vt-rec-prog", 0.0, cx);
+            cx.notify();
+        }
+    }
+
+    fn commit_voice_typing_shortcut(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        let Some((action, slot)) = self.voice_typing_recording else {
+            return;
+        };
+        if keys.is_empty() {
+            self.voice_typing_recording = None;
+            self.voice_typing_recording_last = None;
+            self.voice_typing_recording_keys.clear();
+            self.fades.remove("settings-vt-rec-prog");
+            self.fade_targets.remove("settings-vt-rec-prog");
+            cx.notify();
+            return;
+        }
+        if let Some(existing_action) = find_reserved_app_conflict(&keys) {
+            self.voice_typing_recording = None;
+            self.voice_typing_recording_keys.clear();
+            self.clear_fades_with_prefix("vt-hov-");
+            self.animate_fade("settings-vt-rec-prog", 0.0, cx);
+            let msg = format!(
+                "{} is already used by {}.",
+                keys.join(" + "),
+                existing_action,
+            );
+            self.show_voice_typing_shortcut_error(msg, cx);
+            return;
+        }
+        let binding = ShortcutBinding::single(keys.clone());
+        let exclude = slot.map(|i| (action, i));
+        if let Some(conflict_action) = self.voice_typing_shortcuts.find_conflict(&binding, exclude)
+        {
+            // Block duplicate keybind, clear/close the pending recording slot completely,
+            // and display an animated error naming the full keybind and what it already does.
+            self.voice_typing_recording = None;
+            self.voice_typing_recording_keys.clear();
+            self.clear_fades_with_prefix("vt-hov-");
+            self.animate_fade("settings-vt-rec-prog", 0.0, cx);
+            let msg = format!(
+                "{} is already used by {} — {}",
+                keys.join(" + "),
+                conflict_action.title(),
+                conflict_action.description(),
+            );
+            self.show_voice_typing_shortcut_error(msg, cx);
+            return;
+        }
+
+        self.voice_typing_recording = None;
+        self.voice_typing_recording_last = None;
+        self.voice_typing_recording_keys.clear();
+        self.fades.remove("settings-vt-rec-prog");
+        self.fade_targets.remove("settings-vt-rec-prog");
+        self.clear_fades_with_prefix("vt-hov-");
+        self.dismiss_voice_typing_shortcut_error(cx);
+
+        let list = self.voice_typing_shortcuts.bindings_mut(action);
+        let committed_idx = match slot {
+            Some(idx) if idx < list.len() => {
+                list[idx] = binding;
+                Some(idx)
+            }
+            _ => {
+                list.push(binding);
+                Some(list.len() - 1)
+            }
+        };
+        if let Some(ci) = committed_idx {
+            let in_key = format!("vt-bind-in-{}-{ci}", action.id());
+            self.fades.insert(in_key.clone(), 0.0);
+            self.animate_fade(&in_key, 1.0, cx);
+        }
+        self.store
+            .set("voice_typing.shortcuts", &self.voice_typing_shortcuts.encode());
+        voice_typing_os::update_hook_shortcuts(&self.voice_typing_shortcuts);
+        voice_typing_os::set_hook_paused_for_recording(false);
+        cx.notify();
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_voice_typing_shortcut() {
+            return;
+        }
+        let Some((action, _)) = self.voice_typing_recording else {
+            return;
+        };
+        let mods = ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+
+        // Intercept before GPUI global keybindings (Ctrl+W, Ctrl+N, Ctrl+Q, etc.) can fire.
+        cx.stop_propagation();
+        window.prevent_default();
+
+        if key == "escape"
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform
+            && action != VoiceTypingAction::CancelVoiceTyping
+        {
+            self.cancel_voice_typing_shortcut_recording(cx);
+            return;
+        }
+        // Never commit on a standalone modifier key press (Ctrl, Shift, Alt, Win):
+        // update the live preview and wait for either a non-modifier key or full release.
+        if is_modifier_key(key) {
+            let current = build_chord_from_gpui(mods, Some(key));
+            if current.len() >= self.voice_typing_recording_keys.len() {
+                self.voice_typing_recording_keys = current;
+                cx.notify();
+            }
+            return;
+        }
+        if ev.is_held {
+            return;
+        }
+        let keys = build_chord_from_gpui(mods, Some(key));
+        if !keys.is_empty() {
+            self.commit_voice_typing_shortcut(keys, cx);
+            voice_typing_os::set_hook_paused_for_recording(self.is_recording_voice_typing_shortcut());
+        }
+    }
+
+    pub fn clear_voice_typing_hud_handle(&mut self) {
+        self.voice_typing_hud_window = None;
+    }
+
+    fn resolve_voice_typing_model_path(&self) -> Option<std::path::PathBuf> {
+        let candidates = [
+            PARAKEET_V3_ID,
+            COHERE_NANO_Q8_ID,
+            COHERE_NANO_Q4_ID,
+        ];
+        for id in candidates {
+            if models::is_model_downloaded(id) {
+                if let Some(spec) = models::files_for_model(id).first() {
+                    let path = models::model_dir(id).join(spec.filename);
+                    if path.exists() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn show_voice_typing_hud(&mut self, mode: VoiceTypingHudMode, cx: &mut Context<Self>) {
+        let history = self.voice_typing_history.clone();
+        if let Some(handle) = self.voice_typing_hud_window {
+            let ok = handle
+                .update(cx, |hud, _, cx| {
+                    hud.set_mode(mode.clone(), Some(history.clone()), cx);
+                })
+                .is_ok();
+            if ok {
+                return;
+            }
+            self.voice_typing_hud_window = None;
+        }
+        let weak = cx.entity().downgrade();
+        let meter = Arc::clone(&self.voice_typing_meter);
+        self.voice_typing_hud_window =
+            VoiceTypingHudView::open(weak, mode, meter, history, cx);
+    }
+
+    fn close_voice_typing_hud(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.voice_typing_hud_window {
+            let _ = handle.update(cx, |hud, _, cx| {
+                hud.start_closing(cx);
+            });
+        }
+    }
+
+    fn handle_voice_typing_hotkey(
+        &mut self,
+        ev: VoiceTypingHotkeyEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.voice_typing_enabled || self.is_recording_voice_typing_shortcut() {
+            return;
+        }
+        match ev {
+            VoiceTypingHotkeyEvent::HoldStart => {
+                if self.voice_typing_capture.is_none() && !self.voice_typing_transcribing {
+                    self.start_voice_typing_dictation(false, cx);
+                }
+            }
+            VoiceTypingHotkeyEvent::HoldRelease => {
+                if self.voice_typing_capture.is_some() && !self.voice_typing_hands_free_active {
+                    self.finish_voice_typing_dictation(cx);
+                }
+            }
+            VoiceTypingHotkeyEvent::HandsFreeToggle => {
+                if self.voice_typing_capture.is_some() {
+                    if self.voice_typing_hands_free_active {
+                        self.finish_voice_typing_dictation(cx);
+                    } else {
+                        // Promote just-started hold capture into Hands-free mode (double-tap).
+                        self.voice_typing_hands_free_active = true;
+                    }
+                } else if !self.voice_typing_transcribing {
+                    self.start_voice_typing_dictation(true, cx);
+                }
+            }
+            VoiceTypingHotkeyEvent::Cancel => {
+                self.cancel_voice_typing_dictation(cx);
+            }
+            VoiceTypingHotkeyEvent::PasteLast => {
+                if let Some(last) = self.voice_typing_history.first().cloned() {
+                    voice_typing_os::copy_and_paste_text(last.text.clone());
+                    self.show_voice_typing_hud(
+                        VoiceTypingHudMode::Copied { text: last.text },
+                        cx,
+                    );
+                }
+            }
+            VoiceTypingHotkeyEvent::OpenHistory => {
+                self.show_voice_typing_hud(VoiceTypingHudMode::History, cx);
+            }
+        }
+    }
+
+    fn start_voice_typing_dictation(&mut self, hands_free: bool, cx: &mut Context<Self>) {
+        let Some(model_path) = self.resolve_voice_typing_model_path() else {
+            self.show_voice_typing_hud(
+                VoiceTypingHudMode::Error {
+                    message: "Download Parakeet in Local Models to use Voice typing.".to_string(),
+                },
+                cx,
+            );
+            return;
+        };
+
+        // 1. Start mic capture IMMEDIATELY (<5ms) so zero words are ever clipped.
+        self.voice_typing_meter.reset();
+        let capture = match DictationCapture::start(
+            self.selected_input_device.as_deref(),
+            Arc::clone(&self.voice_typing_meter),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.show_voice_typing_hud(VoiceTypingHudMode::Error { message: e }, cx);
+                return;
+            }
+        };
+
+        // 2. Simultaneously warm up Parakeet on the background worker thread while user speaks!
+        self.voice_typing_asr.warm_up(model_path);
+
+        self.voice_typing_capture = Some(capture);
+        self.voice_typing_hands_free_active = hands_free;
+        self.voice_typing_transcribing = false;
+        voice_typing_os::set_dictation_active(true);
+        self.show_voice_typing_hud(VoiceTypingHudMode::Listening, cx);
+    }
+
+    fn finish_voice_typing_dictation(&mut self, cx: &mut Context<Self>) {
+        let Some(capture) = self.voice_typing_capture.take() else {
+            return;
+        };
+        self.voice_typing_hands_free_active = false;
+        let samples = capture.finish();
+        self.voice_typing_meter.reset();
+
+        let Some(model_path) = self.resolve_voice_typing_model_path() else {
+            voice_typing_os::set_dictation_active(false);
+            self.close_voice_typing_hud(cx);
+            return;
+        };
+
+        // Immediately switch the 9 waveform bars into the left-to-right shimmer wave!
+        self.voice_typing_transcribing = true;
+        self.show_voice_typing_hud(VoiceTypingHudMode::Transcribing, cx);
+
+        let cancel_gen = self.voice_typing_cancel_gen;
+        let dict = self.compiled_dictionary.clone();
+        let reply_rx = self.voice_typing_asr.transcribe(model_path, samples, dict);
+
+        self.voice_typing_transcribe_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { reply_rx.recv().unwrap_or(DictationResult::Empty) })
+                .await;
+
+            let _ = this.update(cx, |root, cx| {
+                if root.voice_typing_cancel_gen != cancel_gen {
+                    return;
+                }
+                root.voice_typing_transcribing = false;
+                voice_typing_os::set_dictation_active(false);
+
+                match result {
+                    DictationResult::Text(text) => {
+                        let entry = root.store.add_voice_typing_history(&text);
+                        root.voice_typing_history.insert(0, entry);
+                        root.voice_typing_history.truncate(50);
+                        voice_typing_os::copy_and_paste_text(text.clone());
+                        root.show_voice_typing_hud(VoiceTypingHudMode::Copied { text }, cx);
+                    }
+                    DictationResult::Empty => {
+                        root.close_voice_typing_hud(cx);
+                    }
+                    DictationResult::Error(message) => {
+                        root.show_voice_typing_hud(VoiceTypingHudMode::Error { message }, cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn cancel_voice_typing_dictation(&mut self, cx: &mut Context<Self>) {
+        self.voice_typing_cancel_gen = self.voice_typing_cancel_gen.wrapping_add(1);
+        if let Some(capture) = self.voice_typing_capture.take() {
+            capture.cancel();
+        }
+        self.voice_typing_hands_free_active = false;
+        self.voice_typing_transcribing = false;
+        self.voice_typing_transcribe_task = None;
+        self.voice_typing_meter.reset();
+        voice_typing_os::set_dictation_active(false);
+        self.close_voice_typing_hud(cx);
+    }
+
+    pub fn remove_voice_typing_shortcut(
+        &mut self,
+        action: VoiceTypingAction,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let list = self.voice_typing_shortcuts.bindings_mut(action);
+        if list.len() <= 1 || idx >= list.len() {
+            return;
+        }
+        let removed = list.remove(idx);
+        self.voice_typing_recording = None;
+        self.voice_typing_recording_last = None;
+        self.voice_typing_recording_keys.clear();
+        self.fades.remove("settings-vt-rec-prog");
+        self.fade_targets.remove("settings-vt-rec-prog");
+        self.clear_fades_with_prefix("vt-hov-");
+        self.store
+            .set("voice_typing.shortcuts", &self.voice_typing_shortcuts.encode());
+        voice_typing_os::update_hook_shortcuts(&self.voice_typing_shortcuts);
+        voice_typing_os::set_hook_paused_for_recording(false);
+        if !self.reduced_motion_enabled() {
+            for r in &mut self.voice_typing_removing {
+                if r.action == action && r.idx > idx {
+                    r.idx -= 1;
+                }
+            }
+            self.voice_typing_removing_seq = self.voice_typing_removing_seq.wrapping_add(1);
+            let fade_key = format!("vt-rem-{}", self.voice_typing_removing_seq);
+            self.fades.insert(fade_key.clone(), 1.0);
+            self.voice_typing_removing.push(RemovingVoiceTypingShortcut {
+                action,
+                idx,
+                binding: removed,
+                fade_key: fade_key.clone(),
+            });
+            self.animate_fade(&fade_key, 0.0, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice_typing_recording.is_none() {
+            return;
+        }
+        let current = build_chord_from_gpui(ev.modifiers, None);
+        if !current.is_empty() {
+            if current.len() >= self.voice_typing_recording_keys.len() {
+                self.voice_typing_recording_keys = current;
+                cx.notify();
+            }
+        } else if self.voice_typing_recording_keys.len() >= 2 {
+            // Modifier-only combo (e.g. Ctrl + Win): commit when all modifiers are released.
+            let committed = std::mem::take(&mut self.voice_typing_recording_keys);
+            self.commit_voice_typing_shortcut(committed, cx);
+        } else if !self.voice_typing_recording_keys.is_empty() {
+            // Single lone modifier tap (e.g. tapping Ctrl alone): reset preview without committing.
+            self.voice_typing_recording_keys.clear();
+            cx.notify();
+        }
+    }
+
     pub fn set_dict_field(&mut self, field: DictField, cx: &mut Context<Self>) {
         self.dict_focus_field = field;
         self.overlays.set_keyboard_focus_visible(false);
         let idx = match field {
-            DictField::Term => 2,
-            DictField::Hint => 4,
-            DictField::Aliases => 5,
+            DictField::Term => 3,
+            DictField::Hint => 5,
+            DictField::Aliases => 6,
         };
         self.overlays.set_focus_index(OverlayKind::SettingsModal, idx);
         self.reset_caret_blink();
@@ -8961,6 +9594,44 @@ impl RootView {
         let key = ev.keystroke.key.as_str();
         let key_char = ev.keystroke.key_char.as_deref();
 
+        if top.kind == OverlayKind::SettingsModal {
+            if let Some((action, _)) = self.voice_typing_recording {
+                if key == "escape"
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.shift
+                    && !mods.platform
+                    && action != VoiceTypingAction::CancelVoiceTyping
+                {
+                    self.cancel_voice_typing_shortcut_recording(cx);
+                    return;
+                }
+                if is_modifier_key(key) {
+                    let current = build_chord_from_gpui(mods, Some(key));
+                    if current.len() >= self.voice_typing_recording_keys.len() {
+                        self.voice_typing_recording_keys = current;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if ev.is_held {
+                    return;
+                }
+                let keys = build_chord_from_gpui(mods, Some(key));
+                if !keys.is_empty() {
+                    self.commit_voice_typing_shortcut(keys, cx);
+                }
+                return;
+            }
+            if key == "escape"
+                && self.settings_tab == SettingsTab::VoiceTyping
+                && self.voice_typing_subpage == VoiceTypingSubpage::KeyboardShortcuts
+            {
+                self.set_voice_typing_subpage(VoiceTypingSubpage::Main, cx);
+                return;
+            }
+        }
+
         if key == "escape" {
             self.dismiss_top_overlay(cx);
             return;
@@ -9363,7 +10034,12 @@ impl RootView {
             OverlayKind::SettingsModal => {
                 let dict_ids: Vec<i64> = self.dictionary.iter().map(|e| e.id).collect();
                 let is_default = (self.ui_scale - 1.0).abs() < 0.01;
-                let ring = settings_modal_focus_ring(self.settings_tab, is_default, &dict_ids);
+                let ring = settings_modal_focus_ring(
+                    self.settings_tab,
+                    self.voice_typing_subpage,
+                    is_default,
+                    &dict_ids,
+                );
                 let cur_idx = top.focus_index % ring.len();
                 let active_ctrl = ring[cur_idx];
 
@@ -9404,11 +10080,43 @@ impl RootView {
                             self.overlays.set_focus_index(OverlayKind::SettingsModal, 0);
                             cx.notify();
                         }
+                        "down" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
+                            cx.notify();
+                        }
                         "enter" | "space" => {
                             self.set_settings_tab(SettingsTab::Dictionary, cx);
                         }
                         _ => {}
                     },
+                    SettingsModalControl::NavVoiceTyping => match key {
+                        "up" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 1);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_settings_tab(SettingsTab::VoiceTyping, cx);
+                        }
+                        _ => {}
+                    },
+                    SettingsModalControl::VoiceTypingEnableToggle => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_voice_typing_enabled(!self.voice_typing_enabled, cx);
+                        }
+                    }
+                    SettingsModalControl::VoiceTypingShortcutsRow => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_voice_typing_subpage(
+                                VoiceTypingSubpage::KeyboardShortcuts,
+                                cx,
+                            );
+                        }
+                    }
+                    SettingsModalControl::VoiceTypingBackButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_voice_typing_subpage(VoiceTypingSubpage::Main, cx);
+                        }
+                    }
                     SettingsModalControl::ThemeLight => {
                         if matches!(key, "enter" | "space") {
                             self.set_theme_mode(ThemeMode::Light, cx);
@@ -13522,8 +14230,13 @@ impl Render for RootView {
 
         div()
             .id("komma-root")
+            .when(!self.is_recording_voice_typing_shortcut(), |el| {
+                el.key_context("KommaNormal")
+            })
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.transcript_resize_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -13894,9 +14607,23 @@ impl Render for RootView {
                     self.close_to_tray,
                     self.reduce_motion_mode,
                     &self.dictionary,
+                    self.voice_typing_enabled,
+                    self.voice_typing_subpage,
+                    &self.voice_typing_shortcuts,
+                    self.voice_typing_recording.or_else(|| {
+                        if self.fades.get("settings-vt-rec-prog").copied().unwrap_or(0.0) > 0.01 {
+                            self.voice_typing_recording_last
+                        } else {
+                            None
+                        }
+                    }),
+                    &self.voice_typing_recording_keys,
+                    &self.voice_typing_removing,
+                    self.voice_typing_shortcut_error.as_deref(),
                     &self.settings_appearance_scroll,
                     &self.settings_dict_panel_scroll,
                     &self.settings_dict_scroll,
+                    &self.settings_voice_typing_scroll,
                     &self.dict_term_input,
                     &self.dict_hint_input,
                     &self.dict_aliases_input,

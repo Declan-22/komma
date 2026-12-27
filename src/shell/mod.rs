@@ -19,6 +19,7 @@ pub mod text_field;
 pub mod tooltip;
 pub mod transcript_card;
 pub mod tray_menu;
+pub mod voice_typing_hud;
 
 pub use root::RootView;
 
@@ -208,6 +209,7 @@ mod tests {
         ("tooltip.rs", include_str!("tooltip.rs")),
         ("transcript_card.rs", include_str!("transcript_card.rs")),
         ("tray_menu.rs", include_str!("tray_menu.rs")),
+        ("voice_typing_hud.rs", include_str!("voice_typing_hud.rs")),
     ];
 
     fn prod_source(src: &str) -> &str {

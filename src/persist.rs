@@ -126,6 +126,14 @@ pub struct DictionaryEntry {
     pub aliases: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceTypingHistoryEntry {
+    pub id: i64,
+    pub text: String,
+    /// Unix timestamp in seconds.
+    pub created_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TabTarget {
     Home,
@@ -433,6 +441,11 @@ impl Store {
                  term    TEXT NOT NULL,
                  hint    TEXT NOT NULL DEFAULT '',
                  aliases TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS voice_typing_history (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 text       TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
              );"
         ))
         .expect("init komma db");
@@ -1461,6 +1474,47 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM dictionary_entries WHERE id = ?1", [id]);
+    }
+
+    // ---------- Voice Typing History ----------
+
+    pub fn list_voice_typing_history(&self, limit: usize) -> Vec<VoiceTypingHistoryEntry> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, text, created_at FROM voice_typing_history ORDER BY created_at DESC, id DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(VoiceTypingHistoryEntry {
+                id: r.get(0)?,
+                text: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn add_voice_typing_history(&self, text: &str) -> VoiceTypingHistoryEntry {
+        let created_at = Local::now().timestamp();
+        let trimmed = text.trim();
+        let _ = self.conn.execute(
+            "INSERT INTO voice_typing_history (text, created_at) VALUES (?1, ?2)",
+            rusqlite::params![trimmed, created_at],
+        );
+        let id = self.conn.last_insert_rowid();
+        // Keep history tidy (cap at 50 most recent dictations).
+        let _ = self.conn.execute(
+            "DELETE FROM voice_typing_history WHERE id NOT IN (SELECT id FROM voice_typing_history ORDER BY created_at DESC, id DESC LIMIT 50)",
+            [],
+        );
+        VoiceTypingHistoryEntry {
+            id,
+            text: trimmed.to_string(),
+            created_at,
+        }
     }
 }
 

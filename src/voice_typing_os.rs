@@ -1,0 +1,975 @@
+//! Native OS integration for Voice Typing (zero external crate dependencies):
+//! - Windows `WH_KEYBOARD_LL` global keyboard hook supporting Hold-to-talk, Hands-free
+//!   (including double-tap sequences), Paste last dictation, Open history, and Cancel.
+//! - System-wide clipboard copy + `SendInput` (`Ctrl+V`) text injection into any focused app.
+//! - Non-activating topmost window style helper for the floating Voice Typing HUD.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
+
+use crate::voice_typing::VoiceTypingShortcuts;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceTypingHotkeyEvent {
+    HoldStart,
+    HoldRelease,
+    HandsFreeToggle,
+    PasteLast,
+    OpenHistory,
+    Cancel,
+}
+
+#[derive(Default)]
+struct EventQueueState {
+    pending: VecDeque<VoiceTypingHotkeyEvent>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+}
+
+impl EventQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EventQueueState::default()),
+        }
+    }
+
+    fn push(&self, ev: VoiceTypingHotkeyEvent) {
+        let waker = if let Ok(mut st) = self.state.lock() {
+            if st.closed {
+                return;
+            }
+            st.pending.push_back(ev);
+            st.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn drain(&self) -> Vec<VoiceTypingHotkeyEvent> {
+        let Ok(mut st) = self.state.lock() else {
+            return Vec::new();
+        };
+        st.pending.drain(..).collect()
+    }
+
+    fn close(&self) {
+        let waker = if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+            st.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn next_batch(self: &Arc<Self>) -> NextHotkeyEventsFuture {
+        NextHotkeyEventsFuture {
+            queue: Arc::clone(self),
+        }
+    }
+}
+
+pub struct NextHotkeyEventsFuture {
+    queue: Arc<EventQueue>,
+}
+
+impl Future for NextHotkeyEventsFuture {
+    type Output = Option<Vec<VoiceTypingHotkeyEvent>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(mut st) = self.queue.state.lock() else {
+            return Poll::Ready(None);
+        };
+        if !st.pending.is_empty() {
+            return Poll::Ready(Some(st.pending.drain(..).collect()));
+        }
+        if st.closed {
+            return Poll::Ready(None);
+        }
+        st.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+static EVENT_QUEUE: OnceLock<Arc<EventQueue>> = OnceLock::new();
+static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
+static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
+static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHORTCUTS_SHARED: OnceLock<Mutex<VoiceTypingShortcuts>> = OnceLock::new();
+
+fn queue() -> &'static Arc<EventQueue> {
+    EVENT_QUEUE.get_or_init(|| Arc::new(EventQueue::new()))
+}
+
+fn shared_shortcuts() -> &'static Mutex<VoiceTypingShortcuts> {
+    SHORTCUTS_SHARED.get_or_init(|| Mutex::new(VoiceTypingShortcuts::default()))
+}
+
+pub fn init_global_hook() {
+    let _ = queue();
+    let _ = shared_shortcuts();
+    #[cfg(target_os = "windows")]
+    win::start_hook_thread();
+}
+
+pub fn shutdown_global_hook() {
+    HOOK_ENABLED.store(false, Ordering::Release);
+    if let Some(q) = EVENT_QUEUE.get() {
+        q.close();
+    }
+    #[cfg(target_os = "windows")]
+    win::stop_hook_thread();
+}
+
+pub fn set_hook_enabled(enabled: bool) {
+    HOOK_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn set_hook_paused_for_recording(paused: bool) {
+    HOOK_PAUSED.store(paused, Ordering::Release);
+}
+
+pub fn set_dictation_active(active: bool) {
+    DICTATION_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn update_hook_shortcuts(shortcuts: &VoiceTypingShortcuts) {
+    if let Ok(mut guard) = shared_shortcuts().lock() {
+        *guard = shortcuts.clone();
+    }
+}
+
+pub fn next_hotkey_events() -> NextHotkeyEventsFuture {
+    queue().next_batch()
+}
+
+pub fn drain_hotkey_events() -> Vec<VoiceTypingHotkeyEvent> {
+    queue().drain()
+}
+
+/// Copy `text` to the system clipboard and send `Ctrl+V` to the currently focused app
+/// on a background thread so the UI never blocks.
+pub fn copy_and_paste_text(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("komma-vt-paste".into())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            win::copy_and_paste_win32(&text);
+            #[cfg(not(target_os = "windows"))]
+            let _ = text;
+        })
+        .ok();
+}
+
+/// Copy `text` to the system clipboard without sending `Ctrl+V`.
+pub fn copy_text_only(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("komma-vt-copy".into())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            let _ = win::set_clipboard_text_win32(&text);
+            #[cfg(not(target_os = "windows"))]
+            let _ = text;
+        })
+        .ok();
+}
+
+/// Returns the work area `(x, y, width, height)` in logical pixels of the monitor
+/// containing the current cursor (or primary monitor), above the Windows taskbar.
+pub fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win::active_monitor_work_area_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Remove the Windows 11 DWM drop shadow, border ring, and corner outline from the
+/// floating Voice Typing HUD popup window, enforce `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`,
+/// and reveal it with `SW_SHOWNOACTIVATE` after its first transparent frame is ready (zero black flash).
+pub fn show_hud_window_no_shadow(logical_w: f32, logical_h: f32) {
+    #[cfg(target_os = "windows")]
+    win::show_hud_window_no_shadow_win32(logical_w, logical_h);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (logical_w, logical_h);
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, VoiceTypingHotkeyEvent, queue,
+        shared_shortcuts,
+    };
+    use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction};
+
+    type HHOOK = *mut c_void;
+    type HINSTANCE = *mut c_void;
+    type HWND = *mut c_void;
+    type HMONITOR = *mut c_void;
+    type HGLOBAL = *mut c_void;
+    type LRESULT = isize;
+    type WPARAM = usize;
+    type LPARAM = isize;
+    type BOOL = i32;
+    type DWORD = u32;
+    type WORD = u16;
+    type UINT = u32;
+
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_KEYDOWN: usize = 0x0100;
+    const WM_KEYUP: usize = 0x0101;
+    const WM_SYSKEYDOWN: usize = 0x0104;
+    const WM_SYSKEYUP: usize = 0x0105;
+    const WM_QUIT: u32 = 0x0012;
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
+
+    const CF_UNICODETEXT: UINT = 13;
+    const GMEM_MOVEABLE: UINT = 0x0002;
+    const INPUT_KEYBOARD: DWORD = 1;
+    const KEYEVENTF_KEYUP: DWORD = 0x0002;
+    const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_BORDER: isize = 0x0080_0000;
+    const WS_DLGFRAME: isize = 0x0040_0000;
+    const WS_POPUP: isize = 0x8000_0000_u32 as isize;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    const HWND_TOPMOST: HWND = (-1isize) as HWND;
+    const SWP_NOSIZE: UINT = 0x0001;
+    const SWP_NOMOVE: UINT = 0x0002;
+    const SWP_NOACTIVATE: UINT = 0x0010;
+    const SWP_SHOWWINDOW: UINT = 0x0040;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+
+    const DWMWA_NCRENDERING_POLICY: DWORD = 2;
+    const DWMNCRP_DISABLED: u32 = 1;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_BORDER_COLOR: DWORD = 34;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    const VK_LCONTROL: u32 = 0xA2;
+    const VK_RCONTROL: u32 = 0xA3;
+    const VK_LSHIFT: u32 = 0xA0;
+    const VK_RSHIFT: u32 = 0xA1;
+    const VK_LMENU: u32 = 0xA4;
+    const VK_RMENU: u32 = 0xA5;
+    const VK_LWIN: u32 = 0x5B;
+    const VK_RWIN: u32 = 0x5C;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_V: u16 = 0x56;
+
+    #[repr(C)]
+    struct KBDLLHOOKSTRUCT {
+        vk_code: DWORD,
+        scan_code: DWORD,
+        flags: DWORD,
+        time: DWORD,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MONITORINFO {
+        cb_size: DWORD,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: DWORD,
+    }
+
+    #[repr(C)]
+    struct MSG {
+        hwnd: HWND,
+        message: UINT,
+        w_param: WPARAM,
+        l_param: LPARAM,
+        time: DWORD,
+        pt: POINT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KEYBDINPUT {
+        w_vk: WORD,
+        w_scan: WORD,
+        dw_flags: DWORD,
+        time: DWORD,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Copy)]
+    union INPUT_UNION {
+        ki: KEYBDINPUT,
+        _pad: [u8; 32],
+    }
+
+    impl Clone for INPUT_UNION {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct INPUT {
+        r#type: DWORD,
+        u: INPUT_UNION,
+    }
+
+    type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: HookProc,
+            hmod: HINSTANCE,
+            dw_thread_id: DWORD,
+        ) -> HHOOK;
+        fn UnhookWindowsHookEx(hhk: HHOOK) -> BOOL;
+        fn CallNextHookEx(hhk: HHOOK, n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+        fn GetMessageW(
+            lp_msg: *mut MSG,
+            hwnd: HWND,
+            w_msg_filter_min: UINT,
+            w_msg_filter_max: UINT,
+        ) -> BOOL;
+        fn PostThreadMessageW(
+            id_thread: DWORD,
+            msg: UINT,
+            w_param: WPARAM,
+            l_param: LPARAM,
+        ) -> BOOL;
+        fn SendInput(c_inputs: UINT, p_inputs: *const INPUT, cb_size: i32) -> UINT;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn OpenClipboard(hwnd_new_owner: HWND) -> BOOL;
+        fn CloseClipboard() -> BOOL;
+        fn EmptyClipboard() -> BOOL;
+        fn SetClipboardData(u_format: UINT, h_mem: HGLOBAL) -> HGLOBAL;
+        fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+        fn MonitorFromPoint(pt: POINT, dw_flags: DWORD) -> HMONITOR;
+        fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+        fn GetDpiForSystem() -> UINT;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
+            l_param: LPARAM,
+        ) -> BOOL;
+        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
+        fn IsWindowVisible(hwnd: HWND) -> BOOL;
+        fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
+        fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: HWND,
+            hwnd_insert_after: HWND,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: UINT,
+        ) -> BOOL;
+        fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: DWORD,
+            pv_attribute: *const c_void,
+            cb_attribute: DWORD,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> DWORD;
+        fn GetCurrentProcessId() -> DWORD;
+        fn GlobalAlloc(u_flags: UINT, dw_bytes: usize) -> HGLOBAL;
+        fn GlobalLock(h_mem: HGLOBAL) -> *mut c_void;
+        fn GlobalUnlock(h_mem: HGLOBAL) -> BOOL;
+    }
+
+    static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static HOOK_STARTED: OnceLock<()> = OnceLock::new();
+
+    #[derive(Default)]
+    struct HookState {
+        pressed: HashSet<u32>,
+        /// Active hold-to-talk chord (VKs) if currently holding.
+        holding_chord: Option<Vec<u32>>,
+        hold_started_at: Option<Instant>,
+        /// Last quick tap of a chord (for 2-chord sequence / double-tap Hands-free).
+        last_tap: Option<(Vec<u32>, Instant)>,
+        /// Prevent key-repeat from re-triggering single-shot actions while held.
+        latched_action: Option<VoiceTypingAction>,
+    }
+
+    static HOOK_STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+
+    fn hook_state() -> &'static Mutex<HookState> {
+        HOOK_STATE.get_or_init(|| Mutex::new(HookState::default()))
+    }
+
+    pub fn start_hook_thread() {
+        HOOK_STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("komma-vt-hook".into())
+                .spawn(|| unsafe {
+                    HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, null_mut(), 0);
+                    if hook.is_null() {
+                        eprintln!("[komma::vt] failed to install WH_KEYBOARD_LL hook");
+                        return;
+                    }
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+                    UnhookWindowsHookEx(hook);
+                });
+        });
+    }
+
+    pub fn stop_hook_thread() {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+
+    fn key_label_to_vk(label: &str) -> Option<u32> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "left ctrl" | "ctrl" => Some(VK_LCONTROL),
+            "right ctrl" => Some(VK_RCONTROL),
+            "left shift" | "shift" => Some(VK_LSHIFT),
+            "right shift" => Some(VK_RSHIFT),
+            "left alt" | "alt" | "left opt" => Some(VK_LMENU),
+            "right alt" | "right opt" => Some(VK_RMENU),
+            "left win" | "win" | "left cmd" => Some(VK_LWIN),
+            "right win" | "right cmd" => Some(VK_RWIN),
+            "space" => Some(0x20),
+            "esc" | "escape" => Some(0x1B),
+            "enter" => Some(0x0D),
+            "tab" => Some(0x09),
+            "backspace" => Some(0x08),
+            "delete" => Some(0x2E),
+            "insert" => Some(0x2D),
+            "home" => Some(0x24),
+            "end" => Some(0x23),
+            "pageup" => Some(0x21),
+            "pagedown" => Some(0x22),
+            "left" => Some(0x25),
+            "up" => Some(0x26),
+            "right" => Some(0x27),
+            "down" => Some(0x28),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_lowercase() {
+                    Some((b - b'a' + 0x41) as u32)
+                } else if b.is_ascii_digit() {
+                    Some(b as u32)
+                } else {
+                    match b {
+                        b'-' => Some(0xBD),
+                        b'=' => Some(0xBB),
+                        b'[' => Some(0xDB),
+                        b']' => Some(0xDD),
+                        b'\\' => Some(0xDC),
+                        b';' => Some(0xBA),
+                        b'\'' => Some(0xDE),
+                        b',' => Some(0xBC),
+                        b'.' => Some(0xBE),
+                        b'/' => Some(0xBF),
+                        b'`' => Some(0xC0),
+                        _ => None,
+                    }
+                }
+            }
+            s if s.starts_with('f') && s.len() <= 3 => {
+                let n: u32 = s[1..].parse().ok()?;
+                if (1..=24).contains(&n) {
+                    Some(0x70 + n - 1)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn chord_to_vks(chord: &ShortcutChord) -> Option<Vec<u32>> {
+        let mut out = Vec::with_capacity(chord.keys.len());
+        for k in &chord.keys {
+            out.push(key_label_to_vk(k)?);
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn chord_matches_exact(pressed: &HashSet<u32>, chord_vks: &[u32]) -> bool {
+        pressed.len() == chord_vks.len() && chord_vks.iter().all(|vk| pressed.contains(vk))
+    }
+
+    fn binding_single_chord_vks(binding: &ShortcutBinding) -> Option<Vec<u32>> {
+        if binding.chords.len() == 1 {
+            chord_to_vks(&binding.chords[0])
+        } else {
+            None
+        }
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        n_code: i32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        if n_code < 0 || !HOOK_ENABLED.load(Ordering::Acquire) || HOOK_PAUSED.load(Ordering::Acquire)
+        {
+            return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+        }
+
+        let kb = unsafe { &*(l_param as *const KBDLLHOOKSTRUCT) };
+        if (kb.flags & LLKHF_INJECTED) != 0 {
+            return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+        }
+
+        let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
+        let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
+        if !is_down && !is_up {
+            return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+        }
+
+        let vk = kb.vk_code;
+        let shortcuts = match shared_shortcuts().try_lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) },
+        };
+
+        let mut swallow = false;
+        if let Ok(mut st) = hook_state().try_lock() {
+            if is_down {
+                let was_already_down = !st.pressed.insert(vk);
+
+                // 1. Cancel (only active when currently dictating)
+                if !was_already_down && DICTATION_ACTIVE.load(Ordering::Acquire) {
+                    for b in &shortcuts.cancel_voice_typing {
+                        if let Some(vks) = binding_single_chord_vks(b) {
+                            if chord_matches_exact(&st.pressed, &vks) {
+                                st.holding_chord = None;
+                                st.latched_action = Some(VoiceTypingAction::CancelVoiceTyping);
+                                queue().push(VoiceTypingHotkeyEvent::Cancel);
+                                swallow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Two-chord sequence Hands-free (e.g. double-tap left Ctrl + Space)
+                if !swallow && !was_already_down {
+                    for b in &shortcuts.hands_free {
+                        if b.chords.len() == 2 {
+                            if let (Some(c0), Some(c1)) =
+                                (chord_to_vks(&b.chords[0]), chord_to_vks(&b.chords[1]))
+                            {
+                                if chord_matches_exact(&st.pressed, &c1) {
+                                    if let Some((ref prev_vks, prev_t)) = st.last_tap {
+                                        if prev_vks == &c0
+                                            && prev_t.elapsed() <= Duration::from_millis(420)
+                                        {
+                                            st.last_tap = None;
+                                            st.holding_chord = None;
+                                            st.latched_action = Some(VoiceTypingAction::HandsFree);
+                                            queue().push(VoiceTypingHotkeyEvent::HandsFreeToggle);
+                                            swallow = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Single-chord Hands-free
+                if !swallow && !was_already_down && st.latched_action.is_none() {
+                    for b in &shortcuts.hands_free {
+                        if let Some(vks) = binding_single_chord_vks(b) {
+                            if chord_matches_exact(&st.pressed, &vks) {
+                                st.latched_action = Some(VoiceTypingAction::HandsFree);
+                                queue().push(VoiceTypingHotkeyEvent::HandsFreeToggle);
+                                swallow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Hold to talk
+                if !swallow && st.holding_chord.is_none() && st.latched_action.is_none() {
+                    for b in &shortcuts.hold_to_talk {
+                        if let Some(vks) = binding_single_chord_vks(b) {
+                            if chord_matches_exact(&st.pressed, &vks) {
+                                st.holding_chord = Some(vks);
+                                st.hold_started_at = Some(Instant::now());
+                                queue().push(VoiceTypingHotkeyEvent::HoldStart);
+                                swallow = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if !swallow && st.holding_chord.is_some() && was_already_down {
+                    // Swallow key repeats of the held trigger key (e.g. Space) while talking.
+                    if let Some(ref chord) = st.holding_chord {
+                        if chord.contains(&vk) && !is_modifier_vk(vk) {
+                            swallow = true;
+                        }
+                    }
+                }
+
+                // 5. Paste last dictation
+                if !swallow && !was_already_down && st.latched_action.is_none() {
+                    for b in &shortcuts.paste_last_dictation {
+                        if let Some(vks) = binding_single_chord_vks(b) {
+                            if chord_matches_exact(&st.pressed, &vks) {
+                                st.latched_action = Some(VoiceTypingAction::PasteLastDictation);
+                                queue().push(VoiceTypingHotkeyEvent::PasteLast);
+                                swallow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 6. Open history
+                if !swallow && !was_already_down && st.latched_action.is_none() {
+                    for b in &shortcuts.open_history {
+                        if let Some(vks) = binding_single_chord_vks(b) {
+                            if chord_matches_exact(&st.pressed, &vks) {
+                                st.latched_action = Some(VoiceTypingAction::OpenHistory);
+                                queue().push(VoiceTypingHotkeyEvent::OpenHistory);
+                                swallow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if is_up {
+                st.pressed.remove(&vk);
+
+                if let Some(chord) = st.holding_chord.clone() {
+                    if chord.contains(&vk) {
+                        let elapsed = st
+                            .hold_started_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        st.holding_chord = None;
+                        st.hold_started_at = None;
+                        // Record quick tap for potential double-tap Hands-free sequence.
+                        if elapsed <= Duration::from_millis(360) {
+                            st.last_tap = Some((chord, Instant::now()));
+                        } else {
+                            st.last_tap = None;
+                        }
+                        queue().push(VoiceTypingHotkeyEvent::HoldRelease);
+                    }
+                }
+
+                if st.pressed.is_empty() {
+                    st.latched_action = None;
+                }
+            }
+        }
+
+        if swallow {
+            1
+        } else {
+            unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }
+        }
+    }
+
+    fn is_modifier_vk(vk: u32) -> bool {
+        matches!(
+            vk,
+            VK_LCONTROL
+                | VK_RCONTROL
+                | VK_LSHIFT
+                | VK_RSHIFT
+                | VK_LMENU
+                | VK_RMENU
+                | VK_LWIN
+                | VK_RWIN
+        )
+    }
+
+    pub fn set_clipboard_text_win32(text: &str) -> bool {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            // Retry briefly in case another app has the clipboard open for a few ms.
+            let mut opened = false;
+            for _ in 0..8 {
+                if OpenClipboard(null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if !opened {
+                return false;
+            }
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+            let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+            CloseClipboard();
+            ok
+        }
+    }
+
+    fn key_input(vk: u16, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
+    pub fn copy_and_paste_win32(text: &str) {
+        if !set_clipboard_text_win32(text) {
+            return;
+        }
+        // Small settle delay so clipboard and any just-released shortcut modifiers finish.
+        std::thread::sleep(Duration::from_millis(25));
+
+        unsafe {
+            // Release any modifier keys that Windows might still consider held from the hotkey
+            // so Ctrl+V isn't misread as Ctrl+Shift+Alt+V.
+            let mut inputs: Vec<INPUT> = Vec::with_capacity(10);
+            for &mod_vk in &[
+                VK_LSHIFT as u16,
+                VK_RSHIFT as u16,
+                VK_LMENU as u16,
+                VK_RMENU as u16,
+                VK_LWIN as u16,
+                VK_RWIN as u16,
+            ] {
+                if (GetAsyncKeyState(mod_vk as i32) as u16 & 0x8000) != 0 {
+                    inputs.push(key_input(mod_vk, true));
+                }
+            }
+            inputs.push(key_input(VK_CONTROL, false));
+            inputs.push(key_input(VK_V, false));
+            inputs.push(key_input(VK_V, true));
+            inputs.push(key_input(VK_CONTROL, true));
+            SendInput(
+                inputs.len() as UINT,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    pub fn active_monitor_work_area_win32() -> Option<(f32, f32, f32, f32)> {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return None;
+            }
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if mon.is_null() {
+                return None;
+            }
+            let mut info = MONITORINFO {
+                cb_size: std::mem::size_of::<MONITORINFO>() as DWORD,
+                rc_monitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rc_work: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(mon, &mut info) == 0 {
+                return None;
+            }
+            let dpi = GetDpiForSystem().max(96) as f32;
+            let scale = dpi / 96.0;
+            let x = info.rc_work.left as f32 / scale;
+            let y = info.rc_work.top as f32 / scale;
+            let w = (info.rc_work.right - info.rc_work.left) as f32 / scale;
+            let h = (info.rc_work.bottom - info.rc_work.top) as f32 / scale;
+            Some((x, y, w, h))
+        }
+    }
+
+    struct HudFindCtx {
+        pid: DWORD,
+        target_w: f32,
+        target_h: f32,
+    }
+
+    unsafe extern "system" fn enum_strip_hud(hwnd: HWND, l_param: LPARAM) -> BOOL {
+        let ctx = unsafe { &*(l_param as *const HudFindCtx) };
+        let mut pid: DWORD = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid != ctx.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        // Skip the main "Komma" window
+        let mut buf = [0u16; 32];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "Komma" {
+                return 1;
+            }
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+            return 1;
+        }
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if (w - ctx.target_w).abs() > 60.0 || (h - ctx.target_h).abs() > 60.0 {
+            return 1;
+        }
+
+        unsafe {
+            // 1. Disable Windows 11 DWM drop shadow, corner rounding, and 1px DWM border ring
+            //    while the window is still hidden so it never flashes a black frame or shadow.
+            let ncrp = DWMNCRP_DISABLED;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &ncrp as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as DWORD,
+            );
+            let corner = DWMWCP_DONOTROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as DWORD,
+            );
+            let no_border = DWMWA_COLOR_NONE;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &no_border as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as DWORD,
+            );
+
+            // 2. Ensure non-activating topmost toolwindow without showing behind GPUI's back.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex = ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if new_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        0
+    }
+
+    pub fn show_hud_window_no_shadow_win32(logical_w: f32, logical_h: f32) {
+        unsafe {
+            let dpi = GetDpiForSystem().max(96) as f32;
+            let scale = dpi / 96.0;
+            let ctx = HudFindCtx {
+                pid: GetCurrentProcessId(),
+                target_w: logical_w * scale,
+                target_h: logical_h * scale,
+            };
+            EnumWindows(enum_strip_hud, &ctx as *const HudFindCtx as LPARAM);
+        }
+    }
+}
