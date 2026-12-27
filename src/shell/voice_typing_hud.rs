@@ -18,6 +18,7 @@ use gpui::{
     Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
     canvas, div, point, prelude::*, px, rgba, size, svg,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::ClickableControl;
 use super::render_dashed_divider;
@@ -193,6 +194,14 @@ fn hud_box(
         )
 }
 
+fn extract_win32_hwnd(window: &Window) -> Option<usize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as usize),
+        _ => None,
+    }
+}
+
 pub struct VoiceTypingHudView {
     root: WeakEntity<RootView>,
     mode: VoiceTypingHudMode,
@@ -203,6 +212,7 @@ pub struct VoiceTypingHudView {
     non_hovered_elapsed: Duration,
     last_tick_at: Instant,
     opacity: f32,
+    revealed: bool,
     /// Currently displayed upper panel (transitions cleanly to `0.0` before swapping).
     displayed_upper: UpperPanel,
     upper_op: f32,
@@ -259,97 +269,104 @@ impl VoiceTypingHudView {
             1.0
         };
 
-        let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: None,
-                    focus: false,
-                    show: true,
-                    kind: WindowKind::PopUp,
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let _anim_task =
-                            cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-                                loop {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(16))
-                                        .await;
-                                    let keep_going = this
-                                        .update_in(cx, |hud: &mut Self, window, cx| {
-                                            let now = Instant::now();
-                                            let dt = now.saturating_duration_since(hud.last_tick_at);
-                                            hud.last_tick_at = now;
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(hwnd) = extract_win32_hwnd(window) {
+                    crate::voice_typing_os::configure_hud_window_hidden(
+                        hwnd, x, y, HUD_WIN_W, HUD_WIN_H,
+                    );
+                }
 
-                                            let os_cursor =
-                                                crate::voice_typing_os::hud_cursor_position_logical();
-                                            if !hud.advance_tick(dt, os_cursor) {
-                                                crate::voice_typing_os::clear_hud_window();
-                                                let _ = hud.root.update(cx, |r, _| {
-                                                    r.clear_voice_typing_hud_handle();
-                                                });
-                                                window.remove_window();
-                                                return false;
-                                            }
+                cx.new(|cx| {
+                    let _anim_task =
+                        cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(16))
+                                    .await;
+                                let keep_going = this
+                                    .update_in(cx, |hud: &mut Self, window, cx| {
+                                        let now = Instant::now();
+                                        let dt = now.saturating_duration_since(hud.last_tick_at);
+                                        hud.last_tick_at = now;
 
-                                            let regions =
-                                                hud.container_bounds.visible_region_rects();
-                                            crate::voice_typing_os::update_hud_hit_test_regions(
-                                                &regions,
-                                            );
+                                        let os_cursor =
+                                            crate::voice_typing_os::hud_cursor_position_logical();
+                                        if !hud.advance_tick(dt, os_cursor) {
+                                            crate::voice_typing_os::clear_hud_window();
+                                            let _ = hud.root.update(cx, |r, _| {
+                                                r.clear_voice_typing_hud_handle();
+                                            });
+                                            window.remove_window();
+                                            return false;
+                                        }
 
-                                            cx.notify();
-                                            true
-                                        })
-                                        .unwrap_or(false);
-                                    if !keep_going {
-                                        break;
-                                    }
+                                        if !hud.revealed {
+                                            hud.revealed = true;
+                                            crate::voice_typing_os::reveal_hud_window_no_activate();
+                                        }
+
+                                        let regions =
+                                            hud.container_bounds.visible_region_rects();
+                                        crate::voice_typing_os::update_hud_hit_test_regions(
+                                            &regions,
+                                        );
+
+                                        cx.notify();
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if !keep_going {
+                                    break;
                                 }
-                            });
+                            }
+                        });
 
-                        let now = Instant::now();
-                        Self {
-                            root,
-                            mode,
-                            last_copied_text: initial_copied,
-                            meter,
-                            history,
-                            opened_at: now,
-                            non_hovered_elapsed: Duration::ZERO,
-                            last_tick_at: now,
-                            opacity: 0.0,
-                            displayed_upper: initial_upper,
-                            upper_op: initial_upper_op,
-                            preview_dismissed: false,
-                            closing: false,
-                            hovered_bottom: false,
-                            hovered_preview: false,
-                            hovered_history_card: false,
-                            hovered_error: false,
-                            hovered_history_id: None,
-                            row_hovs: HashMap::new(),
-                            hovered_history_btn: false,
-                            history_btn_hov: 0.0,
-                            hovered_close_btn: false,
-                            close_btn_hov: 0.0,
-                            container_bounds: HudContainerBounds::default(),
-                            _anim_task,
-                        }
-                    })
-                },
-            )
-            .ok();
-        if handle.is_some() {
-            crate::voice_typing_os::show_hud_window_no_shadow(HUD_WIN_W, HUD_WIN_H);
-        }
-        handle
+                    let now = Instant::now();
+                    Self {
+                        root,
+                        mode,
+                        last_copied_text: initial_copied,
+                        meter,
+                        history,
+                        opened_at: now,
+                        non_hovered_elapsed: Duration::ZERO,
+                        last_tick_at: now,
+                        opacity: 0.0,
+                        revealed: false,
+                        displayed_upper: initial_upper,
+                        upper_op: initial_upper_op,
+                        preview_dismissed: false,
+                        closing: false,
+                        hovered_bottom: false,
+                        hovered_preview: false,
+                        hovered_history_card: false,
+                        hovered_error: false,
+                        hovered_history_id: None,
+                        row_hovs: HashMap::new(),
+                        hovered_history_btn: false,
+                        history_btn_hov: 0.0,
+                        hovered_close_btn: false,
+                        close_btn_hov: 0.0,
+                        container_bounds: HudContainerBounds::default(),
+                        _anim_task,
+                    }
+                })
+            },
+        )
+        .ok()
     }
 
     fn reset_mode_timer_and_hover(&mut self) {
@@ -1047,6 +1064,7 @@ mod tests {
             non_hovered_elapsed: Duration::ZERO,
             last_tick_at: now,
             opacity: 1.0,
+            revealed: true,
             displayed_upper: initial_upper,
             upper_op: initial_upper_op,
             preview_dismissed: false,
@@ -1351,6 +1369,45 @@ mod tests {
 
                 let _ = win.update(cx, |_, window, _| window.remove_window());
             }
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn closing_before_first_tick_finishes_without_revealing() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Listening);
+        hud.opacity = 0.0;
+        hud.revealed = false;
+        hud.closing = true;
+
+        assert!(!hud.advance_tick(Duration::from_millis(16), None));
+        assert!(!hud.revealed);
+    }
+
+    #[test]
+    fn extract_win32_hwnd_returns_none_on_headless_window() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                            0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                        ))),
+                        show: false,
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        assert_eq!(extract_win32_hwnd(window), None);
+                        cx.new(|_| make_test_hud(VoiceTypingHudMode::Listening))
+                    },
+                )
+                .expect("headless window");
+            let _ = win.update(cx, |_, window, _| window.remove_window());
 
             cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());

@@ -270,14 +270,74 @@ pub(crate) fn logical_rects_to_physical(
     out
 }
 
-/// Remove the Windows 11 DWM drop shadow, border ring, and corner outline from the
-/// floating Voice Typing HUD popup window, enforce `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`,
-/// and store the located HUD `HWND` for cursor hit-testing and click-through regions.
-pub fn show_hud_window_no_shadow(logical_w: f32, logical_h: f32) {
+/// Convert a monitor's physical `rc_work` rectangle into logical coordinates using the
+/// monitor's effective DPI (clamped to at least 96 DPI).
+pub(crate) fn work_area_rect_to_logical(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    dpi: f32,
+) -> (f32, f32, f32, f32) {
+    let dpi = if dpi.is_finite() && dpi >= 96.0 {
+        dpi
+    } else {
+        96.0
+    };
+    let scale = dpi / 96.0;
+    let x = left as f32 / scale;
+    let y = top as f32 / scale;
+    let w = (right - left) as f32 / scale;
+    let h = (bottom - top) as f32 / scale;
+    (x, y, w, h)
+}
+
+/// Convert logical HUD window bounds into physical pixel coordinates for `SetWindowPos`
+/// using the target monitor's effective DPI (clamped to at least 96 DPI).
+pub(crate) fn logical_window_rect_to_physical(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    dpi: f32,
+) -> (i32, i32, i32, i32) {
+    let dpi = if dpi.is_finite() && dpi >= 96.0 {
+        dpi
+    } else {
+        96.0
+    };
+    let scale = dpi / 96.0;
+    let phys_x = (x * scale).round() as i32;
+    let phys_y = (y * scale).round() as i32;
+    let phys_w = (w * scale).round().max(1.0) as i32;
+    let phys_h = (h * scale).round().max(1.0) as i32;
+    (phys_x, phys_y, phys_w, phys_h)
+}
+
+/// Configure a newly created, still-hidden Voice Typing HUD `HWND` directly via its handle:
+/// - Strips Windows 11 DWM drop shadow, corner rounding, and 1px border ring
+/// - Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
+/// - Applies transparent window composition attributes (`SetWindowCompositionAttribute`)
+/// - Explicitly positions and sizes the hidden `HWND` with `SetWindowPos`
+/// - Queues a hidden-window paint so GPUI presents the first transparent DirectX frame
+///   before the window is revealed.
+pub fn configure_hud_window_hidden(
+    hwnd: usize,
+    logical_x: f32,
+    logical_y: f32,
+    logical_w: f32,
+    logical_h: f32,
+) {
     #[cfg(target_os = "windows")]
-    win::show_hud_window_no_shadow_win32(logical_w, logical_h);
+    win::configure_hud_window_hidden_win32(hwnd, logical_x, logical_y, logical_w, logical_h);
     #[cfg(not(target_os = "windows"))]
-    let _ = (logical_w, logical_h);
+    let _ = (hwnd, logical_x, logical_y, logical_w, logical_h);
+}
+
+/// Reveal the configured Voice Typing HUD `HWND` without activating it or stealing keyboard focus.
+pub fn reveal_hud_window_no_activate() {
+    #[cfg(target_os = "windows")]
+    win::reveal_hud_window_no_activate_win32();
 }
 
 /// Return the current OS cursor position in logical pixels relative to the HUD client area,
@@ -320,12 +380,14 @@ mod win {
 
     use super::{
         DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HudRegionRect, PhysicalRoundRect,
-        VoiceTypingHotkeyEvent, logical_rects_to_physical, queue, shared_shortcuts,
+        VoiceTypingHotkeyEvent, logical_rects_to_physical, logical_window_rect_to_physical, queue,
+        shared_shortcuts, work_area_rect_to_logical,
     };
     use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction};
 
     type HHOOK = *mut c_void;
     type HINSTANCE = *mut c_void;
+    type HMODULE = *mut c_void;
     type HWND = *mut c_void;
     type HRGN = *mut c_void;
     type HGDIOBJ = *mut c_void;
@@ -344,6 +406,7 @@ mod win {
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
+    const WM_PAINT: UINT = 0x000F;
     const WM_QUIT: u32 = 0x0012;
     const LLKHF_INJECTED: u32 = 0x0000_0010;
 
@@ -352,22 +415,15 @@ mod win {
     const INPUT_KEYBOARD: DWORD = 1;
     const KEYEVENTF_KEYUP: DWORD = 0x0002;
     const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+    const MDT_EFFECTIVE_DPI: UINT = 0;
 
-    const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
-    const WS_CAPTION: isize = 0x00C0_0000;
-    const WS_THICKFRAME: isize = 0x0004_0000;
-    const WS_BORDER: isize = 0x0080_0000;
-    const WS_DLGFRAME: isize = 0x0040_0000;
-    const WS_POPUP: isize = 0x8000_0000_u32 as isize;
     const WS_EX_TOPMOST: isize = 0x0000_0008;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
     const HWND_TOPMOST: HWND = (-1isize) as HWND;
-    const SWP_NOSIZE: UINT = 0x0001;
-    const SWP_NOMOVE: UINT = 0x0002;
     const SWP_NOACTIVATE: UINT = 0x0010;
-    const SWP_SHOWWINDOW: UINT = 0x0040;
+    const SWP_FRAMECHANGED: UINT = 0x0020;
     const SW_SHOWNOACTIVATE: i32 = 4;
 
     const DWMWA_NCRENDERING_POLICY: DWORD = 2;
@@ -376,6 +432,8 @@ mod win {
     const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWA_BORDER_COLOR: DWORD = 34;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const WCA_ACCENT_POLICY: u32 = 0x13;
+    const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
     const RGN_OR: i32 = 2;
 
     const VK_LCONTROL: u32 = 0xA2;
@@ -462,6 +520,21 @@ mod win {
         u: INPUT_UNION,
     }
 
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WINDOWCOMPOSITIONATTRIBDATA {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
     type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
     #[link(name = "user32")]
@@ -480,6 +553,7 @@ mod win {
             w_msg_filter_min: UINT,
             w_msg_filter_max: UINT,
         ) -> BOOL;
+        fn PostMessageW(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> BOOL;
         fn PostThreadMessageW(
             id_thread: DWORD,
             msg: UINT,
@@ -498,15 +572,7 @@ mod win {
         fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
         fn GetDpiForSystem() -> UINT;
         fn GetDpiForWindow(hwnd: HWND) -> UINT;
-        fn EnumWindows(
-            lp_enum_func: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
-            l_param: LPARAM,
-        ) -> BOOL;
-        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
         fn IsWindow(hwnd: HWND) -> BOOL;
-        fn IsWindowVisible(hwnd: HWND) -> BOOL;
-        fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
-        fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
         fn SetWindowPos(
@@ -520,6 +586,16 @@ mod win {
         ) -> BOOL;
         fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
         fn SetWindowRgn(hwnd: HWND, hrgn: HRGN, b_redraw: BOOL) -> i32;
+    }
+
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: HMONITOR,
+            dpi_type: UINT,
+            dpi_x: *mut UINT,
+            dpi_y: *mut UINT,
+        ) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -543,7 +619,8 @@ mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> DWORD;
-        fn GetCurrentProcessId() -> DWORD;
+        fn GetModuleHandleA(lp_module_name: *const i8) -> HMODULE;
+        fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const i8) -> *const c_void;
         fn GlobalAlloc(u_flags: UINT, dw_bytes: usize) -> HGLOBAL;
         fn GlobalLock(h_mem: HGLOBAL) -> *mut c_void;
         fn GlobalUnlock(h_mem: HGLOBAL) -> BOOL;
@@ -946,6 +1023,30 @@ mod win {
         }
     }
 
+    unsafe fn monitor_dpi_win32(mon: HMONITOR) -> f32 {
+        if !mon.is_null() {
+            let mut dpi_x: UINT = 0;
+            let mut dpi_y: UINT = 0;
+            let hr = unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            if hr >= 0 && dpi_x >= 96 {
+                return dpi_x as f32;
+            }
+        }
+        unsafe { GetDpiForSystem() }.max(96) as f32
+    }
+
+    unsafe fn active_monitor_dpi_win32() -> Option<f32> {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return None;
+        }
+        let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        if mon.is_null() {
+            return None;
+        }
+        Some(unsafe { monitor_dpi_win32(mon) })
+    }
+
     pub fn active_monitor_work_area_win32() -> Option<(f32, f32, f32, f32)> {
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
@@ -975,13 +1076,14 @@ mod win {
             if GetMonitorInfoW(mon, &mut info) == 0 {
                 return None;
             }
-            let dpi = GetDpiForSystem().max(96) as f32;
-            let scale = dpi / 96.0;
-            let x = info.rc_work.left as f32 / scale;
-            let y = info.rc_work.top as f32 / scale;
-            let w = (info.rc_work.right - info.rc_work.left) as f32 / scale;
-            let h = (info.rc_work.bottom - info.rc_work.top) as f32 / scale;
-            Some((x, y, w, h))
+            let dpi = monitor_dpi_win32(mon);
+            Some(work_area_rect_to_logical(
+                info.rc_work.left,
+                info.rc_work.top,
+                info.rc_work.right,
+                info.rc_work.bottom,
+                dpi,
+            ))
         }
     }
 
@@ -1007,54 +1109,55 @@ mod win {
         dpi as f32
     }
 
-    struct HudFindCtx {
-        pid: DWORD,
-        logical_w: f32,
-        logical_h: f32,
-        found_hwnd: HWND,
+    unsafe fn set_window_composition_attribute_transparent(hwnd: HWND) {
+        type SetWindowCompositionAttributeFn =
+            unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL;
+
+        let user32 = unsafe { GetModuleHandleA(c"user32.dll".as_ptr()) };
+        if user32.is_null() {
+            return;
+        }
+        let proc = unsafe { GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr()) };
+        if proc.is_null() {
+            return;
+        }
+        let set_attr: SetWindowCompositionAttributeFn = unsafe { std::mem::transmute(proc) };
+        let mut accent = AccentPolicy {
+            accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            accent_flags: 2,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WINDOWCOMPOSITIONATTRIBDATA {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &mut accent as *mut AccentPolicy as *mut c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        unsafe {
+            let _ = set_attr(hwnd, &mut data);
+        }
     }
 
-    unsafe extern "system" fn enum_strip_hud(hwnd: HWND, l_param: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(l_param as *mut HudFindCtx) };
-        let mut pid: DWORD = 0;
+    pub fn configure_hud_window_hidden_win32(
+        hwnd_raw: usize,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        clear_hud_window_win32();
+        let hwnd = hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return;
+        }
         unsafe {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-        }
-        if pid != ctx.pid || unsafe { IsWindowVisible(hwnd) } == 0 {
-            return 1;
-        }
-        // Skip the main "Komma" window
-        let mut buf = [0u16; 32];
-        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-        if len > 0 {
-            let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title == "Komma" {
-                return 1;
+            if IsWindow(hwnd) == 0 {
+                return;
             }
-        }
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
-            return 1;
-        }
-        let scale = unsafe { hud_window_dpi(hwnd) } / 96.0;
-        let target_w = ctx.logical_w * scale;
-        let target_h = ctx.logical_h * scale;
-        let w = (rc.right - rc.left) as f32;
-        let h = (rc.bottom - rc.top) as f32;
-        if (w - target_w).abs() > 60.0 || (h - target_h).abs() > 60.0 {
-            return 1;
-        }
+            HUD_HWND.store(hwnd_raw, Ordering::Release);
 
-        ctx.found_hwnd = hwnd;
-
-        unsafe {
             // 1. Disable Windows 11 DWM drop shadow, corner rounding, and 1px DWM border ring
-            //    while the window is still hidden so it never flashes a black frame or shadow.
+            //    while the HWND is still hidden so it never flashes chrome or shadow.
             let ncrp = DWMNCRP_DISABLED;
             DwmSetWindowAttribute(
                 hwnd,
@@ -1077,37 +1180,59 @@ mod win {
                 std::mem::size_of::<u32>() as DWORD,
             );
 
-            // 2. Ensure non-activating topmost toolwindow without showing behind GPUI's back.
+            // 2. Apply non-activating topmost toolwindow styles and transparent composition
+            //    attributes while the HWND is still hidden.
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex = ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let new_ex = ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
             if new_ex != ex {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
             }
+            set_window_composition_attribute_transparent(hwnd);
+
+            // 3. Position and size the hidden HWND explicitly because GPUI defers
+            //    SetWindowPlacement when `show: false`. Use the target monitor's DPI so
+            //    mixed-DPI secondary monitors align cleanly above the taskbar.
+            let target_dpi = active_monitor_dpi_win32().unwrap_or_else(|| hud_window_dpi(hwnd));
+            let (phys_x, phys_y, phys_w, phys_h) =
+                logical_window_rect_to_physical(logical_x, logical_y, logical_w, logical_h, target_dpi);
+            let dpi_before = GetDpiForWindow(hwnd);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+            // If moving onto a monitor with a different DPI fired WM_DPICHANGED (where GPUI
+            // applies Windows' suggested rect), snap the hidden HWND back to our exact bounds.
+            if GetDpiForWindow(hwnd) != dpi_before {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    phys_x,
+                    phys_y,
+                    phys_w,
+                    phys_h,
+                    SWP_NOACTIVATE,
+                );
+            }
+
+            // 4. Queue a paint on the hidden HWND so GPUI presents the first transparent
+            //    DirectX frame before ShowWindow(SW_SHOWNOACTIVATE) reveals the window.
+            PostMessageW(hwnd, WM_PAINT, 0, 0);
         }
-        0
     }
 
-    pub fn show_hud_window_no_shadow_win32(logical_w: f32, logical_h: f32) {
-        clear_hud_window_win32();
+    pub fn reveal_hud_window_no_activate_win32() {
+        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
         unsafe {
-            let mut ctx = HudFindCtx {
-                pid: GetCurrentProcessId(),
-                logical_w,
-                logical_h,
-                found_hwnd: null_mut(),
-            };
-            EnumWindows(enum_strip_hud, &mut ctx as *mut HudFindCtx as LPARAM);
-            if !ctx.found_hwnd.is_null() {
-                HUD_HWND.store(ctx.found_hwnd as usize, Ordering::Release);
+            if IsWindow(hwnd) != 0 {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
     }
@@ -1274,5 +1399,61 @@ mod tests {
         assert_eq!(out[0].right, 11);
         assert_eq!(out[0].bottom, 11);
         assert_eq!(out[0].ellipse, 11);
+    }
+
+    #[test]
+    fn mixed_dpi_monitor_work_area_and_physical_hud_bounds_align_above_taskbar() {
+        const HUD_W: f32 = 344.0;
+        const HUD_H: f32 = 276.0;
+        const BOTTOM_MARGIN: f32 = 6.0;
+
+        // Primary 100% monitor (0..1920, 0..1040) and secondary 150% monitor to the right (1920..4480, 0..1380)
+        // plus a secondary 125% monitor to the left (-2560..0, 0..1380) and a 200% HiDPI monitor.
+        for (left, top, right, bottom, dpi) in [
+            (0, 0, 1920, 1040, 96.0_f32),
+            (1920, 0, 4480, 1380, 144.0_f32),
+            (-2560, 0, 0, 1380, 120.0_f32),
+            (0, 0, 3840, 2080, 192.0_f32),
+        ] {
+            let scale = dpi / 96.0;
+            let (wx, wy, ww, wh) = work_area_rect_to_logical(left, top, right, bottom, dpi);
+            let hud_x = wx + (ww - HUD_W) * 0.5;
+            let hud_y = wy + wh - HUD_H - BOTTOM_MARGIN;
+
+            let (px, py, pw, ph) =
+                logical_window_rect_to_physical(hud_x, hud_y, HUD_W, HUD_H, dpi);
+
+            let expected_w = (HUD_W * scale).round() as i32;
+            let expected_h = (HUD_H * scale).round() as i32;
+            let expected_margin = (BOTTOM_MARGIN * scale).round() as i32;
+            let monitor_center_x = (left + right) / 2;
+
+            assert_eq!(pw, expected_w, "dpi={dpi}");
+            assert_eq!(ph, expected_h, "dpi={dpi}");
+            assert!(
+                ((px + pw / 2) - monitor_center_x).abs() <= 1,
+                "HUD should be centered horizontally on monitor at dpi={dpi}: px={px}, pw={pw}, center={monitor_center_x}"
+            );
+            assert!(
+                ((py + ph) - (bottom - expected_margin)).abs() <= 1,
+                "HUD should sit {expected_margin}px above taskbar at dpi={dpi}: py={py}, ph={ph}, bottom={bottom}"
+            );
+        }
+    }
+
+    #[test]
+    fn dpi_helpers_fall_back_to_96_dpi_for_invalid_inputs() {
+        assert_eq!(
+            work_area_rect_to_logical(0, 0, 1920, 1040, 0.0),
+            (0.0, 0.0, 1920.0, 1040.0)
+        );
+        assert_eq!(
+            work_area_rect_to_logical(0, 0, 1920, 1040, f32::NAN),
+            (0.0, 0.0, 1920.0, 1040.0)
+        );
+        assert_eq!(
+            logical_window_rect_to_physical(100.0, 200.0, 344.0, 276.0, 0.0),
+            (100, 200, 344, 276)
+        );
     }
 }
