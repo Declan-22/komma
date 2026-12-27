@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use gpui::{
     AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, canvas, deferred, div,
     prelude::*, px, rgba, svg,
@@ -55,12 +55,12 @@ fn date_bucket_label_for_today(timestamp_secs: i64, today: NaiveDate) -> String 
     if date == today {
         return "Today".into();
     }
-    if date == today - Duration::days(1) {
+    if today.pred_opt() == Some(date) {
         return "Yesterday".into();
     }
     let days_from_mon = date.weekday().num_days_from_monday() as i64;
-    let week_start = date - Duration::days(days_from_mon);
-    let week_end = week_start + Duration::days(6);
+    let week_start = crate::events::saturating_shift_days(date, -days_from_mon);
+    let week_end = crate::events::saturating_shift_days(week_start, 6);
     format!(
         "{} – {}",
         week_start.format("%b %-d"),

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use gpui::{
     AnyElement, Bounds, FontWeight, MouseButton, ScrollHandle, WeakEntity, canvas, deferred, div,
     fill, point, prelude::*, px, rgba, size as gpui_size, svg,
@@ -347,7 +347,7 @@ impl EventModalState {
     }
 
     pub fn move_focused_date(&mut self, delta_days: i64) {
-        let next = self.focused_date + Duration::days(delta_days);
+        let next = crate::events::saturating_shift_days(self.focused_date, delta_days);
         self.focused_date = next;
         self.view_year = next.year();
         self.view_month = next.month();
@@ -381,14 +381,16 @@ impl EventModalState {
         let mut m = self.view_month as i32 + delta;
         while m > 12 {
             m -= 12;
-            y += 1;
+            y = y.saturating_add(1);
         }
         while m < 1 {
             m += 12;
-            y -= 1;
+            y = y.saturating_sub(1);
         }
-        self.view_year = y;
-        self.view_month = m as u32;
+        if NaiveDate::from_ymd_opt(y, m as u32, 1).is_some() {
+            self.view_year = y;
+            self.view_month = m as u32;
+        }
     }
 }
 
@@ -436,7 +438,7 @@ pub fn compute_week_event_presence(
     scheduled: &[HomeEventItem],
 ) -> [bool; 7] {
     let mut presence = [false; 7];
-    let week_end = week_start + Duration::days(6);
+    let week_end = crate::events::saturating_shift_days(week_start, 6);
     let mut filled = 0usize;
     for e in scheduled {
         let Some(sched) = e.schedule.as_ref() else {
@@ -493,7 +495,8 @@ pub fn render_home_coming_up(
 
     // Monday-anchored 7-day week containing `selected_date`
     let days_from_mon = selected_date.weekday().num_days_from_monday() as i64;
-    let week_start = selected_date - Duration::days(days_from_mon);
+    let week_start = crate::events::checked_shift_days(selected_date, -days_from_mon)
+        .unwrap_or(selected_date);
     let month_label = selected_date.format("%B").to_string();
 
     let today_hov = fades.get("home-cal-today").copied().unwrap_or(0.0);
@@ -987,7 +990,7 @@ fn render_week_days_row(
         .justify_center()
         .gap(rem(6.))
         .children((0..7).map(|offset| {
-            let d = week_start + Duration::days(offset);
+            let d = crate::events::saturating_shift_days(week_start, offset);
             let wd_letter = ["M", "T", "W", "T", "F", "S", "S"][offset as usize];
             let is_sel = interactive && d == selected_date;
             let is_past = d < today;
@@ -1649,7 +1652,8 @@ pub fn render_event_modal(
     let month_first = NaiveDate::from_ymd_opt(state.view_year, state.view_month, 1).unwrap_or(today);
     let month_label = month_first.format("%B %Y").to_string();
     let first_wd = month_first.weekday().num_days_from_monday() as i64;
-    let grid_start = month_first - Duration::days(first_wd);
+    let grid_start =
+        crate::events::checked_shift_days(month_first, -first_wd).unwrap_or(month_first);
 
     let start_time_str = NaiveTime::from_hms_opt(state.start_hour, state.start_min, 0)
         .map(format_12h)
@@ -2031,7 +2035,10 @@ pub fn render_event_modal(
                                                 div().w_full().flex().flex_row().gap(px(2.)).children(
                                                     (0..7).map(move |dow| {
                                                         let cell_date =
-                                                            grid_start + Duration::days(week * 7 + dow);
+                                                            crate::events::saturating_shift_days(
+                                                                grid_start,
+                                                                week * 7 + dow,
+                                                            );
                                                         let in_month =
                                                             cell_date.month() == state.view_month;
                                                         let is_start = state.has_date
@@ -2148,7 +2155,11 @@ pub fn render_event_modal(
                                                 move |r, cx| {
                                                     if let Some(m) = r.event_modal.as_mut() {
                                                         m.range_mode = false;
-                                                        m.pick_date(today + Duration::days(1));
+                                                        m.pick_date(
+                                                            crate::events::saturating_shift_days(
+                                                                today, 1,
+                                                            ),
+                                                        );
                                                     }
                                                     cx.notify();
                                                 },
@@ -2161,7 +2172,11 @@ pub fn render_event_modal(
                                                 move |r, cx| {
                                                     if let Some(m) = r.event_modal.as_mut() {
                                                         m.range_mode = false;
-                                                        m.pick_date(today + Duration::days(7));
+                                                        m.pick_date(
+                                                            crate::events::saturating_shift_days(
+                                                                today, 7,
+                                                            ),
+                                                        );
                                                     }
                                                     cx.notify();
                                                 },
@@ -2696,7 +2711,7 @@ mod tests {
         let actual = compute_week_event_presence(week_start, &scheduled);
         let mut expected = [false; 7];
         for offset in 0..7 {
-            let d = week_start + Duration::days(offset);
+            let d = crate::events::saturating_shift_days(week_start, offset);
             expected[offset as usize] = scheduled
                 .iter()
                 .any(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(d)));
@@ -2733,5 +2748,25 @@ mod tests {
             compute_home_events_height(day, &events),
             HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM
         );
+    }
+
+    #[test]
+    fn calendar_date_helpers_clamp_at_naive_date_boundaries() {
+        let mut min_modal = EventModalState::new_standalone(NaiveDate::MIN);
+        min_modal.move_focused_date(-1);
+        assert_eq!(min_modal.focused_date, NaiveDate::MIN);
+        min_modal.shift_month(-1);
+        assert_eq!(min_modal.view_year, NaiveDate::MIN.year());
+        assert_eq!(min_modal.view_month, NaiveDate::MIN.month());
+
+        let mut max_modal = EventModalState::new_standalone(NaiveDate::MAX);
+        max_modal.move_focused_date(1);
+        assert_eq!(max_modal.focused_date, NaiveDate::MAX);
+        max_modal.shift_month(1);
+        assert_eq!(max_modal.view_year, NaiveDate::MAX.year());
+        assert_eq!(max_modal.view_month, NaiveDate::MAX.month());
+
+        assert_eq!(compute_week_event_presence(NaiveDate::MIN, &[]), [false; 7]);
+        assert_eq!(compute_week_event_presence(NaiveDate::MAX, &[]), [false; 7]);
     }
 }
