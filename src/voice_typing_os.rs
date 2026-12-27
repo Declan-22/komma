@@ -206,9 +206,73 @@ pub fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
     }
 }
 
+/// Logical-pixel rounded rectangle describing a visible HUD container.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudRegionRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub corner_radius: f32,
+}
+
+/// Physical-pixel rounded rectangle passed to Win32 `CreateRoundRectRgn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalRoundRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub ellipse: i32,
+}
+
+/// Convert logical container bounds to physical rounded-region coordinates for the given DPI scale.
+/// Expands each rect by 1 physical pixel and slightly insets the corner ellipse so anti-aliased
+/// rounded corners rendered by GPUI are never clipped at 100%, 125%, 150%, or 200% scaling.
+pub(crate) fn logical_rects_to_physical(
+    rects: &[HudRegionRect],
+    scale: f32,
+) -> Vec<PhysicalRoundRect> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let mut out = Vec::with_capacity(rects.len());
+    for r in rects {
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.width <= 0.0
+            || r.height <= 0.0
+        {
+            continue;
+        }
+        let left = ((r.x * scale).floor() as i32 - 1).max(0);
+        let top = ((r.y * scale).floor() as i32 - 1).max(0);
+        let right = ((r.x + r.width) * scale).ceil() as i32 + 1;
+        let bottom = ((r.y + r.height) * scale).ceil() as i32 + 1;
+        if right <= left || bottom <= top {
+            continue;
+        }
+        let inner_radius = (r.corner_radius - 1.0).max(0.0);
+        let max_ellipse = (right - left).min(bottom - top);
+        let ellipse = ((inner_radius * 2.0 * scale).round() as i32).clamp(0, max_ellipse);
+        out.push(PhysicalRoundRect {
+            left,
+            top,
+            right,
+            bottom,
+            ellipse,
+        });
+    }
+    out
+}
+
 /// Remove the Windows 11 DWM drop shadow, border ring, and corner outline from the
 /// floating Voice Typing HUD popup window, enforce `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`,
-/// and reveal it with `SW_SHOWNOACTIVATE` after its first transparent frame is ready (zero black flash).
+/// and store the located HUD `HWND` for cursor hit-testing and click-through regions.
 pub fn show_hud_window_no_shadow(logical_w: f32, logical_h: f32) {
     #[cfg(target_os = "windows")]
     win::show_hud_window_no_shadow_win32(logical_w, logical_h);
@@ -216,24 +280,55 @@ pub fn show_hud_window_no_shadow(logical_w: f32, logical_h: f32) {
     let _ = (logical_w, logical_h);
 }
 
+/// Return the current OS cursor position in logical pixels relative to the HUD client area,
+/// or `None` on non-Windows platforms or if the HUD window handle is unavailable.
+pub fn hud_cursor_position_logical() -> Option<(f32, f32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win::hud_cursor_position_logical_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Restrict Win32 pointer hit-testing (and window region) on the HUD `HWND` to the union of
+/// currently visible container rectangles. Updates the OS region only when the physical
+/// rectangles change. Empty visible sets apply an empty 0x0 region rather than `NULL`.
+pub fn update_hud_hit_test_regions(rects: &[HudRegionRect]) {
+    #[cfg(target_os = "windows")]
+    win::update_hud_hit_test_regions_win32(rects);
+    #[cfg(not(target_os = "windows"))]
+    let _ = rects;
+}
+
+/// Clear the stored HUD `HWND` and cached hit-test region state when closing the HUD window.
+pub fn clear_hud_window() {
+    #[cfg(target_os = "windows")]
+    win::clear_hud_window_win32();
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::{
-        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, VoiceTypingHotkeyEvent, queue,
-        shared_shortcuts,
+        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HudRegionRect, PhysicalRoundRect,
+        VoiceTypingHotkeyEvent, logical_rects_to_physical, queue, shared_shortcuts,
     };
     use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction};
 
     type HHOOK = *mut c_void;
     type HINSTANCE = *mut c_void;
     type HWND = *mut c_void;
+    type HRGN = *mut c_void;
+    type HGDIOBJ = *mut c_void;
     type HMONITOR = *mut c_void;
     type HGLOBAL = *mut c_void;
     type LRESULT = isize;
@@ -281,6 +376,7 @@ mod win {
     const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWA_BORDER_COLOR: DWORD = 34;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const RGN_OR: i32 = 2;
 
     const VK_LCONTROL: u32 = 0xA2;
     const VK_RCONTROL: u32 = 0xA3;
@@ -397,14 +493,17 @@ mod win {
         fn EmptyClipboard() -> BOOL;
         fn SetClipboardData(u_format: UINT, h_mem: HGLOBAL) -> HGLOBAL;
         fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+        fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> BOOL;
         fn MonitorFromPoint(pt: POINT, dw_flags: DWORD) -> HMONITOR;
         fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
         fn GetDpiForSystem() -> UINT;
+        fn GetDpiForWindow(hwnd: HWND) -> UINT;
         fn EnumWindows(
             lp_enum_func: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
             l_param: LPARAM,
         ) -> BOOL;
         fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
+        fn IsWindow(hwnd: HWND) -> BOOL;
         fn IsWindowVisible(hwnd: HWND) -> BOOL;
         fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
@@ -420,6 +519,15 @@ mod win {
             u_flags: UINT,
         ) -> BOOL;
         fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
+        fn SetWindowRgn(hwnd: HWND, hrgn: HRGN, b_redraw: BOOL) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
+        fn CombineRgn(hrgn_dst: HRGN, hrgn_src1: HRGN, hrgn_src2: HRGN, i_mode: i32) -> i32;
+        fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     }
 
     #[link(name = "dwmapi")]
@@ -877,14 +985,37 @@ mod win {
         }
     }
 
+    static HUD_HWND: AtomicUsize = AtomicUsize::new(0);
+    static LAST_HUD_REGION: OnceLock<Mutex<Option<(usize, Vec<PhysicalRoundRect>)>>> =
+        OnceLock::new();
+
+    fn last_hud_region() -> &'static Mutex<Option<(usize, Vec<PhysicalRoundRect>)>> {
+        LAST_HUD_REGION.get_or_init(|| Mutex::new(None))
+    }
+
+    unsafe fn hud_window_dpi(hwnd: HWND) -> f32 {
+        let win_dpi = if !hwnd.is_null() {
+            unsafe { GetDpiForWindow(hwnd) }
+        } else {
+            0
+        };
+        let dpi = if win_dpi >= 96 {
+            win_dpi
+        } else {
+            unsafe { GetDpiForSystem() }.max(96)
+        };
+        dpi as f32
+    }
+
     struct HudFindCtx {
         pid: DWORD,
-        target_w: f32,
-        target_h: f32,
+        logical_w: f32,
+        logical_h: f32,
+        found_hwnd: HWND,
     }
 
     unsafe extern "system" fn enum_strip_hud(hwnd: HWND, l_param: LPARAM) -> BOOL {
-        let ctx = unsafe { &*(l_param as *const HudFindCtx) };
+        let ctx = unsafe { &mut *(l_param as *mut HudFindCtx) };
         let mut pid: DWORD = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -910,11 +1041,16 @@ mod win {
         if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
             return 1;
         }
+        let scale = unsafe { hud_window_dpi(hwnd) } / 96.0;
+        let target_w = ctx.logical_w * scale;
+        let target_h = ctx.logical_h * scale;
         let w = (rc.right - rc.left) as f32;
         let h = (rc.bottom - rc.top) as f32;
-        if (w - ctx.target_w).abs() > 60.0 || (h - ctx.target_h).abs() > 60.0 {
+        if (w - target_w).abs() > 60.0 || (h - target_h).abs() > 60.0 {
             return 1;
         }
+
+        ctx.found_hwnd = hwnd;
 
         unsafe {
             // 1. Disable Windows 11 DWM drop shadow, corner rounding, and 1px DWM border ring
@@ -961,15 +1097,182 @@ mod win {
     }
 
     pub fn show_hud_window_no_shadow_win32(logical_w: f32, logical_h: f32) {
+        clear_hud_window_win32();
         unsafe {
-            let dpi = GetDpiForSystem().max(96) as f32;
-            let scale = dpi / 96.0;
-            let ctx = HudFindCtx {
+            let mut ctx = HudFindCtx {
                 pid: GetCurrentProcessId(),
-                target_w: logical_w * scale,
-                target_h: logical_h * scale,
+                logical_w,
+                logical_h,
+                found_hwnd: null_mut(),
             };
-            EnumWindows(enum_strip_hud, &ctx as *const HudFindCtx as LPARAM);
+            EnumWindows(enum_strip_hud, &mut ctx as *mut HudFindCtx as LPARAM);
+            if !ctx.found_hwnd.is_null() {
+                HUD_HWND.store(ctx.found_hwnd as usize, Ordering::Release);
+            }
         }
+    }
+
+    pub fn hud_cursor_position_logical_win32() -> Option<(f32, f32)> {
+        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return None;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return None;
+            }
+            if ScreenToClient(hwnd, &mut pt) == 0 {
+                return None;
+            }
+            let scale = hud_window_dpi(hwnd) / 96.0;
+            Some((pt.x as f32 / scale, pt.y as f32 / scale))
+        }
+    }
+
+    pub fn update_hud_hit_test_regions_win32(rects: &[HudRegionRect]) {
+        let hwnd_raw = HUD_HWND.load(Ordering::Acquire);
+        let hwnd = hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let scale = hud_window_dpi(hwnd) / 96.0;
+            let physical = logical_rects_to_physical(rects, scale);
+
+            if let Ok(guard) = last_hud_region().lock() {
+                if let Some((prev_hwnd, prev_rects)) = guard.as_ref() {
+                    if *prev_hwnd == hwnd_raw && *prev_rects == physical {
+                        return;
+                    }
+                }
+            }
+
+            // Build combined region. For an empty visible set, this produces an empty 0x0 region
+            // rather than passing NULL to SetWindowRgn (which would reset to the full 344x276 rect).
+            let combined = CreateRectRgn(0, 0, 0, 0);
+            if combined.is_null() {
+                return;
+            }
+            for pr in &physical {
+                let part = CreateRoundRectRgn(
+                    pr.left,
+                    pr.top,
+                    pr.right,
+                    pr.bottom,
+                    pr.ellipse,
+                    pr.ellipse,
+                );
+                if !part.is_null() {
+                    CombineRgn(combined, combined, part, RGN_OR);
+                    DeleteObject(part as HGDIOBJ);
+                }
+            }
+
+            // Per Win32 SetWindowRgn contract: Windows takes ownership of `combined` on success;
+            // only delete it ourselves if SetWindowRgn fails (returns 0).
+            if SetWindowRgn(hwnd, combined, 1) == 0 {
+                DeleteObject(combined as HGDIOBJ);
+                return;
+            }
+
+            if let Ok(mut guard) = last_hud_region().lock() {
+                *guard = Some((hwnd_raw, physical));
+            }
+        }
+    }
+
+    pub fn clear_hud_window_win32() {
+        HUD_HWND.store(0, Ordering::Release);
+        if let Ok(mut guard) = last_hud_region().lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_rects_to_physical_scales_accurately_across_dpi_levels() {
+        let rect = HudRegionRect {
+            x: 120.0,
+            y: 234.0,
+            width: 104.0,
+            height: 32.0,
+            corner_radius: 12.0,
+        };
+
+        for (scale, exp_left, exp_top, exp_right, exp_bottom, exp_ellipse) in [
+            (1.0_f32, 119, 233, 225, 267, 22),
+            (1.25_f32, 149, 291, 281, 334, 28),
+            (1.5_f32, 179, 350, 337, 400, 33),
+            (2.0_f32, 239, 467, 449, 533, 44),
+        ] {
+            let out = logical_rects_to_physical(&[rect], scale);
+            assert_eq!(out.len(), 1, "scale={scale}");
+            assert_eq!(
+                out[0],
+                PhysicalRoundRect {
+                    left: exp_left,
+                    top: exp_top,
+                    right: exp_right,
+                    bottom: exp_bottom,
+                    ellipse: exp_ellipse,
+                },
+                "scale={scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn logical_rects_to_physical_filters_empty_and_degenerate_rects() {
+        assert!(logical_rects_to_physical(&[], 1.5).is_empty());
+
+        let rects = [
+            HudRegionRect {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 30.0,
+                corner_radius: 12.0,
+            },
+            HudRegionRect {
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: -5.0,
+                corner_radius: 12.0,
+            },
+            HudRegionRect {
+                x: f32::NAN,
+                y: 20.0,
+                width: 50.0,
+                height: 30.0,
+                corner_radius: 12.0,
+            },
+            HudRegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                corner_radius: 12.0,
+            },
+        ];
+        let out = logical_rects_to_physical(&rects, 1.0);
+        assert_eq!(out.len(), 1);
+        // Left/top clamped to 0, ellipse clamped to min(width, height)
+        assert_eq!(out[0].left, 0);
+        assert_eq!(out[0].top, 0);
+        assert_eq!(out[0].right, 11);
+        assert_eq!(out[0].bottom, 11);
+        assert_eq!(out[0].ellipse, 11);
     }
 }
