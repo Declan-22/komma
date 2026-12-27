@@ -2969,6 +2969,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "ort",
+ "raw-window-handle",
  "rusqlite",
  "sha2",
  "transcribe-cpp",
