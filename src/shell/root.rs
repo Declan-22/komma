@@ -662,6 +662,7 @@ pub struct RootView {
     blink_task: Option<gpui::Task<()>>,
     segments: Vec<TranscriptSegment>,
     selected_segments: HashSet<i64>,
+    transcript_sel_last_had_desktop: bool,
     transcript_expanded: bool,
     transcript_progress: f32,
     transcript_target: f32,
@@ -1133,6 +1134,7 @@ impl RootView {
             blink_task: None,
             segments: Vec::new(),
             selected_segments: HashSet::new(),
+            transcript_sel_last_had_desktop: false,
             transcript_expanded: false,
             transcript_progress: 0.0,
             transcript_target: 0.0,
@@ -1763,6 +1765,10 @@ impl RootView {
                                 || k == "ep-pos-y"
                                 || k == "ep-active-border"
                                 || k == "ep-prev-border"
+                                || k == "sm-new-inp-open"
+                                || k == "sm-scope-open"
+                                || k == "sm-scope-merge-open"
+                                || k == "sm-apply-w"
                             {
                                 0.24
                             } else {
@@ -1786,6 +1792,11 @@ impl RootView {
                                 || k.starts_with("vt-bind-in-")
                             {
                                 0.01
+                            } else if k == "sm-new-inp-open"
+                                || k == "sm-scope-open"
+                                || k == "sm-scope-merge-open"
+                            {
+                                0.005
                             } else if k == "home-ev-h"
                                 || k == "ep-sugg-h"
                                 || k == "ep-mday-h"
@@ -1794,6 +1805,7 @@ impl RootView {
                                 || k == "ep-blk-end"
                                 || k == "ep-pos-x"
                                 || k == "ep-pos-y"
+                                || k == "sm-apply-w"
                             {
                                 0.5
                             } else {
@@ -1813,7 +1825,22 @@ impl RootView {
                                     root.fade_targets.remove(&k);
                                 }
                             } else {
-                                root.fades.insert(k.clone(), cur + diff * step);
+                                let mut delta = diff * step;
+                                if k == "sm-new-inp-open"
+                                    || k == "sm-scope-open"
+                                    || k == "sm-scope-merge-open"
+                                {
+                                    let min_step = 0.008;
+                                    if delta.abs() < min_step {
+                                        delta = diff.signum() * min_step.min(diff.abs());
+                                    }
+                                } else if k == "sm-apply-w" {
+                                    let min_step = 0.35;
+                                    if delta.abs() < min_step {
+                                        delta = diff.signum() * min_step.min(diff.abs());
+                                    }
+                                }
+                                root.fades.insert(k.clone(), cur + delta);
                                 any_active = true;
                             }
                         }
@@ -7482,6 +7509,34 @@ impl RootView {
             &self.speakers,
         ) {
             let initial_target = modal.target.clone();
+            let init_new = if matches!(initial_target, SpeakerMergeTarget::NewSpeaker) {
+                1.0
+            } else {
+                0.0
+            };
+            let init_scope = if modal.can_expand_to_note() || modal.can_merge_profiles_everywhere()
+            {
+                1.0
+            } else {
+                0.0
+            };
+            let init_merge = if modal.can_merge_profiles_everywhere() {
+                1.0
+            } else {
+                0.0
+            };
+            self.fades.insert("sm-new-inp-open".to_string(), init_new);
+            self.fade_targets
+                .insert("sm-new-inp-open".to_string(), init_new);
+            self.fades.insert("sm-scope-open".to_string(), init_scope);
+            self.fade_targets
+                .insert("sm-scope-open".to_string(), init_scope);
+            self.fades
+                .insert("sm-scope-merge-open".to_string(), init_merge);
+            self.fade_targets
+                .insert("sm-scope-merge-open".to_string(), init_merge);
+            self.fades.remove("sm-apply-w");
+            self.fade_targets.remove("sm-apply-w");
             self.speaker_merge_modal = Some(modal);
             let ring = self.speaker_merge_focus_ring();
             let initial_idx = if matches!(initial_target, SpeakerMergeTarget::NewSpeaker) {
@@ -7568,8 +7623,59 @@ impl RootView {
         if let Some(modal) = self.speaker_merge_modal.as_mut() {
             modal.target = target;
             modal.sanitize_scope();
+            let show_new = matches!(modal.target, SpeakerMergeTarget::NewSpeaker);
+            let show_scope = modal.can_expand_to_note() || modal.can_merge_profiles_everywhere();
+            let show_merge = modal.can_merge_profiles_everywhere();
+            let prev_scope_open = self
+                .fade_targets
+                .get("sm-scope-open")
+                .copied()
+                .or_else(|| self.fades.get("sm-scope-open").copied())
+                .unwrap_or(0.0)
+                > 0.5;
+            self.fades.entry("sm-new-inp-open".to_string()).or_insert(0.0);
+            self.fades.entry("sm-scope-open".to_string()).or_insert(0.0);
+            self.animate_fade("sm-new-inp-open", if show_new { 1.0 } else { 0.0 }, cx);
+            self.animate_fade("sm-scope-open", if show_scope { 1.0 } else { 0.0 }, cx);
+            if !prev_scope_open && show_scope {
+                let v = if show_merge { 1.0 } else { 0.0 };
+                self.fades.insert("sm-scope-merge-open".to_string(), v);
+                self.fade_targets
+                    .insert("sm-scope-merge-open".to_string(), v);
+            } else if prev_scope_open && show_scope {
+                self.fades
+                    .entry("sm-scope-merge-open".to_string())
+                    .or_insert(0.0);
+                self.animate_fade(
+                    "sm-scope-merge-open",
+                    if show_merge { 1.0 } else { 0.0 },
+                    cx,
+                );
+            }
             self.reset_caret_blink();
             cx.notify();
+        }
+    }
+
+    pub fn sync_speaker_merge_apply_width(&mut self, natural_w: f32, cx: &mut Context<Self>) {
+        if natural_w < 1.0 {
+            return;
+        }
+        let prev = self
+            .fade_targets
+            .get("sm-apply-w")
+            .copied()
+            .or_else(|| self.fades.get("sm-apply-w").copied());
+        match prev {
+            None => {
+                self.fades.insert("sm-apply-w".to_string(), natural_w);
+                self.fade_targets
+                    .insert("sm-apply-w".to_string(), natural_w);
+            }
+            Some(p) if (p - natural_w).abs() > 0.5 => {
+                self.animate_fade("sm-apply-w", natural_w, cx);
+            }
+            _ => {}
         }
     }
 
@@ -14089,10 +14195,14 @@ impl RootView {
                         self.view_mode == NoteViewMode::Transcript
                             && self.fade("tr-sel-pill") > 0.005,
                         |el| {
-                            let has_desktop_selected = self.segments.iter().any(|s| {
-                                s.channel == SpeakerChannel::Desktop
-                                    && self.selected_segments.contains(&s.id)
-                            });
+                            let has_desktop_selected = if self.selected_segments.is_empty() {
+                                self.transcript_sel_last_had_desktop
+                            } else {
+                                self.segments.iter().any(|s| {
+                                    s.channel == SpeakerChannel::Desktop
+                                        && self.selected_segments.contains(&s.id)
+                                })
+                            };
                             el.child(render_transcript_selection_pill(
                                 t,
                                 root.clone(),
@@ -14863,6 +14973,11 @@ impl Render for RootView {
         }
 
         // Smooth fade + slide for bottom transcript multi-select action pill
+        if !self.selected_segments.is_empty() {
+            self.transcript_sel_last_had_desktop = self.segments.iter().any(|s| {
+                s.channel == SpeakerChannel::Desktop && self.selected_segments.contains(&s.id)
+            });
+        }
         let tr_sel_target =
             if self.view_mode == NoteViewMode::Transcript && !self.selected_segments.is_empty() {
                 1.0

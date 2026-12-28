@@ -1938,6 +1938,8 @@ pub struct SpeakerMergeModalState {
     pub new_speaker_name: TextFieldState,
     pub new_speaker_color_idx: u32,
     pub list_scroll: ScrollHandle,
+    pub scope_measured_h: std::rc::Rc<std::cell::Cell<f32>>,
+    pub merge_opt_measured_h: std::rc::Rc<std::cell::Cell<f32>>,
     pub progress: f32,
     pub closing: bool,
 }
@@ -2054,6 +2056,8 @@ impl SpeakerMergeModalState {
             new_speaker_name: TextFieldState::default(),
             new_speaker_color_idx: next_color,
             list_scroll: ScrollHandle::new(),
+            scope_measured_h: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            merge_opt_measured_h: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             progress: 0.0,
             closing: false,
         };
@@ -2155,6 +2159,26 @@ pub fn render_speaker_merge_modal(
     let apply_fade = fades.get("sm-modal-apply").copied().unwrap_or(0.0);
     let new_sp_fade = fades.get("sm-target-new").copied().unwrap_or(0.0);
     let unk_fade = fades.get("sm-target-unk").copied().unwrap_or(0.0);
+    let smooth = |x: f32| {
+        let c = x.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+    let new_inp_p = fades
+        .get("sm-new-inp-open")
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let scope_open_p = fades
+        .get("sm-scope-open")
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let scope_merge_p = fades
+        .get("sm-scope-merge-open")
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let apply_btn_w = fades.get("sm-apply-w").copied().filter(|w| *w > 1.0);
 
     let can_expand = modal.can_expand_to_note();
     let can_merge_everywhere = modal.can_merge_profiles_everywhere();
@@ -2223,7 +2247,7 @@ pub fn render_speaker_merge_modal(
                 if sel_cnt == 1 { "bubble" } else { "bubbles" }
             ),
         ));
-        if can_expand {
+        if can_expand || scope_open_p > 0.005 {
             let note_cnt: usize = modal
                 .groups
                 .iter()
@@ -2245,7 +2269,7 @@ pub fn render_speaker_merge_modal(
                 ),
             ));
         }
-        if can_merge_everywhere {
+        if can_merge_everywhere || scope_merge_p > 0.005 {
             opts.push((
                 SpeakerMergeScope::MergeProfilesEverywhere,
                 "Merge profiles everywhere".into(),
@@ -2319,7 +2343,6 @@ pub fn render_speaker_merge_modal(
                     .shadow(vec![t.shadow_lg()])
                     .flex()
                     .flex_col()
-                    .gap(rem(12.))
                     // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent speaker merge modal card press from dismissing backdrop
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header + speaker breakdown chips (count badge in front with accent border bg)
@@ -2419,20 +2442,52 @@ pub fn render_speaker_merge_modal(
                                                     t_copy.unknown_speaker.text,
                                                 )
                                             };
+                                        let chip_icon: Option<&'static [u8]> = g
+                                            .speaker_id
+                                            .and_then(|sid| {
+                                                speakers.iter().find(|s| s.id == sid)
+                                            })
+                                            .map(|s| speaker_icon_by_name(&s.icon))
+                                            .or_else(|| {
+                                                if !g.is_unknown {
+                                                    Some(speaker_icon_by_name("user"))
+                                                } else {
+                                                    None
+                                                }
+                                            });
                                         super::tinted_bevel_pill(
                                             &t_copy,
                                             chip_bg,
                                             chip_bd,
                                             chip_fg,
-                                            7.5,
+                                            7.0,
                                             div()
-                                                .pl(rem(7.))
-                                                .pr(rem(3.))
+                                                .px(rem(6.5))
                                                 .py(rem(2.5))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(rem(5.))
+                                                .gap(rem(4.5))
+                                                .when_some(chip_icon, |el, ic| {
+                                                    el.child(
+                                                        svg()
+                                                            .data(ic)
+                                                            .w(rem(11.5))
+                                                            .h(rem(11.5))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(chip_fg)),
+                                                    )
+                                                })
+                                                .when(chip_icon.is_none(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .w(rem(6.))
+                                                            .h(rem(6.))
+                                                            .rounded_full()
+                                                            .bg(rgba(chip_fg))
+                                                            .flex_shrink_0(),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .font_family(FONT_UI)
@@ -2440,23 +2495,6 @@ pub fn render_speaker_merge_modal(
                                                         .text_size(rem(11.5))
                                                         .text_color(rgba(chip_fg))
                                                         .child(name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .h(rem(17.))
-                                                        .min_w(rem(17.))
-                                                        .px(rem(if g.selected_count >= 10 { 4.5 } else { 0. }))
-                                                        .rounded(rem(4.5))
-                                                        .bg(rgba(chip_bd))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .font_family(FONT_UI)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_size(rem(10.5))
-                                                        .line_height(rem(10.5))
-                                                        .text_color(rgba(chip_fg))
-                                                        .child(g.selected_count.to_string()),
                                                 ),
                                         )
                                     })),
@@ -2489,6 +2527,7 @@ pub fn render_speaker_merge_modal(
                         let track_top_screen = modal.list_scroll.bounds().origin.y.as_f32();
 
                         div()
+                            .mt(rem(12.))
                             .flex()
                             .flex_col()
                             .gap(rem(6.))
@@ -2543,7 +2582,7 @@ pub fn render_speaker_merge_modal(
                                                         SpeakerMergeTarget::NewSpeaker,
                                                     ));
                                                 let bg = if is_new_target {
-                                                    t_copy.bg_elevated
+                                                    t_copy.bg_active
                                                 } else if is_focused {
                                                     t_copy.accent_bg
                                                 } else {
@@ -2636,7 +2675,7 @@ pub fn render_speaker_merge_modal(
                                                         SpeakerMergeTarget::Unknown,
                                                     ));
                                                 let bg = if is_unk_target {
-                                                    t_copy.bg_elevated
+                                                    t_copy.bg_active
                                                 } else if is_focused {
                                                     t_copy.accent_bg
                                                 } else {
@@ -2733,7 +2772,7 @@ pub fn render_speaker_merge_modal(
                                                     let hov =
                                                         fades.get(&key).copied().unwrap_or(0.0);
                                                     let bg = if is_sel {
-                                                        t_copy.bg_elevated
+                                                        t_copy.bg_active
                                                     } else if is_focused {
                                                         t_copy.accent_bg
                                                     } else {
@@ -2872,7 +2911,7 @@ pub fn render_speaker_merge_modal(
                                                         let hov =
                                                             fades.get(&key).copied().unwrap_or(0.0);
                                                         let bg = if is_sel {
-                                                            t_copy.bg_elevated
+                                                            t_copy.bg_active
                                                         } else if is_focused {
                                                             t_copy.accent_bg
                                                         } else {
@@ -3093,195 +3132,317 @@ pub fn render_speaker_merge_modal(
                                     }),
                             )
                     })
-                    // Inline new speaker name input when "Create new speaker" is selected
-                    .when(is_new_target, |el| {
+                    // Inline new speaker name input (smooth height + gap-compensated slide)
+                    .when(is_new_target || new_inp_p > 0.005, |el| {
                         let acc = t_copy.speaker_accent(modal.new_speaker_color_idx);
                         let input_focused = focused_control.is_none()
                             || focused_control
                                 == Some(&SpeakerMergeControl::NewSpeakerNameInput);
                         let input_ring = focused_control
                             == Some(&SpeakerMergeControl::NewSpeakerNameInput);
-                        el.child(
-                            div()
-                                .w_full()
-                                .h(rem(34.))
-                                .px(rem(8.))
-                                .rounded(rem(8.))
-                                .bg(rgba(t_copy.bg_sunken))
-                                .border(px(if input_ring { 1.5 } else { 1.0 }))
-                                .border_color(rgba(if input_ring {
-                                    t_copy.accent
-                                } else {
-                                    t_copy.border_color
-                                }))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(rem(8.))
-                                .child(
-                                    div()
-                                        .w(rem(22.))
-                                        .h(rem(22.))
-                                        .rounded(rem(6.))
-                                        .bg(rgba(acc.bg))
-                                        .border_1()
-                                        .border_color(rgba(acc.border))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            svg()
-                                                .data(speaker_icon_by_name("user"))
-                                                .w(rem(13.))
-                                                .h(rem(13.))
-                                                .text_color(rgba(acc.text)),
-                                        ),
-                                )
-                                .child(render_text_field_content(
-                                    "merge-new-speaker-field",
+                        let inner_input = div()
+                            .w_full()
+                            .h(rem(34.))
+                            .flex_shrink_0()
+                            .px(rem(8.))
+                            .rounded(rem(8.))
+                            .bg(rgba(t_copy.bg_sunken))
+                            .border(px(if input_ring { 1.5 } else { 1.0 }))
+                            .border_color(rgba(if input_ring {
+                                t_copy.accent
+                            } else {
+                                t_copy.border_color
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(8.))
+                            .child(
+                                super::tinted_bevel_box(
                                     &t_copy,
-                                    &modal.new_speaker_name,
-                                    "New speaker name",
-                                    13.0,
-                                    input_focused,
-                                    caret_visible,
-                                    {
-                                        let root = root.clone();
-                                        move |x, clicks, shift, window, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                r.merge_modal_field_mouse_down(
-                                                    x, clicks, shift, window, cx,
+                                    acc.bg,
+                                    acc.border,
+                                    acc.text,
+                                    6.0,
+                                    svg()
+                                        .data(speaker_icon_by_name("user"))
+                                        .w(rem(12.5))
+                                        .h(rem(12.5))
+                                        .text_color(rgba(acc.text)),
+                                )
+                                .w(rem(22.))
+                                .h(rem(22.)),
+                            )
+                            .child(render_text_field_content(
+                                "merge-new-speaker-field",
+                                &t_copy,
+                                &modal.new_speaker_name,
+                                "New speaker name",
+                                13.0,
+                                input_focused,
+                                caret_visible,
+                                {
+                                    let root = root.clone();
+                                    move |x, clicks, shift, window, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.merge_modal_field_mouse_down(
+                                                x, clicks, shift, window, cx,
+                                            );
+                                        });
+                                    }
+                                },
+                                {
+                                    let root = root.clone();
+                                    move |x, window, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.merge_modal_field_mouse_move(
+                                                x, window, cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            ));
+                        let inner_with_gap = div()
+                            .w_full()
+                            .pt(rem(12.))
+                            .flex_shrink_0()
+                            .child(inner_input);
+                        if new_inp_p >= 0.995 {
+                            el.child(inner_with_gap)
+                        } else {
+                            let cur_h = rem(46.0 * new_inp_p);
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_h(px(0.))
+                                    .h(cur_h)
+                                    .max_h(cur_h)
+                                    .overflow_hidden()
+                                    .opacity(new_inp_p)
+                                    .flex()
+                                    .flex_col()
+                                    .justify_start()
+                                    .child(inner_with_gap),
+                            )
+                        }
+                    })
+                    // Smart Scope picker (measured-height slide + gap compensation, unconstrained when open)
+                    .when(can_expand || can_merge_everywhere || scope_open_p > 0.005, |el| {
+                        let scope_has_multi = can_expand || can_merge_everywhere;
+                        let scope_h_cell = modal.scope_measured_h.clone();
+                        let merge_opt_h_cell = modal.merge_opt_measured_h.clone();
+                        let inner_scope = div()
+                            .relative()
+                            .w_full()
+                            .pt(rem(12.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.))
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child("Scope"),
+                            )
+                            .children(scope_options.into_iter().enumerate().map(
+                                |(si, (scope_val, title, desc, count_badge))| {
+                                    let is_sel = modal.scope == scope_val;
+                                    let is_focused = focused_control
+                                        == Some(&SpeakerMergeControl::Scope(scope_val));
+                                    let key = format!("sm-scope-{si}");
+                                    let hov = fades.get(&key).copied().unwrap_or(0.0);
+                                    let bg = if is_sel {
+                                        t_copy.bg_active
+                                    } else if is_focused {
+                                        t_copy.accent_bg
+                                    } else {
+                                        lerp_rgb(t_copy.bg_canvas, t_copy.bg_hover, hov)
+                                    };
+                                    let bd = if is_focused {
+                                        t_copy.accent
+                                    } else if is_sel {
+                                        t_copy.border_strong
+                                    } else {
+                                        lerp_rgb(
+                                            t_copy.border_subtle,
+                                            t_copy.border_color,
+                                            hov,
+                                        )
+                                    };
+                                    let root_h = root.clone();
+                                    let root_c = root.clone();
+                                    let is_merge_opt =
+                                        scope_val == SpeakerMergeScope::MergeProfilesEverywhere;
+                                    let opt_measure = merge_opt_h_cell.clone();
+                                    let row_el = div()
+                                        .id(format!("sm-scope-opt-{si}"))
+                                        .relative()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px(rem(9.))
+                                        .py(rem(7.5))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(bg))
+                                        .border_1()
+                                        .border_color(rgba(bd))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(10.))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    &key,
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
                                                 );
                                             });
-                                        }
-                                    },
-                                    {
-                                        let root = root.clone();
-                                        move |x, window, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                r.merge_modal_field_mouse_move(x, window, cx);
+                                        })
+                                        .on_clickable(move |_, _, cx| {
+                                            let _ = root_c.update(cx, |r, cx| {
+                                                r.set_speaker_merge_scope(
+                                                    scope_val, cx,
+                                                );
                                             });
-                                        }
-                                    },
-                                )),
-                        )
-                    })
-                    // Smart Scope picker (readable descriptions + sans pills, no checkmarks)
-                    .when(scope_options.len() > 1, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rem(5.))
-                                .child(
-                                    div()
-                                        .font_family(FONT_UI)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_size(rem(12.))
-                                        .text_color(rgba(t_copy.text_primary))
-                                        .child("Scope"),
-                                )
-                                .children(scope_options.into_iter().enumerate().map(
-                                    |(si, (scope_val, title, desc, count_badge))| {
-                                        let is_sel = modal.scope == scope_val;
-                                        let is_focused = focused_control
-                                            == Some(&SpeakerMergeControl::Scope(scope_val));
-                                        let key = format!("sm-scope-{si}");
-                                        let hov = fades.get(&key).copied().unwrap_or(0.0);
-                                        let bg = if is_sel {
-                                            t_copy.bg_elevated
-                                        } else if is_focused {
-                                            t_copy.accent_bg
-                                        } else {
-                                            lerp_rgb(t_copy.bg_canvas, t_copy.bg_hover, hov)
-                                        };
-                                        let bd = if is_focused {
-                                            t_copy.accent
-                                        } else if is_sel {
-                                            t_copy.border_strong
-                                        } else {
-                                            lerp_rgb(
-                                                t_copy.border_subtle,
-                                                t_copy.border_color,
-                                                hov,
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(rem(2.))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(12.5))
+                                                        .text_color(rgba(
+                                                            t_copy.text_primary,
+                                                        ))
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .text_size(rem(11.5))
+                                                        .line_height(rem(15.))
+                                                        .text_color(rgba(
+                                                            t_copy.text_muted,
+                                                        ))
+                                                        .child(desc),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(rem(6.5))
+                                                .py(rem(2.))
+                                                .rounded(rem(5.))
+                                                .bg(rgba(t_copy.bg_sunken))
+                                                .flex_shrink_0()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(11.))
+                                                .text_color(rgba(
+                                                    t_copy.text_secondary,
+                                                ))
+                                                .child(count_badge),
+                                        )
+                                        .when(is_merge_opt, |d| {
+                                            d.child(
+                                                gpui::canvas(
+                                                    move |bounds, _, _| {
+                                                        let h = bounds.size.height.as_f32();
+                                                        if h > 1.0 {
+                                                            opt_measure.set(h);
+                                                        }
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
                                             )
+                                        });
+                                    let row_with_gap = div()
+                                        .w_full()
+                                        .pt(rem(5.))
+                                        .flex_shrink_0()
+                                        .child(row_el);
+                                    if is_merge_opt && scope_open_p >= 0.995 && scope_merge_p < 0.995 {
+                                        let measured_opt = merge_opt_h_cell.get();
+                                        let opt_h = if measured_opt > 10.0 {
+                                            measured_opt + 5.0
+                                        } else {
+                                            73.0
                                         };
-                                        let root_h = root.clone();
-                                        let root_c = root.clone();
+                                        let cur_h = px(opt_h * scope_merge_p);
                                         div()
-                                            .id(format!("sm-scope-opt-{si}"))
                                             .w_full()
-                                            .px(rem(9.))
-                                            .py(rem(7.5))
-                                            .rounded(rem(8.))
-                                            .bg(rgba(bg))
-                                            .border_1()
-                                            .border_color(rgba(bd))
-                                            .cursor_pointer()
+                                            .min_h(px(0.))
+                                            .h(cur_h)
+                                            .max_h(cur_h)
+                                            .overflow_hidden()
+                                            .opacity(scope_merge_p)
                                             .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(rem(10.))
-                                            .on_hover(move |hovered, _, cx| {
-                                                let _ = root_h.update(cx, |r, cx| {
-                                                    r.animate_fade(
-                                                        &key,
-                                                        if *hovered { 1.0 } else { 0.0 },
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                            .on_clickable(move |_, _, cx| {
-                                                let _ = root_c.update(cx, |r, cx| {
-                                                    r.set_speaker_merge_scope(scope_val, cx);
-                                                });
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(rem(2.))
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_UI)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_size(rem(12.5))
-                                                            .text_color(rgba(t_copy.text_primary))
-                                                            .child(title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_UI)
-                                                            .text_size(rem(11.5))
-                                                            .line_height(rem(15.))
-                                                            .text_color(rgba(t_copy.text_muted))
-                                                            .child(desc),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(rem(6.5))
-                                                    .py(rem(2.))
-                                                    .rounded(rem(5.))
-                                                    .bg(rgba(t_copy.bg_sunken))
-                                                    .flex_shrink_0()
-                                                    .font_family(FONT_UI)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_size(rem(11.))
-                                                    .text_color(rgba(t_copy.text_secondary))
-                                                    .child(count_badge),
-                                            )
-                                    },
-                                )),
-                        )
+                                            .flex_col()
+                                            .justify_start()
+                                            .child(row_with_gap)
+                                            .into_any_element()
+                                    } else {
+                                        row_with_gap.into_any_element()
+                                    }
+                                },
+                            ))
+                            .when(scope_has_multi, |d| {
+                                let measure = scope_h_cell.clone();
+                                d.child(
+                                    gpui::canvas(
+                                        move |bounds, _, _| {
+                                            let h = bounds.size.height.as_f32();
+                                            if h > 1.0 {
+                                                measure.set(h);
+                                            }
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                            });
+                        if scope_open_p >= 0.995 {
+                            el.child(inner_scope)
+                        } else {
+                            let measured = modal.scope_measured_h.get();
+                            let target_h = if measured > 10.0 {
+                                measured
+                            } else if can_merge_everywhere {
+                                235.0
+                            } else {
+                                155.0
+                            };
+                            let cur_h = px(target_h * scope_open_p);
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_h(px(0.))
+                                    .h(cur_h)
+                                    .max_h(cur_h)
+                                    .overflow_hidden()
+                                    .opacity(scope_open_p)
+                                    .flex()
+                                    .flex_col()
+                                    .justify_start()
+                                    .child(inner_scope),
+                            )
+                        }
                     })
                     // Footer buttons (identical to Create/Edit modal)
                     .child(
                         div()
-                            .mt(rem(2.))
+                            .mt(rem(14.))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -3348,7 +3509,7 @@ pub fn render_speaker_merge_modal(
                                 div()
                                     .id("sm-modal-apply-btn")
                                     .h(rem(28.))
-                                    .px(rem(14.))
+                                    .when_some(apply_btn_w, |el, w| el.w(px(w)).overflow_hidden())
                                     .rounded(rem(8.))
                                     .bg(rgba(if apply_enabled {
                                         lerp_rgb(t.accent, t.bg_elevated, apply_fade * 0.14)
@@ -3392,15 +3553,48 @@ pub fn render_speaker_merge_modal(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .font_family(FONT_UI)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(rem(12.5))
-                                    .text_color(rgba(if apply_enabled {
-                                        0xffffffff
-                                    } else {
-                                        t.text_muted
-                                    }))
-                                    .child(apply_label),
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .px(rem(14.))
+                                            .whitespace_nowrap()
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(rem(12.5))
+                                            .text_color(rgba(if apply_enabled {
+                                                0xffffffff
+                                            } else {
+                                                t.text_muted
+                                            }))
+                                            .child(apply_label)
+                                            .child(
+                                                gpui::canvas(
+                                                    {
+                                                        let root_w = root.clone();
+                                                        move |bounds, window, cx| {
+                                                            let w = bounds.size.width.as_f32();
+                                                            if w > 1.0 {
+                                                                let root_w = root_w.clone();
+                                                                window.defer(cx, move |_, cx| {
+                                                                    let _ = root_w.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.sync_speaker_merge_apply_width(
+                                                                                w, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                });
+                                                            }
+                                                        }
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            ),
+                                    ),
                             ),
                     ),
             ),
