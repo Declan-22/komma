@@ -1209,7 +1209,7 @@ pub fn render_create_modal(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(rem(12.5))
                                     .text_color(rgba(if can_submit {
-                                        t.bg_elevated
+                                        0xffffffff
                                     } else {
                                         t.text_muted
                                     }))
@@ -3396,7 +3396,7 @@ pub fn render_speaker_merge_modal(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(rem(12.5))
                                     .text_color(rgba(if apply_enabled {
-                                        t.bg_elevated
+                                        0xffffffff
                                     } else {
                                         t.text_muted
                                     }))

@@ -1960,6 +1960,12 @@ pub fn render_transcript_header_actions(
             let any_active = locked_count == 0;
             let any_hov = fades.get("tr-dz-any-hov").copied().unwrap_or(0.0);
             let count_btn_hov = fades.get("tr-dz-cnt-hov").copied().unwrap_or(0.0);
+            let cnt_open_raw = fades
+                .get("tr-dz-cnt-open")
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let cnt_open_eased = cnt_open_raw * cnt_open_raw * (3.0 - 2.0 * cnt_open_raw);
             let count_dec_hov = fades.get("tr-dz-dec-hov").copied().unwrap_or(0.0);
             let count_inc_hov = fades.get("tr-dz-inc-hov").copied().unwrap_or(0.0);
             let count_draft_owned = diarize_count_draft.to_string();
@@ -2232,6 +2238,7 @@ pub fn render_transcript_header_actions(
                                                                 .child(
                                                                     div()
                                                                         .id("tr-dz-count-btn")
+                                                                        .relative()
                                                                         .h(rem(18.))
                                                                         .min_w(rem(20.))
                                                                         .px(rem(5.))
@@ -2281,6 +2288,17 @@ pub fn render_transcript_header_actions(
                                                                                             if *hovered { 1.0 } else { 0.0 },
                                                                                             cx,
                                                                                         );
+                                                                                        if *hovered {
+                                                                                            r.set_toolbar_tooltip_hover(
+                                                                                                Some("tr-dz-count-btn".to_string()),
+                                                                                                cx,
+                                                                                            );
+                                                                                        } else {
+                                                                                            r.clear_toolbar_tooltip_hover(
+                                                                                                "tr-dz-count-btn",
+                                                                                                cx,
+                                                                                            );
+                                                                                        }
                                                                                     },
                                                                                 );
                                                                             }
@@ -2291,12 +2309,24 @@ pub fn render_transcript_header_actions(
                                                                                 let _ = root.update(
                                                                                     cx,
                                                                                     |r, cx| {
+                                                                                        r.dismiss_toolbar_tooltip(
+                                                                                            "tr-dz-count-btn",
+                                                                                            cx,
+                                                                                        );
                                                                                         r.toggle_diarize_count_editor(cx);
                                                                                     },
                                                                                 );
                                                                             }
                                                                         })
-                                                                        .child(cnt_label),
+                                                                        .child(cnt_label)
+                                                                        .when(show_tt("tr-dz-count-btn"), |el| {
+                                                                            el.child(render_anchored_tooltip(
+                                                                                "Expected speakers",
+                                                                                None,
+                                                                                tooltip_progress,
+                                                                                &t_copy,
+                                                                            ))
+                                                                        }),
                                                                 )
                                                                 .child(
                                                                     svg()
@@ -2311,13 +2341,27 @@ pub fn render_transcript_header_actions(
                                                         )
                                                     }),
                                             )
-                                            // Inline speaker count input & stepper (when opened from Any speaker)
-                                            .when(any_active && diarize_count_editor_open, |menu| {
-                                                let is_empty_draft = count_draft_owned.is_empty();
-                                                menu.child(
-                                                    div()
-                                                        .id("tr-dz-count-row")
-                                                        .h(rem(28.))
+                                            // Inline speaker count input & stepper (smooth slide-down drawer)
+                                            .when(
+                                                any_active
+                                                    && (diarize_count_editor_open
+                                                        || cnt_open_eased > 0.01),
+                                                |menu| {
+                                                    let is_empty_draft =
+                                                        count_draft_owned.is_empty();
+                                                    menu.child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(rem(28.0 * cnt_open_eased))
+                                                            .overflow_hidden()
+                                                            .opacity(cnt_open_eased)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_end()
+                                                            .child(
+                                                                div()
+                                                                    .id("tr-dz-count-row")
+                                                                    .h(rem(28.))
                                                         .pl(rem(7.))
                                                         .pr(rem(6.))
                                                         .rounded(rem(7.))
@@ -2404,7 +2448,7 @@ pub fn render_transcript_header_actions(
                                                                         .h(rem(20.))
                                                                         .px(rem(4.))
                                                                         .rounded(rem(5.))
-                                                                        .bg(rgba(t_copy.bg_elevated))
+                                                                        .bg(rgba(t_copy.bg_canvas))
                                                                         .border_1()
                                                                         .border_color(rgba(
                                                                             t_copy.border_color,
@@ -2445,21 +2489,29 @@ pub fn render_transcript_header_actions(
                                                                         } else {
                                                                             count_draft_owned.clone()
                                                                         })
-                                                                        .when(
-                                                                            diarize_count_caret_visible
-                                                                                && !is_empty_draft,
-                                                                            |inp| {
-                                                                                inp.child(
-                                                                                    div()
-                                                                                        .w(px(1.))
-                                                                                        .h(rem(11.))
-                                                                                        .ml(px(1.))
-                                                                                        .bg(rgba(
-                                                                                            t_copy.text_primary,
-                                                                                        )),
-                                                                                )
-                                                                            },
-                                                                        ),
+                                                                        .when(!is_empty_draft, |inp| {
+                                                                            inp.child(
+                                                                                div()
+                                                                                    .relative()
+                                                                                    .w(px(0.))
+                                                                                    .h(rem(11.))
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .absolute()
+                                                                                            .left(px(1.))
+                                                                                            .top_0()
+                                                                                            .w(px(1.))
+                                                                                            .h(rem(11.))
+                                                                                            .bg(rgba(
+                                                                                                if diarize_count_caret_visible {
+                                                                                                    t_copy.text_primary
+                                                                                                } else {
+                                                                                                    0x00000000
+                                                                                                },
+                                                                                            )),
+                                                                                    ),
+                                                                            )
+                                                                        }),
                                                                 )
                                                                 // Increment (+)
                                                                 .child(
@@ -2516,6 +2568,7 @@ pub fn render_transcript_header_actions(
                                                                         })
                                                                         .child("+"),
                                                                 ),
+                                                        ),
                                                         ),
                                                 )
                                             })

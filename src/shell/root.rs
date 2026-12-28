@@ -68,7 +68,9 @@ use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
 use super::smooth_scroll::{SmoothScrollController, SmoothScrollId, smooth_scroll_wrapper};
-use super::speakers_page::{SpeakerEnrollUi, render_speakers_page};
+use super::speakers_page::{
+    SpeakerEnrollUi, render_speaker_detail_page, render_speakers_page,
+};
 use super::text_field::TextFieldState;
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
@@ -778,6 +780,17 @@ pub struct RootView {
     enhance_steps: Vec<EnhanceStep>,
     enhance_context_summary: String,
     enhance_backend_label: Option<String>,
+    speaker_brief_session: Option<EnhanceSession>,
+    speaker_brief_stream: String,
+    speaker_brief_status: Option<String>,
+    speaker_brief_steps: Vec<EnhanceStep>,
+    speaker_brief_started_at: Instant,
+    speaker_brief_banner_exit: Option<EnhanceBannerExit>,
+    speaker_brief_context_summary: String,
+    speaker_brief_backend_label: Option<String>,
+    speaker_brief_bullet_times: Vec<Instant>,
+    speaker_briefs_cache: HashMap<i64, (String, i64)>,
+    speaker_meetings_cache: HashMap<i64, HashSet<i64>>,
     enhance_start_gen: u64,
     enhance_start_pending: bool,
     hovered_enhanced_bullet: Option<usize>,
@@ -1160,6 +1173,17 @@ impl RootView {
             enhance_steps: Vec::new(),
             enhance_context_summary: String::new(),
             enhance_backend_label: None,
+            speaker_brief_session: None,
+            speaker_brief_stream: String::new(),
+            speaker_brief_status: None,
+            speaker_brief_steps: Vec::new(),
+            speaker_brief_started_at: Instant::now(),
+            speaker_brief_banner_exit: None,
+            speaker_brief_context_summary: String::new(),
+            speaker_brief_backend_label: None,
+            speaker_brief_bullet_times: Vec::new(),
+            speaker_briefs_cache: HashMap::new(),
+            speaker_meetings_cache: HashMap::new(),
             enhance_start_gen: 0,
             enhance_start_pending: false,
             hovered_enhanced_bullet: None,
@@ -4121,6 +4145,7 @@ impl RootView {
                 self.cleanup_untouched_meeting(pmid);
             }
         }
+        self.clear_page_hover_fades();
         match target {
             TabTarget::Meeting(mid) => {
                 self.active_page = None;
@@ -4150,9 +4175,18 @@ impl RootView {
                 self.animate_center_tab(mid, cx);
             }
             page => {
+                self.clear_page_hover_fades();
                 self.active_page = Some(page);
                 if page == TabTarget::Models {
                     self.refresh_model_readiness(cx);
+                } else if let TabTarget::Speaker(sp_id) = page {
+                    let mids = self.store.speaker_meeting_ids(sp_id);
+                    self.speaker_meetings_cache.insert(sp_id, mids);
+                    if !self.speaker_briefs_cache.contains_key(&sp_id) {
+                        if let Some(brief) = self.store.get_speaker_brief(sp_id) {
+                            self.speaker_briefs_cache.insert(sp_id, brief);
+                        }
+                    }
                 }
             }
         }
@@ -5019,25 +5053,423 @@ impl RootView {
         cx.notify();
     }
 
+    fn clear_page_hover_fades(&mut self) {
+        for prefix in [
+            "sp-row-hov-",
+            "sp-clips-hov-",
+            "sp-edit-hov-",
+            "sp-del-hov-",
+            "sp-detail-",
+            "sp-note-row-",
+            "sp-pop-",
+            "col-icon-badge-hov",
+            "col-desc-btn",
+            "speakers-add-btn",
+            "speakers-dl-btn",
+            "row-hov-",
+            "row-del-",
+        ] {
+            self.clear_fades_with_prefix(prefix);
+        }
+    }
+
+    pub fn open_speaker_page(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        if self.open_speaker_clips_id.is_some() {
+            self.open_speaker_clips_id = None;
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+            self.animate_fade("sp-clips-pop", 0.0, cx);
+        }
+        self.clear_page_hover_fades();
+        self.speaker_brief_status = None;
+        self.speaker_brief_bullet_times.clear();
+        self.page_scroll.set_offset(point(px(0.), px(0.)));
+        self.open_or_focus(TabTarget::Speaker(speaker_id), cx);
+    }
+
+    fn begin_speaker_brief_banner_exit(
+        &mut self,
+        speaker_id: i64,
+        mut steps: Vec<EnhanceStep>,
+        frozen_elapsed_secs: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reduced_motion_enabled() || steps.is_empty() {
+            self.speaker_brief_banner_exit = None;
+            cx.notify();
+            return;
+        }
+        for s in &mut steps {
+            s.active = false;
+        }
+        let started_at = Instant::now();
+        self.speaker_brief_banner_exit = Some(EnhanceBannerExit {
+            meeting_id: speaker_id,
+            steps,
+            frozen_elapsed_secs,
+            started_at,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(exit) = root.speaker_brief_banner_exit.as_ref() else {
+                            return false;
+                        };
+                        if exit.started_at != started_at {
+                            return false;
+                        }
+                        if exit.started_at.elapsed().as_secs_f32() >= ENHANCE_BANNER_EXIT_TOTAL_SECS
+                        {
+                            root.speaker_brief_banner_exit = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn push_or_update_speaker_brief_step(
+        &mut self,
+        kind: EnhanceStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let label = label.into();
+        if let Some(existing) = self.speaker_brief_steps.iter_mut().find(|s| s.kind == kind) {
+            existing.label = label;
+            if detail.is_some() {
+                existing.detail = detail;
+            }
+            existing.active = true;
+            return;
+        }
+        for prev in &mut self.speaker_brief_steps {
+            if prev.active {
+                prev.active = false;
+                match prev.kind {
+                    EnhanceStepKind::LoadModel => {
+                        prev.label = "Loaded local model".to_string();
+                        if prev.detail.is_none() {
+                            prev.detail = self.speaker_brief_backend_label.clone();
+                        }
+                    }
+                    EnhanceStepKind::ReadContext => {
+                        prev.label = "Read recent conversations".to_string();
+                        if !self.speaker_brief_context_summary.is_empty() {
+                            prev.detail = Some(self.speaker_brief_context_summary.clone());
+                        }
+                    }
+                    EnhanceStepKind::Draft => {
+                        prev.label = "Drafted catch-up".to_string();
+                    }
+                    EnhanceStepKind::WriteNotes => {
+                        prev.label = "Wrote catch-up".to_string();
+                    }
+                    EnhanceStepKind::GroundCitations => {}
+                }
+            }
+        }
+        self.speaker_brief_steps.push(EnhanceStep {
+            kind,
+            label,
+            detail,
+            active: true,
+            appeared_at: Instant::now(),
+        });
+    }
+
+    fn apply_speaker_brief_status_to_steps(&mut self, msg: &str) {
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(backend) = trimmed.strip_prefix("Loaded model · ") {
+            let nice = if backend.eq_ignore_ascii_case("GPU") {
+                if cfg!(target_os = "macos") {
+                    "Metal GPU"
+                } else {
+                    "Vulkan GPU"
+                }
+            } else {
+                backend
+            };
+            self.speaker_brief_backend_label = Some(nice.to_string());
+            if let Some(s) = self
+                .speaker_brief_steps
+                .iter_mut()
+                .find(|s| s.kind == EnhanceStepKind::LoadModel)
+            {
+                s.detail = Some(nice.to_string());
+            }
+        } else if trimmed.starts_with("Loading model on CPU") {
+            self.speaker_brief_backend_label = Some("CPU".to_string());
+            self.push_or_update_speaker_brief_step(
+                EnhanceStepKind::LoadModel,
+                "Loading local model",
+                Some("CPU fallback".to_string()),
+            );
+        } else if trimmed.starts_with("Loading local model") {
+            self.push_or_update_speaker_brief_step(
+                EnhanceStepKind::LoadModel,
+                "Loading local model",
+                None,
+            );
+        } else if trimmed.starts_with("Preparing notes") {
+            let detail = (!self.speaker_brief_context_summary.is_empty())
+                .then(|| self.speaker_brief_context_summary.clone());
+            self.push_or_update_speaker_brief_step(
+                EnhanceStepKind::ReadContext,
+                "Reading recent conversations",
+                detail,
+            );
+        } else if let Some(pct) = trimmed.strip_prefix("Reading transcript · ") {
+            let detail = if !self.speaker_brief_context_summary.is_empty() {
+                Some(format!("{} · {pct}", self.speaker_brief_context_summary))
+            } else {
+                Some(pct.to_string())
+            };
+            self.push_or_update_speaker_brief_step(
+                EnhanceStepKind::ReadContext,
+                "Reading recent conversations",
+                detail,
+            );
+        } else if trimmed.starts_with("Drafting enhanced notes") {
+            self.push_or_update_speaker_brief_step(
+                EnhanceStepKind::Draft,
+                "Drafting catch-up",
+                None,
+            );
+        } else if trimmed.starts_with("Writing enhanced notes") {
+            self.push_or_update_speaker_brief_step(
+                EnhanceStepKind::WriteNotes,
+                "Writing catch-up",
+                None,
+            );
+        }
+    }
+
+    pub fn cancel_speaker_brief(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.speaker_brief_session.take() {
+            let sp_id = session.meeting_id;
+            let frozen_steps = std::mem::take(&mut self.speaker_brief_steps);
+            let frozen_secs = self.speaker_brief_started_at.elapsed().as_secs_f32();
+            session.stop();
+            self.speaker_brief_stream.clear();
+            self.speaker_brief_status = None;
+            self.begin_speaker_brief_banner_exit(sp_id, frozen_steps, frozen_secs, cx);
+        }
+    }
+
+    pub fn refresh_speaker_brief(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id).cloned() else {
+            return;
+        };
+        if let Some(prev) = self.speaker_brief_session.take() {
+            prev.stop();
+        }
+        let llm_id = self.selected_llm.clone();
+        let Some(gguf_path) = models::llm_gguf_path(&llm_id)
+            .filter(|_| models::is_model_downloaded(&llm_id))
+        else {
+            self.speaker_brief_status = Some(
+                "Download an Enhanced Notes model in Local Models to generate catch-up briefs."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let recent_context = self
+            .store
+            .recent_speaker_transcript_context(speaker_id, 6);
+        let mention_needle = format!("@{}", sp.name.to_ascii_lowercase());
+        let mut mentioned_notes: Vec<(String, i64, String)> = self
+            .meetings
+            .iter()
+            .filter(|m| {
+                m.raw_notes.to_ascii_lowercase().contains(&mention_needle)
+                    || m.enhanced_notes
+                        .to_ascii_lowercase()
+                        .contains(&mention_needle)
+            })
+            .map(|m| {
+                let body = if !m.enhanced_notes.trim().is_empty() {
+                    m.enhanced_notes.clone()
+                } else {
+                    m.raw_notes.clone()
+                };
+                let snippet: String = body.chars().take(1200).collect();
+                (m.title.clone(), m.created_at, snippet)
+            })
+            .collect();
+        mentioned_notes.sort_by(|a, b| b.1.cmp(&a.1));
+        mentioned_notes.truncate(4);
+
+        if recent_context.is_empty() && mentioned_notes.is_empty() {
+            self.speaker_brief_status = Some(format!(
+                "No transcripts or mentions for {} yet.",
+                sp.name
+            ));
+            cx.notify();
+            return;
+        }
+
+        let total_lines: usize = recent_context.iter().map(|(_, _, l)| l.len()).sum();
+        let total_sources = recent_context.len().max(mentioned_notes.len());
+        self.speaker_brief_context_summary = if total_lines > 0 {
+            format!(
+                "{total_lines} lines across {} {}",
+                recent_context.len(),
+                if recent_context.len() == 1 {
+                    "note"
+                } else {
+                    "notes"
+                }
+            )
+        } else {
+            format!(
+                "{total_sources} {}",
+                if total_sources == 1 { "note" } else { "notes" }
+            )
+        };
+        self.speaker_brief_backend_label = None;
+        self.speaker_brief_banner_exit = None;
+        self.speaker_brief_bullet_times.clear();
+        self.speaker_brief_stream.clear();
+        self.speaker_brief_status = Some("Loading local model…".to_string());
+        self.speaker_brief_started_at = Instant::now();
+        self.speaker_brief_steps = vec![EnhanceStep {
+            kind: EnhanceStepKind::LoadModel,
+            label: "Loading local model".to_string(),
+            detail: None,
+            active: true,
+            appeared_at: Instant::now(),
+        }];
+        self.speaker_brief_session = Some(EnhanceSession::start_speaker_brief(
+            speaker_id,
+            gguf_path,
+            sp.name.clone(),
+            recent_context,
+            mentioned_notes,
+        ));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(session) = root.speaker_brief_session.as_ref() else {
+                            return false;
+                        };
+                        if session.meeting_id != speaker_id {
+                            return false;
+                        }
+                        let events = session.drain_events();
+                        let mut finished = false;
+                        for ev in events {
+                            match ev {
+                                EnhanceEvent::Status(msg) => {
+                                    root.apply_speaker_brief_status_to_steps(&msg);
+                                    root.speaker_brief_status =
+                                        if msg.is_empty() { None } else { Some(msg) };
+                                }
+                                EnhanceEvent::Token(tok) => {
+                                    root.speaker_brief_stream.push_str(&tok);
+                                    let bullet_cnt = root
+                                        .speaker_brief_stream
+                                        .lines()
+                                        .filter(|l| {
+                                            let tr = l.trim();
+                                            !tr.is_empty() && !tr.starts_with('#')
+                                        })
+                                        .count()
+                                        .min(3);
+                                    while root.speaker_brief_bullet_times.len() < bullet_cnt {
+                                        root.speaker_brief_bullet_times.push(Instant::now());
+                                    }
+                                }
+                                EnhanceEvent::Finished(final_text) => {
+                                    root.speaker_brief_status = None;
+                                    let frozen_secs =
+                                        root.speaker_brief_started_at.elapsed().as_secs_f32();
+                                    let mut frozen_steps =
+                                        std::mem::take(&mut root.speaker_brief_steps);
+                                    for s in &mut frozen_steps {
+                                        s.active = false;
+                                        if s.kind == EnhanceStepKind::WriteNotes {
+                                            s.label = "Wrote catch-up".to_string();
+                                        }
+                                    }
+                                    if !final_text.trim().is_empty() {
+                                        let now_ts = chrono::Local::now().timestamp();
+                                        root.store.set_speaker_brief(
+                                            speaker_id,
+                                            &final_text,
+                                            now_ts,
+                                        );
+                                        root.speaker_briefs_cache
+                                            .insert(speaker_id, (final_text, now_ts));
+                                    }
+                                    root.speaker_brief_stream.clear();
+                                    root.begin_speaker_brief_banner_exit(
+                                        speaker_id,
+                                        frozen_steps,
+                                        frozen_secs,
+                                        cx,
+                                    );
+                                    finished = true;
+                                }
+                                EnhanceEvent::Error(err) => {
+                                    root.speaker_brief_steps.clear();
+                                    root.speaker_brief_status = Some(err);
+                                    root.speaker_brief_stream.clear();
+                                    finished = true;
+                                }
+                            }
+                        }
+                        if finished {
+                            root.speaker_brief_session = None;
+                        }
+                        if root.active_page == Some(TabTarget::Speaker(speaker_id)) || finished {
+                            cx.notify();
+                        }
+                        !finished
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn open_speaker_from_chip(&mut self, name: &str, cx: &mut Context<Self>) {
         let matched_id = self
             .speakers
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(name))
             .map(|s| s.id);
-        self.open_or_focus(TabTarget::Speakers, cx);
         if let Some(sp_id) = matched_id {
-            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
-            if self.last_speaker_clips_id != Some(sp_id) {
-                self.speaker_clips_scroll.set_offset(point(px(0.), px(0.)));
-            }
-            self.open_speaker_clips_id = Some(sp_id);
-            self.last_speaker_clips_id = Some(sp_id);
-            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
-            self.fades.insert("sp-clips-pop".to_string(), 0.0);
-            self.animate_fade("sp-clips-pop", 1.0, cx);
-            self.refresh_speaker_clips(sp_id, true, cx);
-            cx.notify();
+            self.open_speaker_page(sp_id, cx);
+        } else {
+            self.open_or_focus(TabTarget::Speakers, cx);
         }
     }
 
@@ -7611,6 +8043,8 @@ impl RootView {
     pub fn toggle_diarize_count_editor(&mut self, cx: &mut Context<Self>) {
         let opening = !self.diarize_count_editor_open;
         self.diarize_count_editor_open = opening;
+        self.fades.entry("tr-dz-cnt-open".to_string()).or_insert(0.0);
+        self.animate_fade("tr-dz-cnt-open", if opening { 1.0 } else { 0.0 }, cx);
         if opening {
             let cur = self
                 .active_meeting_id
@@ -7627,6 +8061,7 @@ impl RootView {
 
     pub fn focus_diarize_count_input(&mut self, cx: &mut Context<Self>) {
         self.diarize_count_editor_open = true;
+        self.animate_fade("tr-dz-cnt-open", 1.0, cx);
         self.focus_target = FocusTarget::DiarizeCount;
         self.reset_caret_blink();
         cx.notify();
@@ -9274,6 +9709,18 @@ impl RootView {
         if self.last_speaker_clips_id == Some(speaker_id) {
             self.last_speaker_clips_id = None;
         }
+        if self
+            .speaker_brief_session
+            .as_ref()
+            .is_some_and(|s| s.meeting_id == speaker_id)
+        {
+            self.cancel_speaker_brief(cx);
+        }
+        self.speaker_briefs_cache.remove(&speaker_id);
+        self.speaker_meetings_cache.remove(&speaker_id);
+        if self.active_page == Some(TabTarget::Speaker(speaker_id)) {
+            self.active_page = Some(TabTarget::Speakers);
+        }
         self.speaker_clips_cache.remove(&speaker_id);
         let next_gen = self
             .speaker_clips_gen
@@ -9313,10 +9760,12 @@ impl RootView {
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
             self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+            self.clear_fades_with_prefix("sp-pop-");
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         } else {
             self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+            self.clear_fades_with_prefix("sp-pop-");
             if self.last_speaker_clips_id != Some(speaker_id) {
                 self.speaker_clips_scroll.set_offset(point(px(0.), px(0.)));
             }
@@ -9334,6 +9783,7 @@ impl RootView {
         if self.open_speaker_clips_id.is_some() {
             self.open_speaker_clips_id = None;
             self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+            self.clear_fades_with_prefix("sp-pop-");
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
             cx.notify();
@@ -14572,6 +15022,80 @@ impl Render for RootView {
                 &self.speaker_clips_cache,
                 &self.fades,
             ),
+            Some(TabTarget::Speaker(sp_id)) => {
+                if let Some(sp) = self.speakers.iter().find(|s| s.id == sp_id) {
+                    let spoken_ids = self.speaker_meetings_cache.get(&sp_id);
+                    let mention_needle = format!("@{}", sp.name.to_ascii_lowercase());
+                    let involved: Vec<&MeetingRecord> = self
+                        .meetings
+                        .iter()
+                        .filter(|m| {
+                            spoken_ids.is_some_and(|set| set.contains(&m.id))
+                                || m.restricted_speaker_ids.contains(&sp_id)
+                                || m.raw_notes.to_ascii_lowercase().contains(&mention_needle)
+                                || m.enhanced_notes
+                                    .to_ascii_lowercase()
+                                    .contains(&mention_needle)
+                        })
+                        .collect();
+                    let is_gen = self
+                        .speaker_brief_session
+                        .as_ref()
+                        .is_some_and(|s| s.meeting_id == sp_id);
+                    let cached = self
+                        .speaker_briefs_cache
+                        .get(&sp_id)
+                        .map(|(txt, ts)| (txt.as_str(), *ts));
+                    let banner_exit = self
+                        .speaker_brief_banner_exit
+                        .as_ref()
+                        .filter(|e| e.meeting_id == sp_id)
+                        .map(|e| {
+                            (
+                                e.steps.as_slice(),
+                                e.frozen_elapsed_secs,
+                                e.started_at.elapsed().as_secs_f32(),
+                            )
+                        });
+                    render_speaker_detail_page(
+                        &t,
+                        root.clone(),
+                        &self.page_scroll,
+                        sp,
+                        &involved,
+                        cached,
+                        is_gen,
+                        self.speaker_brief_started_at.elapsed().as_secs_f32(),
+                        &self.speaker_brief_steps,
+                        banner_exit,
+                        &self.speaker_brief_bullet_times,
+                        &self.speaker_brief_stream,
+                        self.speaker_brief_status.as_deref(),
+                        &self.fades,
+                        self.reduced_motion_enabled(),
+                    )
+                } else {
+                    render_speakers_page(
+                        &t,
+                        root.clone(),
+                        &self.page_scroll,
+                        &self.speaker_clips_scroll,
+                        &self.speakers,
+                        self.open_speaker_clips_id.or(self.last_speaker_clips_id),
+                        self.fade("sp-clips-pop"),
+                        self.sample_player
+                            .as_ref()
+                            .filter(|p| !p.is_finished())
+                            .map(|p| (p.playing_path.as_path(), p.progress())),
+                        self.enroll_ui.as_ref(),
+                        self.enroll_status.as_deref(),
+                        self.model_download_snapshot.as_ref(),
+                        &self.model_readiness,
+                        &self.speaker_clips_cache,
+                        &self.fades,
+                    )
+                }
+            }
             Some(TabTarget::Space(sid)) => {
                 if let Some(sp) = self.spaces.iter().find(|s| s.id == sid) {
                     let folder_count = self.folders.iter().filter(|f| f.space_id == sid).count();

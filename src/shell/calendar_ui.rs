@@ -1425,7 +1425,7 @@ fn render_day_timeline(
                 div()
                     .w_full()
                     .h_full()
-                    .rounded(rem(6.5))
+                    .rounded(rem(7.0))
                     .border_1()
                     .border_color(rgba(inner_rim))
                     .bg(gpui::linear_gradient(

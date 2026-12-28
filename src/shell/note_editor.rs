@@ -1893,7 +1893,7 @@ pub fn render_block_editor(
                                                     .w(rem(9.5))
                                                     .h(rem(9.5))
                                                     .opacity(check_k)
-                                                    .text_color(rgba(t_copy.bg_elevated)),
+                                                    .text_color(rgba(0xffffffff)),
                                             )
                                         }),
                                 ),
@@ -2001,7 +2001,7 @@ pub fn render_block_editor(
                                                     .w(rem(9.5))
                                                     .h(rem(9.5))
                                                     .opacity(check_k)
-                                                    .text_color(rgba(t_copy.bg_elevated)),
+                                                    .text_color(rgba(0xffffffff)),
                                             )
                                         }),
                                 ),
@@ -3430,7 +3430,7 @@ pub const ENHANCE_BANNER_SLIDE_SECS: f32 = 0.26;
 pub const ENHANCE_BANNER_EXIT_TOTAL_SECS: f32 =
     ENHANCE_BANNER_FADE_SECS + ENHANCE_BANNER_SLIDE_SECS;
 
-fn render_enhance_timeline(
+pub(crate) fn render_enhance_timeline(
     t: &Theme,
     steps: &[EnhanceStep],
     display_secs: f32,
@@ -4033,7 +4033,7 @@ pub fn render_enhanced_view(
                                                             .data(TODO_CHECK_SVG)
                                                             .w(rem(9.5))
                                                             .h(rem(9.5))
-                                                            .text_color(rgba(t_copy.bg_elevated)),
+                                                            .text_color(rgba(0xffffffff)),
                                                     )
                                                 }),
                                         ),
@@ -4141,7 +4141,7 @@ pub fn render_enhanced_view(
                                                             .data(TODO_CHECK_SVG)
                                                             .w(rem(9.5))
                                                             .h(rem(9.5))
-                                                            .text_color(rgba(t_copy.bg_elevated)),
+                                                            .text_color(rgba(0xffffffff)),
                                                     )
                                                 }),
                                         ),

@@ -109,7 +109,8 @@ pub fn render_sidebar(
                     "Speakers",
                     ICON_SPEAKERS,
                     t.text_secondary,
-                    active_target == Some(TabTarget::Speakers),
+                    active_target == Some(TabTarget::Speakers)
+                        || matches!(active_target, Some(TabTarget::Speaker(_))),
                     fades.get("sb-nav-speakers").copied().unwrap_or(0.0),
                     t,
                     root.clone(),
@@ -404,7 +405,82 @@ pub fn render_sidebar(
                                         .group_hover(format!("space-grp-{space_id}"), |s| {
                                             s.opacity(1.0)
                                         })
-                                        // `...` options button to the left of `+`
+                                        // `+` create folder button on the left
+                                        .child(
+                                            div()
+                                                .id(format!("add-folder-in-{space_id}"))
+                                                .relative()
+                                                .w(rem(18.))
+                                                .h(rem(18.))
+                                                .rounded(rem(5.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .bg(rgba(with_alpha(
+                                                    t_copy.bg_active_hover,
+                                                    add_f_fade,
+                                                )))
+                                                .on_hover({
+                                                    let root = root.clone();
+                                                    let add_f_key = add_f_key.clone();
+                                                    move |hovered, _, cx| {
+                                                        let _ = root.update(cx, |r, cx| {
+                                                            r.animate_fade(
+                                                                &add_f_key,
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                cx,
+                                                            );
+                                                            if *hovered {
+                                                                r.set_toolbar_tooltip_hover(
+                                                                    Some(add_f_key.clone()),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                r.clear_toolbar_tooltip_hover(
+                                                                    &add_f_key, cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                                .on_clickable({
+                                                    let root = root.clone();
+                                                    let add_f_key = add_f_key.clone();
+                                                    move |_, _, cx| {
+                                                        let _ = root.update(cx, |r, cx| {
+                                                            r.dismiss_toolbar_tooltip(
+                                                                &add_f_key, cx,
+                                                            );
+                                                            r.open_create_folder_modal(space_id, cx);
+                                                        });
+                                                    }
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .data(ICON_PLUS)
+                                                        .w(rem(12.))
+                                                        .h(rem(12.))
+                                                        .text_color(rgba(lerp_rgb(
+                                                            t_copy.text_secondary,
+                                                            t_copy.text_primary,
+                                                            add_f_fade,
+                                                        ))),
+                                                )
+                                                .when(
+                                                    tooltip_display == Some(add_f_key.as_str())
+                                                        && tooltip_progress > 0.005,
+                                                    |el| {
+                                                        el.child(render_anchored_tooltip(
+                                                            "Create Folder",
+                                                            None,
+                                                            tooltip_progress,
+                                                            &t_copy,
+                                                        ))
+                                                    },
+                                                ),
+                                        )
+                                        // `...` space options button on the right
                                         .child(
                                             div()
                                                 .id(format!("more-space-{space_id}"))
@@ -478,81 +554,6 @@ pub fn render_sidebar(
                                                     |el| {
                                                         el.child(render_anchored_tooltip(
                                                             "Space Options",
-                                                            None,
-                                                            tooltip_progress,
-                                                            &t_copy,
-                                                        ))
-                                                    },
-                                                ),
-                                        )
-                                        // `+` create folder button
-                                        .child(
-                                            div()
-                                                .id(format!("add-folder-in-{space_id}"))
-                                                .relative()
-                                                .w(rem(18.))
-                                                .h(rem(18.))
-                                                .rounded(rem(5.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .bg(rgba(with_alpha(
-                                                    t_copy.bg_active_hover,
-                                                    add_f_fade,
-                                                )))
-                                                .on_hover({
-                                                    let root = root.clone();
-                                                    let add_f_key = add_f_key.clone();
-                                                    move |hovered, _, cx| {
-                                                        let _ = root.update(cx, |r, cx| {
-                                                            r.animate_fade(
-                                                                &add_f_key,
-                                                                if *hovered { 1.0 } else { 0.0 },
-                                                                cx,
-                                                            );
-                                                            if *hovered {
-                                                                r.set_toolbar_tooltip_hover(
-                                                                    Some(add_f_key.clone()),
-                                                                    cx,
-                                                                );
-                                                            } else {
-                                                                r.clear_toolbar_tooltip_hover(
-                                                                    &add_f_key, cx,
-                                                                );
-                                                            }
-                                                        });
-                                                    }
-                                                })
-                                                .on_clickable({
-                                                    let root = root.clone();
-                                                    let add_f_key = add_f_key.clone();
-                                                    move |_, _, cx| {
-                                                        let _ = root.update(cx, |r, cx| {
-                                                            r.dismiss_toolbar_tooltip(
-                                                                &add_f_key, cx,
-                                                            );
-                                                            r.open_create_folder_modal(space_id, cx);
-                                                        });
-                                                    }
-                                                })
-                                                .child(
-                                                    svg()
-                                                        .data(ICON_PLUS)
-                                                        .w(rem(12.))
-                                                        .h(rem(12.))
-                                                        .text_color(rgba(lerp_rgb(
-                                                            t_copy.text_secondary,
-                                                            t_copy.text_primary,
-                                                            add_f_fade,
-                                                        ))),
-                                                )
-                                                .when(
-                                                    tooltip_display == Some(add_f_key.as_str())
-                                                        && tooltip_progress > 0.005,
-                                                    |el| {
-                                                        el.child(render_anchored_tooltip(
-                                                            "Create Folder",
                                                             None,
                                                             tooltip_progress,
                                                             &t_copy,

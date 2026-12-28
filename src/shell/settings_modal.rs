@@ -2170,7 +2170,7 @@ fn render_dictionary_tab(
                                         .w(rem(13.5))
                                         .h(rem(13.5))
                                         .text_color(rgba(if can_add {
-                                            t.bg_elevated
+                                            0xffffffff
                                         } else {
                                             t.text_muted
                                         })),
@@ -4703,7 +4703,7 @@ fn render_voice_typing_replacements(
                                 .w(rem(13.5))
                                 .h(rem(13.5))
                                 .text_color(rgba(if can_add {
-                                    t.bg_elevated
+                                    0xffffffff
                                 } else {
                                     t.text_muted
                                 })),

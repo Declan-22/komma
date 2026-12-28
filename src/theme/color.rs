@@ -214,13 +214,13 @@ pub const LIGHT: Palette = {
                 text: 0x826E44ff,
                 text_muted: 0xC28E15ff,
             },
-            // 5: Dusty Rose
+            // 5: Crimson Red
             SpeakerAccent {
-                name: "Dusty Rose",
-                bg: 0xF0DFE6ff,
-                border: 0xDABBC8ff,
-                text: 0x855668ff,
-                text_muted: 0xBD4B76ff,
+                name: "Crimson Red",
+                bg: 0xF7DCE0ff,
+                border: 0xE6A8B0ff,
+                text: 0x9C2B36ff,
+                text_muted: 0xCC3342ff,
             },
             // 6: Eucalyptus
             SpeakerAccent {
@@ -410,13 +410,13 @@ pub const DARK: Palette = {
                 text: 0xD9CEB0ff,
                 text_muted: 0xC28E15ff,
             },
-            // 5: Dusty Rose
+            // 5: Crimson Red
             SpeakerAccent {
-                name: "Dusty Rose",
-                bg: 0x422833ff,
-                border: 0x633F4Dff,
-                text: 0xDBC0CAff,
-                text_muted: 0xBD4B76ff,
+                name: "Crimson Red",
+                bg: 0x451D22ff,
+                border: 0x7A2F38ff,
+                text: 0xF5B8C0ff,
+                text_muted: 0xE04F5Fff,
             },
             // 6: Eucalyptus
             SpeakerAccent {

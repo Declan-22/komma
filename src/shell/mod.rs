@@ -229,7 +229,7 @@ pub fn tinted_bevel_box_with_border(
     inner: impl IntoElement,
 ) -> gpui::Div {
     let (outer_border, inner_rim, grad_top, grad_bottom) = tinted_bevel_colors(t, bg, border, fg);
-    let inner_r = (outer_radius_rem - border_px).max(2.0);
+    let inner_r = (outer_radius_rem - border_px * 0.5).max(2.0);
     div()
         .rounded(rem(outer_radius_rem))
         .border(px(border_px))
@@ -266,7 +266,7 @@ pub fn tinted_bevel_pill(
     inner: impl IntoElement,
 ) -> gpui::Div {
     let (outer_border, inner_rim, grad_top, grad_bottom) = tinted_bevel_colors(t, bg, border, fg);
-    let inner_r = (outer_radius_rem - 1.0).max(2.0);
+    let inner_r = (outer_radius_rem - 0.5).max(2.0);
     div()
         .rounded(rem(outer_radius_rem))
         .border_1()

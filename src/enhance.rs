@@ -361,6 +361,249 @@ impl EnhanceSession {
         }
     }
 
+    /// Generate a concise 3-bullet "last talked about" catch-up brief for an individual speaker
+    /// using the user's selected local `komma-llm` model.
+    pub fn start_speaker_brief(
+        speaker_id: i64,
+        model_path: PathBuf,
+        speaker_name: String,
+        recent_context: Vec<(String, i64, Vec<String>)>,
+        mentioned_notes: Vec<(String, i64, String)>,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+
+        let stop_bg = stop_flag.clone();
+        let child_bg = child_slot.clone();
+        let events_bg = events.clone();
+
+        std::thread::spawn(move || {
+            let push = |ev: EnhanceEvent| {
+                if let Ok(mut q) = events_bg.lock() {
+                    push_enhance_event(&mut q, ev);
+                }
+            };
+
+            push(EnhanceEvent::Status("Loading local model…".to_string()));
+
+            let worker_path = match resolve_llm_worker_path() {
+                Ok(path) if path.is_absolute() => path,
+                Ok(_) => {
+                    push(EnhanceEvent::Error(MISSING_LLM_WORKER_ERROR.to_string()));
+                    return;
+                }
+                Err(err) => {
+                    push(EnhanceEvent::Error(err));
+                    return;
+                }
+            };
+
+            let mut cmd = Command::new(&worker_path);
+            cmd.arg(&model_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    push(EnhanceEvent::Error(format!(
+                        "Failed to start komma-llm worker: {e}"
+                    )));
+                    return;
+                }
+            };
+
+            let mut body = String::new();
+            for (title, created_at, lines) in &recent_context {
+                let date_str = chrono::DateTime::from_timestamp(*created_at, 0)
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%b %d, %Y")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let clean_title = if title.trim().is_empty() {
+                    "Untitled Note"
+                } else {
+                    title.trim()
+                };
+                body.push_str(&format!("\n### {clean_title} ({date_str})\n"));
+                for line in lines {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        body.push_str(&format!("{speaker_name}: {t}\n"));
+                    }
+                    if body.len() > 14_000 {
+                        break;
+                    }
+                }
+                if body.len() > 14_000 {
+                    break;
+                }
+            }
+            for (title, created_at, snippet) in &mentioned_notes {
+                if body.len() > 16_000 {
+                    break;
+                }
+                let date_str = chrono::DateTime::from_timestamp(*created_at, 0)
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%b %d, %Y")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let clean_title = if title.trim().is_empty() {
+                    "Untitled Note"
+                } else {
+                    title.trim()
+                };
+                body.push_str(&format!("\n### Note: {clean_title} ({date_str})\n"));
+                body.push_str(snippet.trim());
+                body.push('\n');
+            }
+
+            let prompt = PromptParts {
+                system_prompt: format!(
+                    "You write a brief catch-up summary of what {speaker_name} was most recently talking about across their latest meetings and notes.\n\
+                     Rules:\n\
+                     - Output EXACTLY 3 concise bullet points, each starting with `- `.\n\
+                     - Focus on their most recent topics, updates, decisions, or open follow-ups.\n\
+                     - No headings, no intro sentence, no outro sentence, no markdown bolding.\n\
+                     - Keep each bullet to one crisp sentence (under 20 words)."
+                ),
+                user_header: format!(
+                    "Summarize the last 3 things {speaker_name} was talking about (newest meetings first):\n"
+                ),
+                transcript_body: body,
+                assistant_suffix: CHATML_ASSISTANT_SUFFIX.to_string(),
+            };
+
+            let stdin_opt = child.stdin.take();
+            let stderr_opt = child.stderr.take();
+            let stdout_opt = child.stdout.take();
+            if let Ok(mut g) = child_bg.lock() {
+                *g = Some(child);
+            }
+            if stop_bg.load(Ordering::Relaxed) {
+                if let Ok(mut g) = child_bg.lock() {
+                    if let Some(c) = g.as_mut() {
+                        let _ = c.kill();
+                    }
+                }
+            }
+            if let Some(mut stdin) = stdin_opt {
+                let _ = write_framed_prompt(&mut stdin, &prompt);
+            }
+
+            let err_events = events_bg.clone();
+            let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let last_err_bg = last_error.clone();
+            let stderr_handle = stderr_opt.map(|stderr| {
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(st) = line.strip_prefix("@@STATUS:") {
+                            if let Ok(mut q) = err_events.lock() {
+                                push_enhance_event(&mut q, EnhanceEvent::Status(st.to_string()));
+                            }
+                        } else if let Some(er) = line.strip_prefix("@@ERROR:") {
+                            if let Ok(mut slot) = last_err_bg.lock() {
+                                *slot = Some(er.to_string());
+                            }
+                        }
+                    }
+                })
+            });
+
+            let mut full_text = String::new();
+            let mut utf8_carry: Vec<u8> = Vec::new();
+            if let Some(mut stdout) = stdout_opt {
+                let mut buf = [0u8; 256];
+                loop {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        if let Ok(mut g) = child_bg.lock() {
+                            if let Some(c) = g.as_mut() {
+                                let _ = c.kill();
+                            }
+                        }
+                        break;
+                    }
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            utf8_carry.extend_from_slice(&buf[..n]);
+                            let valid_up_to = match std::str::from_utf8(&utf8_carry) {
+                                Ok(_) => utf8_carry.len(),
+                                Err(e) => e.valid_up_to(),
+                            };
+                            if valid_up_to > 0 {
+                                let chunk = String::from_utf8_lossy(&utf8_carry[..valid_up_to])
+                                    .into_owned();
+                                utf8_carry.drain(..valid_up_to);
+                                if !chunk.is_empty() {
+                                    full_text.push_str(&chunk);
+                                    push(EnhanceEvent::Token(chunk));
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            if !utf8_carry.is_empty() {
+                let tail = String::from_utf8_lossy(&utf8_carry).into_owned();
+                full_text.push_str(&tail);
+                push(EnhanceEvent::Token(tail));
+            }
+
+            let status = child_bg
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .map(|mut c| c.wait())
+                .unwrap_or_else(|| Err(std::io::Error::other("missing child")));
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+
+            if stop_bg.load(Ordering::Relaxed) {
+                push(EnhanceEvent::Finished(String::new()));
+                return;
+            }
+
+            if let Ok(Some(err_msg)) = last_error.lock().map(|g| g.clone()) {
+                push(EnhanceEvent::Error(err_msg));
+                return;
+            }
+
+            if !status.map(|s| s.success()).unwrap_or(false) && full_text.trim().is_empty() {
+                push(EnhanceEvent::Error(
+                    "LLM worker exited unexpectedly".to_string(),
+                ));
+                return;
+            }
+
+            let cleaned = clean_speaker_brief_output(&full_text);
+            push(EnhanceEvent::Finished(cleaned));
+        });
+
+        Self {
+            meeting_id: speaker_id,
+            stop_flag,
+            child: child_slot,
+            events,
+        }
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut g) = self.child.lock() {
@@ -382,6 +625,43 @@ impl Drop for EnhanceSession {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Strip `<think>...</think>` blocks and extract up to 3 clean `- ` bullet points
+/// for an individual speaker's "last talked about" brief.
+pub fn clean_speaker_brief_output(raw: &str) -> String {
+    let stripped = if let Some(end_idx) = raw.find("</think>") {
+        &raw[end_idx + "</think>".len()..]
+    } else {
+        raw
+    };
+    let mut bullets: Vec<String> = Vec::new();
+    for line in stripped.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .or_else(|| {
+                let b = trimmed.as_bytes();
+                if b.len() >= 3 && b[0].is_ascii_digit() && (b[1] == b'.' || b[1] == b')') && b[2] == b' ' {
+                    Some(&trimmed[3..])
+                } else {
+                    None
+                }
+            });
+        let text = body.unwrap_or(trimmed).trim().replace("**", "");
+        if !text.is_empty() {
+            bullets.push(format!("- {text}"));
+            if bullets.len() >= 3 {
+                break;
+            }
+        }
+    }
+    bullets.join("\n")
 }
 
 /// Strip any accidental `<think>...</think>` wrapper, drop redundant note-title wrapper

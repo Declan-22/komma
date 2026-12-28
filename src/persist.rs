@@ -146,6 +146,7 @@ pub enum TabTarget {
     Home,
     Models,
     Speakers,
+    Speaker(i64),
     Space(i64),
     Folder(i64),
     Meeting(i64),
@@ -157,6 +158,7 @@ impl TabTarget {
             Self::Home => ("home".into(), 0),
             Self::Models => ("models".into(), 0),
             Self::Speakers => ("speakers".into(), 0),
+            Self::Speaker(id) => ("speaker".into(), id),
             Self::Space(id) => ("space".into(), id),
             Self::Folder(id) => ("folder".into(), id),
             Self::Meeting(id) => ("meeting".into(), id),
@@ -168,6 +170,7 @@ impl TabTarget {
             "home" => Self::Home,
             "models" => Self::Models,
             "speakers" => Self::Speakers,
+            "speaker" => Self::Speaker(ref_id),
             "space" => Self::Space(ref_id),
             "folder" => Self::Folder(ref_id),
             _ => Self::Meeting(ref_id),
@@ -1573,6 +1576,91 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM voice_typing_replacements WHERE id = ?1", [id]);
+    }
+
+    // ---------- Individual Speaker Page Queries & Cached Brief ----------
+
+    /// All meeting IDs where `speaker_id` has at least one transcript segment.
+    pub fn speaker_meeting_ids(&self, speaker_id: i64) -> std::collections::HashSet<i64> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT DISTINCT meeting_id FROM transcript_segments WHERE speaker_id = ?1",
+        ) else {
+            return std::collections::HashSet::new();
+        };
+        let rows = stmt.query_map([speaker_id], |r| r.get::<_, i64>(0));
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => std::collections::HashSet::new(),
+        }
+    }
+
+    /// Recent spoken transcript lines for `speaker_id` grouped by meeting (newest meetings first).
+    /// Returns `(meeting_title, created_at, spoken_lines)`.
+    pub fn recent_speaker_transcript_context(
+        &self,
+        speaker_id: i64,
+        max_meetings: usize,
+    ) -> Vec<(String, i64, Vec<String>)> {
+        let Ok(mut m_stmt) = self.conn.prepare(
+            "SELECT m.id, m.title, m.created_at
+             FROM meetings m
+             WHERE EXISTS (
+                 SELECT 1 FROM transcript_segments ts
+                 WHERE ts.meeting_id = m.id AND ts.speaker_id = ?1 AND trim(ts.text) != ''
+             )
+             ORDER BY m.created_at DESC
+             LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let meetings: Vec<(i64, String, i64)> = m_stmt
+            .query_map(rusqlite::params![speaker_id, max_meetings as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+
+        let mut out = Vec::with_capacity(meetings.len());
+        let Ok(mut seg_stmt) = self.conn.prepare(
+            "SELECT text FROM transcript_segments
+             WHERE meeting_id = ?1 AND speaker_id = ?2 AND trim(text) != ''
+             ORDER BY start_ms ASC, id ASC
+             LIMIT 120",
+        ) else {
+            return out;
+        };
+        for (mid, title, created_at) in meetings {
+            let lines: Vec<String> = seg_stmt
+                .query_map(rusqlite::params![mid, speaker_id], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            if !lines.is_empty() {
+                out.push((title, created_at, lines));
+            }
+        }
+        out
+    }
+
+    pub fn get_speaker_brief(&self, speaker_id: i64) -> Option<(String, i64)> {
+        let text = self.get(&format!("speaker.brief.{speaker_id}"))?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        let updated_at = self
+            .get(&format!("speaker.brief_at.{speaker_id}"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        Some((text, updated_at))
+    }
+
+    pub fn set_speaker_brief(&self, speaker_id: i64, summary: &str, updated_at: i64) {
+        self.set(&format!("speaker.brief.{speaker_id}"), summary);
+        self.set(
+            &format!("speaker.brief_at.{speaker_id}"),
+            &updated_at.to_string(),
+        );
     }
 }
 

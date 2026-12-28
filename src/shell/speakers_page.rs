@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, deferred, div, prelude::*, px,
@@ -15,16 +16,38 @@ use gpui::{
 };
 
 use super::ClickableControl;
+use super::note_editor::{
+    ENHANCE_BANNER_FADE_SECS, ENHANCE_BANNER_SLIDE_SECS, EnhanceStep, render_enhance_timeline,
+};
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
+use chrono::{Datelike, Local, TimeZone};
 use crate::diarize::SpeakerSampleFile;
 use crate::icons::{
-    ICON_PLAY, ICON_PLUS, ICON_RECORD_DESKTOP, ICON_RECORD_MIC, ICON_RENAME, ICON_SPEAKERS,
-    ICON_STOP, ICON_TRASH, ICON_VOICE_CLIPS, speaker_icon_by_name,
+    ICON_NOTE, ICON_PLAY, ICON_PLUS, ICON_RECORD_DESKTOP, ICON_RECORD_MIC, ICON_RENAME,
+    ICON_SPEAKERS, ICON_STOP, ICON_TRASH, ICON_VOICE_CLIPS, speaker_icon_by_name,
 };
 use crate::models::{DownloadProgress, WESPEAKER_RESNET34_ID};
-use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
+use crate::persist::{MeetingRecord, SpeakerChannel, SpeakerProfileRecord, TabTarget};
 use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI, Theme, lerp_rgb, rem, with_alpha};
+
+const ICON_BACK_CHEVRON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m15 6l-6 6l6 6" />
+</svg>"#;
+
+const ICON_REFRESH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6">
+		<path d="M20 11a8.1 8.1 0 0 0-15.5-2m-.5-4v4h4" />
+		<path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" />
+	</g>
+</svg>"#;
+
+const ICON_EDIT_PENCIL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 16 16">
+	<path d="M0 0h16v16H0z" fill="none" />
+	<path fill="currentColor" d="M14.236 1.764a2.62 2.62 0 0 0-3.707 0L2.657 9.635a2.96 2.96 0 0 0-.772 1.355l-.87 3.386a.5.5 0 0 0 .61.608l3.385-.869a2.95 2.95 0 0 0 1.354-.772l7.872-7.872a2.62 2.62 0 0 0 0-3.707m-3 .707a1.621 1.621 0 1 1 2.293 2.293l-.779.779l-2.293-2.293zM9.75 3.957l2.293 2.293l-6.386 6.386a1.95 1.95 0 0 1-.896.51l-2.567.66l.66-2.567a1.94 1.94 0 0 1 .51-.896z" />
+</svg>"#;
 
 /// Active voice-clip recording state passed into `render_speakers_page`.
 #[derive(Clone, Debug)]
@@ -489,7 +512,7 @@ fn render_speaker_row(
         })
         .on_clickable(move |_, _, cx| {
             let _ = root_row_click.update(cx, |r, cx| {
-                r.toggle_speaker_clips_popover(sp_id, cx);
+                r.open_speaker_page(sp_id, cx);
             });
         })
         // 30x30 double-bevel icon / initial badge
@@ -578,6 +601,7 @@ fn render_speaker_row(
                                     });
                                 })
                                 .on_clickable(move |_, _, cx| {
+                                    cx.stop_propagation();
                                     let _ = root_clips_c.update(cx, |r, cx| {
                                         r.toggle_speaker_clips_popover(sp_id, cx);
                                     });
@@ -622,6 +646,7 @@ fn render_speaker_row(
                             });
                         })
                         .on_clickable(move |_, _, cx| {
+                            cx.stop_propagation();
                             let _ = root_edit_c.update(cx, |r, cx| {
                                 r.open_edit_speaker_modal(sp_id, cx);
                             });
@@ -652,6 +677,7 @@ fn render_speaker_row(
                             });
                         })
                         .on_clickable(move |_, _, cx| {
+                            cx.stop_propagation();
                             let _ = root_del_c.update(cx, |r, cx| {
                                 r.open_delete_speaker_modal(sp_id, cx);
                             });
@@ -905,10 +931,18 @@ fn render_voice_clips_popover(
                     })
                     .into_any_element()
             } else {
-                let mic_bg = lerp_rgb(t_copy.bg_canvas, t_copy.bg_hover, mic_fade);
-                let mic_bd = lerp_rgb(t_copy.border_subtle, t_copy.border_color, mic_fade);
-                let desk_bg = lerp_rgb(t_copy.bg_canvas, t_copy.bg_hover, desk_fade);
-                let desk_bd = lerp_rgb(t_copy.border_subtle, t_copy.border_color, desk_fade);
+                let mic_bg = lerp_rgb(
+                    t_copy.subtle_btn_bg(),
+                    t_copy.subtle_btn_hover(),
+                    mic_fade,
+                );
+                let mic_bd = t_copy.subtle_btn_border();
+                let desk_bg = lerp_rgb(
+                    t_copy.subtle_btn_bg(),
+                    t_copy.subtle_btn_hover(),
+                    desk_fade,
+                );
+                let desk_bd = t_copy.subtle_btn_border();
                 div()
                     .w_full()
                     .flex()
@@ -1220,6 +1254,700 @@ fn render_voice_clip_row(
                                 .w(rem(13.))
                                 .h(rem(13.))
                                 .text_color(rgba(lerp_rgb(t.text_muted, t.error, del_fade))),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn format_brief_updated_ago(now_ts: i64, updated_at: i64) -> String {
+    if updated_at <= 0 {
+        return String::new();
+    }
+    let delta = (now_ts - updated_at).max(0);
+    if delta < 60 {
+        "Updated just now".to_string()
+    } else if delta < 3600 {
+        format!("Updated {}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("Updated {}h ago", delta / 3600)
+    } else {
+        format!("Updated {}d ago", delta / 86_400)
+    }
+}
+
+fn format_speaker_note_date(ts: i64) -> (String, String) {
+    let today = Local::now().date_naive();
+    let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
+        return ("Earlier".to_string(), String::new());
+    };
+    let d = dt.date_naive();
+    let bucket = if d == today {
+        "Today".to_string()
+    } else if today.pred_opt() == Some(d) {
+        "Yesterday".to_string()
+    } else {
+        let days_from_mon = d.weekday().num_days_from_monday() as i64;
+        let week_start = crate::events::saturating_shift_days(d, -days_from_mon);
+        let week_end = crate::events::saturating_shift_days(week_start, 6);
+        format!(
+            "{} – {}",
+            week_start.format("%b %-d"),
+            week_end.format("%b %-d")
+        )
+    };
+    let right_label = if d == today {
+        dt.format("%-I:%M %p").to_string()
+    } else {
+        dt.format("%b %-d").to_string()
+    };
+    (bucket, right_label)
+}
+
+fn parse_brief_bullets(raw: &str) -> Vec<String> {
+    let stripped = if let Some(end_idx) = raw.find("</think>") {
+        &raw[end_idx + "</think>".len()..]
+    } else {
+        raw
+    };
+    stripped
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let body = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+                .unwrap_or(trimmed)
+                .trim()
+                .replace("**", "");
+            (!body.is_empty()).then_some(body)
+        })
+        .take(3)
+        .collect()
+}
+
+/// Individual Speaker detail page — matches Folder & Home page layout (`640px` centered column):
+/// - Folder-style header (`32x32` double-bevel icon with circular edit badge + hover overlay, 25px serif name, 13px subtitle)
+/// - "Last talked about" 3-bullet catch-up card with the shared Enhanced Notes vertical shimmer timeline + smooth sliding height
+/// - Home-style 25px serif "Notes" header + exact normal note rows (bg_sunken icon box, FONT_UI dates, native hover)
+#[allow(clippy::too_many_arguments)]
+pub fn render_speaker_detail_page(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    scroll_handle: &ScrollHandle,
+    sp: &SpeakerProfileRecord,
+    meetings: &[&MeetingRecord],
+    cached_brief: Option<(&str, i64)>,
+    is_generating: bool,
+    brief_anim_secs: f32,
+    brief_steps: &[EnhanceStep],
+    brief_banner_exit: Option<(&[EnhanceStep], f32, f32)>,
+    bullet_times: &[Instant],
+    stream_text: &str,
+    status_text: Option<&str>,
+    fades: &HashMap<String, f32>,
+    reduced_motion: bool,
+) -> AnyElement {
+    let t_copy = *t;
+    let sp_id = sp.id;
+    let acc = t.speaker_accent(sp.color_idx);
+    let initial = sp
+        .name
+        .chars()
+        .next()
+        .unwrap_or('S')
+        .to_uppercase()
+        .to_string();
+
+    let back_hov = fades.get("sp-detail-back").copied().unwrap_or(0.0);
+    let icon_hov = fades.get("sp-detail-icon-hov").copied().unwrap_or(0.0);
+    let ref_hov = fades.get("sp-detail-refresh").copied().unwrap_or(0.0);
+    let edit_icon_fg = if t.is_dark() { t.bg_canvas } else { 0xffffffff };
+
+    let root_back_h = root.clone();
+    let root_back_c = root.clone();
+    let root_icon_h = root.clone();
+    let root_icon_c = root.clone();
+    let root_edit_badge_c = root.clone();
+    let root_ref_h = root.clone();
+    let root_ref_c = root.clone();
+
+    let active_bullets: Vec<String> = if is_generating {
+        parse_brief_bullets(stream_text)
+    } else if let Some((summary, _)) = cached_brief {
+        parse_brief_bullets(summary)
+    } else {
+        Vec::new()
+    };
+
+    let updated_label = if !is_generating {
+        cached_brief
+            .map(|(_, ts)| format_brief_updated_ago(Local::now().timestamp(), ts))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let ease_out = |p: f32| {
+        let inv = 1.0 - p.clamp(0.0, 1.0);
+        1.0 - inv * inv * inv
+    };
+
+    // Group meetings by date bucket (preserving newest-first order)
+    let mut grouped: Vec<(String, Vec<&MeetingRecord>)> = Vec::new();
+    let mut sorted_meetings: Vec<&MeetingRecord> = meetings.to_vec();
+    sorted_meetings.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    for m in sorted_meetings {
+        let (bucket, _) = format_speaker_note_date(m.created_at);
+        if let Some(last) = grouped.last_mut().filter(|(b, _)| b == &bucket) {
+            last.1.push(m);
+        } else {
+            grouped.push((bucket, vec![m]));
+        }
+    }
+
+    let mut notes_section = div().mx(rem(-8.)).flex().flex_col().gap(rem(2.));
+    if grouped.is_empty() {
+        notes_section = notes_section.child(
+            div()
+                .px(rem(8.))
+                .py(rem(12.))
+                .font_family(FONT_UI)
+                .text_size(rem(13.))
+                .text_color(rgba(t.text_muted))
+                .child(format!(
+                    "No notes with {} yet. Notes where they speak or are mentioned with @{} will appear here.",
+                    sp.name, sp.name
+                )),
+        );
+    } else {
+        for (g_idx, (bucket_label, bucket_items)) in grouped.into_iter().enumerate() {
+            notes_section = notes_section.child(
+                div()
+                    .w_full()
+                    .px(rem(8.))
+                    .when(g_idx > 0, |el| el.pt(rem(14.)))
+                    .pb(rem(3.))
+                    .font_family(FONT_UI)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(rem(12.))
+                    .text_color(rgba(t_copy.text_muted))
+                    .child(bucket_label),
+            );
+            for m in bucket_items {
+                let mid = m.id;
+                let root_rc = root.clone();
+                let (_, time_str) = format_speaker_note_date(m.created_at);
+                let title = if m.title.trim().is_empty() {
+                    "Untitled note".to_string()
+                } else {
+                    m.title.clone()
+                };
+                notes_section = notes_section.child(
+                    div()
+                        .id(format!("sp-detail-note-{mid}"))
+                        .w_full()
+                        .px(rem(8.))
+                        .py(rem(5.))
+                        .rounded(rem(12.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                        .on_clickable(move |_, _, cx| {
+                            let _ = root_rc.update(cx, |r, cx| {
+                                r.open_or_focus(TabTarget::Meeting(mid), cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(rem(30.))
+                                .h(rem(30.))
+                                .rounded(rem(8.))
+                                .bg(rgba(t_copy.bg_sunken))
+                                .border_1()
+                                .border_color(rgba(t_copy.border_subtle))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .data(ICON_NOTE)
+                                        .w(rem(16.))
+                                        .h(rem(16.))
+                                        .text_color(rgba(t_copy.text_secondary)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(13.5))
+                                .line_height(rem(18.))
+                                .text_color(rgba(t_copy.text_primary))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .h(rem(26.))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .font_family(FONT_UI)
+                                .text_size(rem(12.))
+                                .text_color(rgba(t_copy.text_muted))
+                                .child(time_str),
+                        ),
+                );
+            }
+        }
+    }
+
+    let mut brief_body = div().w_full().flex().flex_col().gap(rem(6.));
+    if is_generating && !brief_steps.is_empty() {
+        brief_body = brief_body.child(render_enhance_timeline(
+            t,
+            brief_steps,
+            brief_anim_secs,
+            1.0,
+            1.0,
+            reduced_motion,
+        ));
+    } else if let Some((exit_steps, frozen_secs, exit_t)) = brief_banner_exit {
+        let (banner_opacity, height_frac) = if exit_t < ENHANCE_BANNER_FADE_SECS {
+            let fade_p = (exit_t / ENHANCE_BANNER_FADE_SECS).clamp(0.0, 1.0);
+            (1.0 - ease_out(fade_p), 1.0)
+        } else {
+            let slide_p =
+                ((exit_t - ENHANCE_BANNER_FADE_SECS) / ENHANCE_BANNER_SLIDE_SECS).clamp(0.0, 1.0);
+            (0.0, 1.0 - ease_out(slide_p))
+        };
+        brief_body = brief_body.child(render_enhance_timeline(
+            t,
+            exit_steps,
+            frozen_secs,
+            banner_opacity,
+            height_frac,
+            reduced_motion,
+        ));
+    }
+
+    if !active_bullets.is_empty() {
+        for (idx, b) in active_bullets.iter().enumerate() {
+            let enter_p = if reduced_motion {
+                1.0
+            } else if let Some(t0) = bullet_times.get(idx) {
+                ease_out((t0.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0))
+            } else {
+                1.0
+            };
+            let row = div()
+                .w_full()
+                .opacity(enter_p)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(rem(8.))
+                .child(
+                    div()
+                        .mt(rem(7.0))
+                        .w(rem(4.5))
+                        .h(rem(4.5))
+                        .rounded_full()
+                        .bg(rgba(acc.text))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .font_family(FONT_UI)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(rem(13.))
+                        .line_height(rem(18.5))
+                        .text_color(rgba(t.text_secondary))
+                        .child(b.clone()),
+                );
+            if enter_p < 0.995 {
+                brief_body = brief_body.child(
+                    div()
+                        .w_full()
+                        .max_h(rem(44.0 * enter_p))
+                        .overflow_hidden()
+                        .child(row),
+                );
+            } else {
+                brief_body = brief_body.child(row);
+            }
+        }
+    } else if !is_generating && brief_banner_exit.is_none() {
+        let placeholder = status_text
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if meetings.is_empty() {
+                    format!("No transcripts or mentions for {} yet.", sp.name)
+                } else {
+                    format!(
+                        "Click Refresh to get a 3-bullet recap of what {} was last talking about.",
+                        sp.name
+                    )
+                }
+            });
+        brief_body = brief_body.child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(rem(12.5))
+                .line_height(rem(17.5))
+                .text_color(rgba(t.text_muted))
+                .child(placeholder),
+        );
+    }
+
+    let ref_bg = if t.is_dark() {
+        lerp_rgb(t.bg_canvas, t.bg_hover, ref_hov)
+    } else {
+        lerp_rgb(t.subtle_btn_bg(), t.subtle_btn_hover(), ref_hov)
+    };
+    let ref_bd = if t.is_dark() {
+        t.border_color
+    } else {
+        t.subtle_btn_border()
+    };
+    let ref_fg = lerp_rgb(t.text_secondary, t.text_primary, ref_hov);
+
+    div()
+        .id("speaker-detail-scroll")
+        .track_scroll(scroll_handle)
+        .flex_1()
+        .h_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .bg(rgba(t.bg_canvas))
+        .child(
+            smooth_scroll_wrapper(SmoothScrollId::Page, scroll_handle.clone(), root.clone())
+                .w_full()
+                .px(rem(32.))
+                .py(rem(28.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(rem(640.))
+                        .flex()
+                        .flex_col()
+                        .gap(rem(14.))
+                        // Back to Speakers button (exact Voice Typing settings back button style)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("sp-detail-back-btn")
+                                        .ml(rem(-4.))
+                                        .h(rem(26.))
+                                        .pl(rem(4.))
+                                        .pr(rem(9.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(with_alpha(t.bg_hover, back_hov)))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(3.))
+                                        .cursor_pointer()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_back_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "sp-detail-back",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_clickable(move |_, _, cx| {
+                                            let _ = root_back_c.update(cx, |r, cx| {
+                                                r.open_or_focus(TabTarget::Speakers, cx);
+                                            });
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(ICON_BACK_CHEVRON)
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .text_color(rgba(lerp_rgb(
+                                                    t.text_muted,
+                                                    t.text_primary,
+                                                    back_hov,
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(12.5))
+                                                .text_color(rgba(lerp_rgb(
+                                                    t.text_secondary,
+                                                    t.text_primary,
+                                                    back_hov,
+                                                )))
+                                                .child("Speakers"),
+                                        ),
+                                ),
+                        )
+                        // Exact Folder-style header: 32x32 icon with circular edit badge + 25px serif name
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(10.))
+                                .child(
+                                    div()
+                                        .id("sp-detail-icon-wrap")
+                                        .relative()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_icon_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "sp-detail-icon-hov",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(
+                                            super::tinted_bevel_box_with_border(
+                                                t,
+                                                acc.bg,
+                                                acc.border,
+                                                acc.text,
+                                                9.0,
+                                                1.5,
+                                                if !sp.icon.is_empty() {
+                                                    svg()
+                                                        .data(speaker_icon_by_name(&sp.icon))
+                                                        .w(rem(16.))
+                                                        .h(rem(16.))
+                                                        .text_color(rgba(acc.text))
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .font_family(FONT_SERIF)
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_size(rem(13.))
+                                                        .text_color(rgba(acc.text))
+                                                        .child(initial)
+                                                        .into_any_element()
+                                                },
+                                            )
+                                            .id("sp-detail-icon-badge")
+                                            .relative()
+                                            .w(rem(32.))
+                                            .h(rem(32.))
+                                            .cursor_pointer()
+                                            .when(icon_hov > 0.005, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(rem(9.))
+                                                        .bg(rgba(with_alpha(
+                                                            t.text_primary,
+                                                            icon_hov
+                                                                * if t.is_dark() {
+                                                                    0.14
+                                                                } else {
+                                                                    0.06
+                                                                },
+                                                        ))),
+                                                )
+                                            })
+                                            .on_clickable(move |_, _, cx| {
+                                                let _ = root_icon_c.update(cx, |r, cx| {
+                                                    r.open_edit_speaker_modal(sp_id, cx);
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sp-detail-edit-badge")
+                                                .absolute()
+                                                .right(rem(-4.5))
+                                                .bottom(rem(-4.5))
+                                                .w(rem(16.))
+                                                .h(rem(16.))
+                                                .p(px(2.5))
+                                                .rounded_full()
+                                                .bg(rgba(t.bg_canvas))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_clickable(move |_, _, cx| {
+                                                    let _ =
+                                                        root_edit_badge_c.update(cx, |r, cx| {
+                                                            r.open_edit_speaker_modal(sp_id, cx);
+                                                        });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .size_full()
+                                                        .rounded_full()
+                                                        .bg(rgba(lerp_rgb(
+                                                            acc.text,
+                                                            t.bg_elevated,
+                                                            0.10,
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            svg()
+                                                                .data(ICON_EDIT_PENCIL)
+                                                                .w(rem(7.5))
+                                                                .h(rem(7.5))
+                                                                .text_color(rgba(edit_icon_fg)),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_SERIF)
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(rem(25.))
+                                        .line_height(rem(30.))
+                                        .text_color(rgba(t.text_primary))
+                                        .child(sp.name.clone()),
+                                ),
+                        )
+                        // "Last talked about" 3-bullet catch-up card
+                        .child(
+                            div()
+                                .w_full()
+                                .p(rem(14.))
+                                .rounded(rem(14.))
+                                .bg(rgba(t.bg_elevated))
+                                .border_1()
+                                .border_color(rgba(t.border_color))
+                                .flex()
+                                .flex_col()
+                                .gap(rem(10.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(rem(8.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(rem(8.))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(13.))
+                                                        .text_color(rgba(t.text_primary))
+                                                        .child("Last talked about"),
+                                                )
+                                                .when(!updated_label.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .font_family(FONT_UI)
+                                                            .text_size(rem(11.5))
+                                                            .text_color(rgba(t.text_faint))
+                                                            .child(updated_label),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sp-detail-refresh-btn")
+                                                .w(rem(24.))
+                                                .h(rem(24.))
+                                                .rounded(rem(7.))
+                                                .bg(rgba(ref_bg))
+                                                .border_1()
+                                                .border_color(rgba(ref_bd))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_hover(move |hovered, _, cx| {
+                                                    let _ = root_ref_h.update(cx, |r, cx| {
+                                                        r.animate_fade(
+                                                            "sp-detail-refresh",
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .on_clickable(move |_, _, cx| {
+                                                    let _ = root_ref_c.update(cx, |r, cx| {
+                                                        if is_generating {
+                                                            r.cancel_speaker_brief(cx);
+                                                        } else {
+                                                            r.refresh_speaker_brief(sp_id, cx);
+                                                        }
+                                                    });
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .data(if is_generating {
+                                                            ICON_STOP
+                                                        } else {
+                                                            ICON_REFRESH
+                                                        })
+                                                        .w(rem(13.5))
+                                                        .h(rem(13.5))
+                                                        .text_color(rgba(ref_fg)),
+                                                ),
+                                        ),
+                                )
+                                .child(brief_body),
+                        )
+                        // Home-style serif "Notes" header + exact normal note rows
+                        .child(
+                            div()
+                                .w_full()
+                                .mt(rem(6.))
+                                .flex()
+                                .flex_col()
+                                .gap(rem(10.))
+                                .child(
+                                    div()
+                                        .font_family(FONT_SERIF)
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_size(rem(25.))
+                                        .line_height(rem(30.))
+                                        .text_color(rgba(t.text_primary))
+                                        .child("Notes"),
+                                )
+                                .child(notes_section),
                         ),
                 ),
         )
