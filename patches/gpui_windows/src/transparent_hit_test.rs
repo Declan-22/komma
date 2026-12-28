@@ -106,9 +106,20 @@ pub fn update_transparent_hit_test_rects(hwnd: usize, rects: Vec<TransparentHitT
     if hwnd == 0 || REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
+    {
+        let guard = registry().read();
+        let Some(state) = guard.get(&hwnd) else {
+            return;
+        };
+        if state.rects == rects {
+            return;
+        }
+    }
     let mut guard = registry().write();
     if let Some(state) = guard.get_mut(&hwnd) {
-        state.rects = rects;
+        if state.rects != rects {
+            state.rects = rects;
+        }
     }
 }
 
@@ -222,9 +233,19 @@ pub(crate) fn on_transparent_present(hwnd: HWND) {
     if REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
+    let hwnd_key = hwnd.0 as usize;
+    {
+        let guard = registry().read();
+        let Some(state) = guard.get(&hwnd_key) else {
+            return;
+        };
+        if state.has_presented && state.revealed {
+            return;
+        }
+    }
     let should_post_reveal = {
         let mut guard = registry().write();
-        let Some(state) = guard.get_mut(&(hwnd.0 as usize)) else {
+        let Some(state) = guard.get_mut(&hwnd_key) else {
             return;
         };
         state.has_presented = true;
@@ -245,5 +266,55 @@ pub(crate) fn on_transparent_present(hwnd: HWND) {
             )
             .log_err();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_transparent_hit_test_rects_skips_write_lock_when_unchanged() {
+        let hwnd = 0xDEAD_BEEF_usize;
+        let rect = TransparentHitTestRect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 32.0,
+            corner_radius: 12.0,
+        };
+        register_transparent_hit_test_window(hwnd);
+        update_transparent_hit_test_rects(hwnd, vec![rect]);
+
+        // Holding a read lock would deadlock if `update_transparent_hit_test_rects` attempted
+        // to acquire a write lock for identical rects.
+        {
+            let _read_guard = registry().read();
+            update_transparent_hit_test_rects(hwnd, vec![rect]);
+        }
+
+        unregister_transparent_hit_test_window(hwnd);
+    }
+
+    #[test]
+    fn on_transparent_present_skips_write_lock_when_already_presented_and_revealed() {
+        let hwnd_raw = 0xCAFE_BABE_usize;
+        register_transparent_hit_test_window(hwnd_raw);
+        {
+            let mut guard = registry().write();
+            let state = guard.get_mut(&hwnd_raw).expect("registered hwnd");
+            state.has_presented = true;
+            state.reveal_requested = true;
+            state.revealed = true;
+        }
+
+        // Holding a read lock would deadlock if `on_transparent_present` attempted to acquire
+        // a write lock after `has_presented && revealed` is already true.
+        {
+            let _read_guard = registry().read();
+            on_transparent_present(HWND(hwnd_raw as _));
+        }
+
+        unregister_transparent_hit_test_window(hwnd_raw);
     }
 }
