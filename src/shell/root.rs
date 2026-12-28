@@ -3177,6 +3177,7 @@ impl RootView {
         if let Some(handle) = self.voice_typing_hud_window {
             let ok = handle
                 .update(cx, |hud, _, cx| {
+                    hud.reposition_to_active_monitor();
                     hud.set_mode(mode.clone(), Some(history.clone()), cx);
                 })
                 .is_ok();

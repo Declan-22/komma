@@ -32,6 +32,15 @@ const HUD_WIN_W: f32 = 344.0;
 const HUD_WIN_H: f32 = 276.0;
 const HUD_OUTER_RADIUS: f32 = 12.0;
 const HUD_INNER_RADIUS: f32 = 11.0;
+const MAX_TICK_DT: Duration = Duration::from_millis(100);
+
+fn clamp_tick_dt(dt: Duration) -> Duration {
+    dt.min(MAX_TICK_DT)
+}
+
+fn hud_origin_for_work_area((wx, wy, ww, wh): (f32, f32, f32, f32)) -> (f32, f32) {
+    (wx + (ww - HUD_WIN_W) * 0.5, wy + wh - HUD_WIN_H - 6.0)
+}
 
 const ICON_HUD_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
@@ -254,8 +263,8 @@ impl VoiceTypingHudView {
         cx: &mut gpui::App,
     ) -> Option<WindowHandle<Self>> {
         let (x, y) =
-            if let Some((wx, wy, ww, wh)) = crate::voice_typing_os::active_monitor_work_area() {
-                (wx + (ww - HUD_WIN_W) * 0.5, wy + wh - HUD_WIN_H - 6.0)
+            if let Some(work_area) = crate::voice_typing_os::active_monitor_work_area() {
+                hud_origin_for_work_area(work_area)
             } else if let Some(d) = cx.primary_display() {
                 let b = d.bounds();
                 (
@@ -312,12 +321,9 @@ impl VoiceTypingHudView {
                                 let (keep_going, should_reveal) = this
                                     .update_in(cx, |hud: &mut Self, window, cx| {
                                         let now = Instant::now();
-                                        let dt = now.saturating_duration_since(hud.last_tick_at);
-                                        hud.last_tick_at = now;
-
                                         let os_cursor =
                                             crate::voice_typing_os::hud_cursor_position_logical();
-                                        if !hud.advance_tick(dt, os_cursor) {
+                                        if !hud.tick_from_instant(now, os_cursor) {
                                             crate::voice_typing_os::clear_hud_window();
                                             let _ = hud.root.update(cx, |r, _| {
                                                 r.clear_voice_typing_hud_handle();
@@ -391,6 +397,37 @@ impl VoiceTypingHudView {
         self.hovered_history_btn = false;
         self.hovered_close_btn = false;
         self.hovered_history_id = None;
+    }
+
+    fn desired_upper(&self) -> UpperPanel {
+        match self.mode {
+            VoiceTypingHudMode::History => UpperPanel::History,
+            VoiceTypingHudMode::Copied { .. }
+                if !self.preview_dismissed && self.last_copied_text.is_some() =>
+            {
+                UpperPanel::Preview
+            }
+            _ => UpperPanel::None,
+        }
+    }
+
+    fn handle_history_row_hover(&mut self, eid: i64, hovered: bool) -> bool {
+        if hovered {
+            if self.hovered_history_id != Some(eid) {
+                self.hovered_history_id = Some(eid);
+                return true;
+            }
+        } else if self.hovered_history_id == Some(eid) {
+            self.hovered_history_id = None;
+            return true;
+        }
+        false
+    }
+
+    fn tick_from_instant(&mut self, now: Instant, os_cursor: Option<(f32, f32)>) -> bool {
+        let dt = clamp_tick_dt(now.saturating_duration_since(self.last_tick_at));
+        self.last_tick_at = now;
+        self.advance_tick(dt, os_cursor)
     }
 
     /// Advance one animation/timer tick. Returns `false` when the HUD has faded out completely
@@ -485,15 +522,7 @@ impl VoiceTypingHudView {
         }
 
         // 4. Clean sequential upper-panel fade (fade out to 0 -> swap -> fade in)
-        let desired_upper = match self.mode {
-            VoiceTypingHudMode::History => UpperPanel::History,
-            VoiceTypingHudMode::Copied { .. }
-                if !self.preview_dismissed && self.last_copied_text.is_some() =>
-            {
-                UpperPanel::Preview
-            }
-            _ => UpperPanel::None,
-        };
+        let desired_upper = self.desired_upper();
 
         if self.displayed_upper == desired_upper {
             let target = if desired_upper == UpperPanel::None {
@@ -542,6 +571,15 @@ impl VoiceTypingHudView {
         });
 
         true
+    }
+
+    pub fn reposition_to_active_monitor(&self) {
+        if let Some(work_area) = crate::voice_typing_os::active_monitor_work_area() {
+            let (x, y) = hud_origin_for_work_area(work_area);
+            crate::voice_typing_os::reposition_hud_window_no_activate(
+                x, y, HUD_WIN_W, HUD_WIN_H,
+            );
+        }
     }
 
     pub fn set_mode(
@@ -724,14 +762,16 @@ impl VoiceTypingHudView {
         t: &Theme,
         text: &str,
         op: f32,
+        track_bounds: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let close_k = smoothstep(self.close_btn_hov);
+        let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.preview_pill));
 
         hud_box(
             t,
             op,
-            Some(Rc::clone(&self.container_bounds.preview_pill)),
+            slot,
             div()
                 .id("vt-hud-preview-pill")
                 .max_w(px(320.))
@@ -790,7 +830,13 @@ impl VoiceTypingHudView {
         .into_any_element()
     }
 
-    fn render_history_card(&self, t: &Theme, op: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history_card(
+        &self,
+        t: &Theme,
+        op: f32,
+        track_bounds: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let now_ts = Local::now().timestamp();
         let right_fade_k = smoothstep(((op - 0.35) / 0.65).clamp(0.0, 1.0));
 
@@ -849,8 +895,9 @@ impl VoiceTypingHudView {
                         .gap(px(6.))
                         .cursor_pointer()
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.hovered_history_id = if *hovered { Some(eid) } else { None };
-                            cx.notify();
+                            if this.handle_history_row_hover(eid, *hovered) {
+                                cx.notify();
+                            }
                         }))
                         .on_clickable(cx.listener(move |this, _, _, cx| {
                             crate::voice_typing_os::copy_and_paste_text(text_owned.clone());
@@ -922,10 +969,11 @@ impl VoiceTypingHudView {
             }
         }
 
+        let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.history_card));
         hud_box(
             t,
             op,
-            Some(Rc::clone(&self.container_bounds.history_card)),
+            slot,
             div()
                 .id("vt-hud-history-card")
                 .relative()
@@ -982,15 +1030,15 @@ impl Render for VoiceTypingHudView {
             }
             VoiceTypingHudMode::Copied { .. } | VoiceTypingHudMode::History => {
                 let eff_upper_op = root_op * smoothstep(self.upper_op);
+                let track_upper = !self.closing && self.displayed_upper == self.desired_upper();
                 let upper: Option<AnyElement> = if eff_upper_op > 0.01 {
                     match self.displayed_upper {
                         UpperPanel::History => {
-                            Some(self.render_history_card(&t, eff_upper_op, cx))
+                            Some(self.render_history_card(&t, eff_upper_op, track_upper, cx))
                         }
-                        UpperPanel::Preview => self
-                            .last_copied_text
-                            .as_deref()
-                            .map(|txt| self.render_copied_preview_pill(&t, txt, eff_upper_op, cx)),
+                        UpperPanel::Preview => self.last_copied_text.as_deref().map(|txt| {
+                            self.render_copied_preview_pill(&t, txt, eff_upper_op, track_upper, cx)
+                        }),
                         UpperPanel::None => None,
                     }
                 } else {
@@ -1507,5 +1555,200 @@ mod tests {
             })
             .detach();
         });
+    }
+
+    #[test]
+    fn dismissing_preview_pill_releases_bounds_and_resumes_countdown_during_fadeout() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                            0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        cx.new(|_| {
+                            make_test_hud(VoiceTypingHudMode::Copied {
+                                text: "Hello world".into(),
+                            })
+                        })
+                    },
+                )
+                .expect("headless window");
+
+            // Frame 1: active preview pill + bottom pill both register bounds.
+            let _ = crate::voice_typing_os::take_test_hit_test_regions();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            let active_rects = crate::voice_typing_os::take_test_hit_test_regions()
+                .expect("prepaint should sync active preview + bottom pill");
+            assert_eq!(active_rects.len(), 2);
+            let old_preview_bounds = win
+                .read_with(cx, |hud, _| hud.container_bounds.preview_pill.get())
+                .unwrap()
+                .expect("preview pill bounds should be registered when active");
+
+            // Dismiss preview pill; it is still fading out (upper_op > 0.01, displayed_upper == Preview).
+            win.update(cx, |hud, _, _| {
+                hud.preview_dismissed = true;
+                hud.upper_op = 0.87;
+                hud.hovered_preview = true;
+                hud.hovered_close_btn = true;
+            })
+            .unwrap();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+
+            let fading_rects = crate::voice_typing_os::take_test_hit_test_regions()
+                .expect("prepaint should sync reduced hit-test rects on dismissal");
+            assert_eq!(fading_rects.len(), 1);
+
+            // Cursor stays over the old preview pill coordinates; countdown must resume immediately.
+            let cursor_in_old_preview = (
+                old_preview_bounds.origin.x.as_f32() + 10.0,
+                old_preview_bounds.origin.y.as_f32() + 10.0,
+            );
+            win.update(cx, |hud, _, _| {
+                assert!(hud.container_bounds.preview_pill.get().is_none());
+                assert!(hud.advance_tick(Duration::from_millis(16), Some(cursor_in_old_preview)));
+                assert!(!hud.hovered_preview);
+                assert!(!hud.hovered_close_btn);
+                assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(16));
+            })
+            .unwrap();
+
+            let _ = win.update(cx, |_, window, _| window.remove_window());
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn switching_away_from_history_releases_history_card_bounds_during_fadeout() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                            0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| make_test_hud(VoiceTypingHudMode::History)),
+                )
+                .expect("headless window");
+
+            let _ = crate::voice_typing_os::take_test_hit_test_regions();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            assert_eq!(
+                crate::voice_typing_os::take_test_hit_test_regions()
+                    .unwrap()
+                    .len(),
+                2
+            );
+
+            // Switch away from History while History card is still fading out.
+            win.update(cx, |hud, _, _| {
+                hud.last_copied_text = Some("Prev".into());
+                hud.mode = VoiceTypingHudMode::Copied {
+                    text: "Prev".into(),
+                };
+                hud.preview_dismissed = true;
+                hud.upper_op = 0.87;
+            })
+            .unwrap();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            assert_eq!(
+                crate::voice_typing_os::take_test_hit_test_regions()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            win.read_with(cx, |hud, _| {
+                assert!(hud.container_bounds.history_card.get().is_none());
+            })
+            .unwrap();
+
+            let _ = win.update(cx, |_, window, _| window.remove_window());
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn history_row_leave_does_not_clobber_newly_entered_row() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::History);
+
+        assert!(hud.handle_history_row_hover(1, true));
+        assert_eq!(hud.hovered_history_id, Some(1));
+
+        // Rapid cursor move enters row 2 before row 1 fires its leave event.
+        assert!(hud.handle_history_row_hover(2, true));
+        assert_eq!(hud.hovered_history_id, Some(2));
+
+        // Stale leave from row 1 must NOT clear row 2's highlight.
+        assert!(!hud.handle_history_row_hover(1, false));
+        assert_eq!(hud.hovered_history_id, Some(2));
+
+        // Leaving row 2 clears hovered_history_id.
+        assert!(hud.handle_history_row_hover(2, false));
+        assert_eq!(hud.hovered_history_id, None);
+    }
+
+    #[test]
+    fn large_tick_delta_clamps_dt_so_copied_and_error_do_not_dismiss_in_one_tick() {
+        let mut copied = make_test_hud(VoiceTypingHudMode::Copied {
+            text: "Transcript".into(),
+        });
+        let after_stall = copied.last_tick_at + Duration::from_secs(5);
+        assert!(copied.tick_from_instant(after_stall, Some((10.0, 10.0))));
+        assert_eq!(copied.non_hovered_elapsed, MAX_TICK_DT);
+        assert!(!copied.preview_dismissed);
+        assert!(!copied.closing);
+
+        let mut err = make_test_hud(VoiceTypingHudMode::Error {
+            message: "Mic error".into(),
+        });
+        let after_err_stall = err.last_tick_at + Duration::from_secs(5);
+        assert!(err.tick_from_instant(after_err_stall, Some((10.0, 10.0))));
+        assert_eq!(err.non_hovered_elapsed, MAX_TICK_DT);
+        assert!(!err.closing);
+    }
+
+    #[test]
+    fn reposition_to_active_monitor_moves_hud_to_active_monitor_work_area() {
+        let hud = make_test_hud(VoiceTypingHudMode::Listening);
+        let work_area = (1920.0_f32, 0.0_f32, 1706.0_f32, 920.0_f32);
+        crate::voice_typing_os::set_test_active_monitor_work_area(Some(work_area));
+        let _ = crate::voice_typing_os::take_test_reposition();
+
+        hud.reposition_to_active_monitor();
+
+        let repositioned = crate::voice_typing_os::take_test_reposition();
+        crate::voice_typing_os::set_test_active_monitor_work_area(None);
+
+        let (expected_x, expected_y) = hud_origin_for_work_area(work_area);
+        assert_eq!(
+            repositioned,
+            Some((expected_x, expected_y, HUD_WIN_W, HUD_WIN_H))
+        );
     }
 }

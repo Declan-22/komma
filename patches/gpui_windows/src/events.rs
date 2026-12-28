@@ -94,7 +94,10 @@ impl WindowsWindowInner {
             // press, `DefWindowProc` never sees it, so the window is never activated at all.
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => {
-                if transparent_hit_test::is_registered(handle) {
+                let ex_style = unsafe { get_window_long(handle, GWL_EXSTYLE) } as u32;
+                if (ex_style & WS_EX_NOACTIVATE.0) != 0
+                    || transparent_hit_test::is_registered(handle)
+                {
                     Some(MA_NOACTIVATE as isize)
                 } else {
                     Some(MA_ACTIVATE as isize)
@@ -116,7 +119,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -387,11 +390,34 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
+        if let Some(mut func) = self.state.callbacks.input.take() {
+            let mut cursor_point = POINT::default();
+            let position = unsafe {
+                if GetCursorPos(&mut cursor_point).is_ok()
+                    && ScreenToClient(handle, &mut cursor_point).as_bool()
+                {
+                    logical_point(
+                        cursor_point.x as f32,
+                        cursor_point.y as f32,
+                        self.state.scale_factor.get(),
+                    )
+                } else {
+                    Point::default()
+                }
+            };
+            let input = PlatformInput::MouseExited(MouseExitEvent {
+                position,
+                pressed_button: None,
+                modifiers: current_modifiers(),
+            });
+            func(input);
+            self.state.callbacks.input.set(Some(func));
+        }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
