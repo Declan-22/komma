@@ -1386,11 +1386,14 @@ fn render_day_timeline(
 
         let is_muted = preview_block.is_some();
         let ev_col = item_chip_color(t, ev);
-        let bg = if is_muted {
-            with_alpha(ev_col, 0.10)
+        let (ev_bg, ev_border, ev_fg) = if let Some(c) = ev.container_color {
+            let tc = t.tag_color(c);
+            (tc.bg, tc.border, tc.fg)
         } else {
-            with_alpha(ev_col, 0.16)
+            (t.accent_bg, t.accent_border, t.accent_text)
         };
+        let (outer_bd, inner_rim, grad_top, grad_bottom) =
+            super::tinted_bevel_colors(t, ev_bg, ev_border, ev_fg);
         let bar_col = if is_muted {
             with_alpha(ev_col, 0.45)
         } else {
@@ -1399,7 +1402,7 @@ fn render_day_timeline(
         let title_col = if is_muted {
             t.text_muted
         } else {
-            t.text_primary
+            ev_fg
         };
 
         let mut blk = div()
@@ -1409,30 +1412,46 @@ fn render_day_timeline(
             .right(px(4.))
             .top(px(top + 1.0))
             .h(px((h - 2.0).max(22.0)))
-            .rounded(rem(7.))
-            .bg(rgba(bg))
+            .rounded(rem(7.5))
             .border_1()
-            .border_color(rgba(with_alpha(ev_col, if is_muted { 0.18 } else { 0.35 })))
+            .border_color(rgba(if is_muted {
+                with_alpha(outer_bd, 0.45)
+            } else {
+                outer_bd
+            }))
             .overflow_hidden()
-            .flex()
-            .flex_row()
-            .items_stretch()
+            .when(is_muted, |el| el.opacity(0.55))
             .child(
                 div()
-                    .w(px(3.))
-                    .my(px(4.))
-                    .ml(px(4.))
-                    .rounded(rem(99.))
-                    .bg(rgba(bar_col)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .px(rem(7.))
-                    .py(rem(3.))
+                    .w_full()
+                    .h_full()
+                    .rounded(rem(6.5))
+                    .border_1()
+                    .border_color(rgba(inner_rim))
+                    .bg(gpui::linear_gradient(
+                        180.0,
+                        gpui::linear_color_stop(rgba(grad_top), 0.0),
+                        gpui::linear_color_stop(rgba(grad_bottom), 1.0),
+                    ))
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_stretch()
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .my(px(4.))
+                            .ml(px(4.))
+                            .rounded(rem(99.))
+                            .bg(rgba(bar_col)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .px(rem(7.))
+                            .py(rem(3.))
+                            .flex()
+                            .flex_col()
                     .justify_center()
                     .child(
                         div()
@@ -1456,6 +1475,7 @@ fn render_day_timeline(
                                 .child(time_str),
                         )
                     }),
+                    ),
             );
 
         if let Some(ref root) = root_for_clicks {
@@ -1467,7 +1487,7 @@ fn render_day_timeline(
             let chkd = ev.checked;
             blk = blk
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(with_alpha(t.accent, 0.24))))
+                .hover(|s| s.border_color(rgba(ev_fg)))
                 .on_clickable(move |_, _, cx| {
                     let _ = root_c.update(cx, |r, cx| match &src {
                         EventSource::NoteBlock { meeting_id, .. } => {

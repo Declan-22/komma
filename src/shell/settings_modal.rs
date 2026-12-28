@@ -3938,7 +3938,7 @@ fn render_voice_typing_shortcuts(
     recording_keys: &[String],
     removing: &[RemovingVoiceTypingShortcut],
     shortcut_error: Option<&str>,
-    focused_control: Option<SettingsModalControl>,
+    _focused_control: Option<SettingsModalControl>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let smooth = |x: f32| {

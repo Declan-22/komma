@@ -324,59 +324,61 @@ pub fn render_sidebar(
                                     }
                                 })
                                 .child(
-                                    div()
-                                        .id(format!("space-toggle-{space_id}"))
-                                        .relative()
-                                        .w(rem(18.))
-                                        .h(rem(18.))
-                                        .rounded(rem(5.))
-                                        .bg(rgba(space_tag.bg))
-                                        .border_1()
-                                        .border_color(rgba(space_tag.border))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_clickable({
-                                            let root = root.clone();
-                                            move |_, _, cx| {
-                                                let _ = root.update(cx, |r, cx| {
-                                                    r.toggle_space_collapsed(space_id, cx)
-                                                });
-                                            }
-                                        })
-                                        // Space icon fades out on hover as rotating chevron fades in
-                                        .when(row_hover < 0.99, |el| {
-                                            el.child(
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .opacity(1.0 - row_hover)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        svg()
-                                                            .data(icon_by_name(&space.icon))
-                                                            .w(rem(12.))
-                                                            .h(rem(12.))
-                                                            .text_color(rgba(space_tag.fg)),
-                                                    ),
-                                            )
-                                        })
-                                        .when(row_hover > 0.01, |el| {
-                                            el.child(
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .opacity(row_hover)
-                                                    .child(render_rotating_chevron(
-                                                        chevron_angle,
-                                                        space_tag.fg,
-                                                    )),
-                                            )
-                                        }),
+                                    super::tinted_bevel_box(
+                                        &t_copy,
+                                        space_tag.bg,
+                                        space_tag.border,
+                                        space_tag.fg,
+                                        5.5,
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h_full()
+                                            // Space icon fades out on hover as rotating chevron fades in
+                                            .when(row_hover < 0.99, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .opacity(1.0 - row_hover)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            svg()
+                                                                .data(icon_by_name(&space.icon))
+                                                                .w(rem(11.))
+                                                                .h(rem(11.))
+                                                                .text_color(rgba(space_tag.fg)),
+                                                        ),
+                                                )
+                                            })
+                                            .when(row_hover > 0.01, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .opacity(row_hover)
+                                                        .child(render_rotating_chevron(
+                                                            chevron_angle,
+                                                            space_tag.fg,
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .id(format!("space-toggle-{space_id}"))
+                                    .relative()
+                                    .w(rem(18.))
+                                    .h(rem(18.))
+                                    .cursor_pointer()
+                                    .on_clickable({
+                                        let root = root.clone();
+                                        move |_, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.toggle_space_collapsed(space_id, cx)
+                                            });
+                                        }
+                                    }),
                                 )
                                 .child(
                                     div()

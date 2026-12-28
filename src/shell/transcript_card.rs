@@ -2620,30 +2620,22 @@ pub fn render_transcript_header_actions(
                                                                     .items_center()
                                                                     .gap(rem(7.))
                                                                     .child(
-                                                                        div()
-                                                                            .w(rem(16.))
-                                                                            .h(rem(16.))
-                                                                            .rounded(rem(5.))
-                                                                            .bg(rgba(acc.bg))
-                                                                            .border_1()
-                                                                            .border_color(rgba(
-                                                                                acc.border,
-                                                                            ))
-                                                                            .flex_shrink_0()
-                                                                            .flex()
-                                                                            .items_center()
-                                                                            .justify_center()
-                                                                            .child(
-                                                                                svg()
-                                                                                    .data(sp_icon)
-                                                                                    .w(rem(10.))
-                                                                                    .h(rem(10.))
-                                                                                    .text_color(
-                                                                                        rgba(
-                                                                                            acc.text,
-                                                                                        ),
-                                                                                    ),
-                                                                            ),
+                                                                        super::tinted_bevel_box(
+                                                                            &t_copy,
+                                                                            acc.bg,
+                                                                            acc.border,
+                                                                            acc.text,
+                                                                            5.5,
+                                                                            svg()
+                                                                                .data(sp_icon)
+                                                                                .w(rem(9.5))
+                                                                                .h(rem(9.5))
+                                                                                .text_color(
+                                                                                    rgba(acc.text),
+                                                                                ),
+                                                                        )
+                                                                        .w(rem(16.))
+                                                                        .h(rem(16.)),
                                                                     )
                                                                     .child(
                                                                         div()

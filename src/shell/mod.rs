@@ -177,6 +177,119 @@ pub fn render_dashed_divider(color: u32, inset_x: f32, margin_y: f32) -> AnyElem
         .into_any_element()
 }
 
+/// Computes `(outer_border, inner_rim, grad_top, grad_bottom)` for Komma's glossy
+/// double-bevel tinted chips and colored icon containers in both Light and Dark themes.
+pub fn tinted_bevel_colors(
+    t: &crate::theme::Theme,
+    bg: u32,
+    border: u32,
+    fg: u32,
+) -> (u32, u32, u32, u32) {
+    use crate::theme::lerp_rgb;
+    if t.is_dark() {
+        // High-contrast 1px alternation for dark mode:
+        // crisp saturated outer border -> deep dark recessed inner rim -> top-to-bottom tinted gradient.
+        // Opposite luminance between the two 1px rings keeps them razor-sharp even on 18px icons.
+        let outer = lerp_rgb(border, fg, 0.34);
+        let inner_rim = lerp_rgb(bg, 0x000000ff, 0.56);
+        let grad_top = lerp_rgb(bg, fg, 0.18);
+        let grad_bottom = lerp_rgb(bg, 0x000000ff, 0.20);
+        (outer, inner_rim, grad_top, grad_bottom)
+    } else {
+        let outer = border;
+        let inner_rim = lerp_rgb(bg, 0xffffffff, 0.80);
+        let grad_top = lerp_rgb(bg, 0xffffffff, 0.50);
+        let grad_bottom = lerp_rgb(bg, border, 0.24);
+        (outer, inner_rim, grad_top, grad_bottom)
+    }
+}
+
+/// Fixed-size colored icon container with a 1px outer border, 1px lighter inner bevel rim,
+/// and subtle top-to-bottom tinted vertical gradient.
+pub fn tinted_bevel_box(
+    t: &crate::theme::Theme,
+    bg: u32,
+    border: u32,
+    fg: u32,
+    outer_radius_rem: f32,
+    inner: impl IntoElement,
+) -> gpui::Div {
+    tinted_bevel_box_with_border(t, bg, border, fg, outer_radius_rem, 1.0, inner)
+}
+
+/// Fixed-size colored icon container with custom `border_px` thickness on both the outer
+/// border and the inner bevel rim (e.g. `2.0` for larger 32px collection header badges).
+pub fn tinted_bevel_box_with_border(
+    t: &crate::theme::Theme,
+    bg: u32,
+    border: u32,
+    fg: u32,
+    outer_radius_rem: f32,
+    border_px: f32,
+    inner: impl IntoElement,
+) -> gpui::Div {
+    let (outer_border, inner_rim, grad_top, grad_bottom) = tinted_bevel_colors(t, bg, border, fg);
+    let inner_r = (outer_radius_rem - border_px).max(2.0);
+    div()
+        .rounded(rem(outer_radius_rem))
+        .border(px(border_px))
+        .border_color(rgba(outer_border))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .child(
+            div()
+                .w_full()
+                .h_full()
+                .rounded(rem(inner_r))
+                .border(px(border_px))
+                .border_color(rgba(inner_rim))
+                .bg(gpui::linear_gradient(
+                    180.0,
+                    gpui::linear_color_stop(rgba(grad_top), 0.0),
+                    gpui::linear_color_stop(rgba(grad_bottom), 1.0),
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(inner),
+        )
+}
+
+/// Auto-sized inline tinted chip / pill with a 1px outer border, 1px lighter inner bevel rim,
+/// and subtle top-to-bottom tinted vertical gradient.
+pub fn tinted_bevel_pill(
+    t: &crate::theme::Theme,
+    bg: u32,
+    border: u32,
+    fg: u32,
+    outer_radius_rem: f32,
+    inner: impl IntoElement,
+) -> gpui::Div {
+    let (outer_border, inner_rim, grad_top, grad_bottom) = tinted_bevel_colors(t, bg, border, fg);
+    let inner_r = (outer_radius_rem - 1.0).max(2.0);
+    div()
+        .rounded(rem(outer_radius_rem))
+        .border_1()
+        .border_color(rgba(outer_border))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .child(
+            div()
+                .rounded(rem(inner_r))
+                .border_1()
+                .border_color(rgba(inner_rim))
+                .bg(gpui::linear_gradient(
+                    180.0,
+                    gpui::linear_color_stop(rgba(grad_top), 0.0),
+                    gpui::linear_color_stop(rgba(grad_bottom), 1.0),
+                ))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(inner),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     const ALLOWED_CATEGORIES: &[&str] = &[

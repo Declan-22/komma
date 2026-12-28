@@ -40,10 +40,9 @@ const PICKER_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wid
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m5 13.26l2.586 2.697C8.252 16.652 8.586 17 9 17s.748-.348 1.414-1.043L19 7" />
 </svg>"#;
 
-const EDIT_BADGE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 36 36">
-	<path d="M0 0h36v36H0z" fill="none" />
-	<path fill="currentColor" d="m4.22 23.2l-1.9 8.2a2.06 2.06 0 0 0 2 2.5a2 2 0 0 0 .43 0L13 32l15.84-15.78L20 7.4Z" />
-	<path fill="currentColor" d="m33.82 8.32l-5.9-5.9a2.07 2.07 0 0 0-2.92 0L21.72 5.7l8.83 8.83l3.28-3.28a2.07 2.07 0 0 0-.01-2.93" />
+const EDIT_BADGE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 16 16">
+	<path d="M0 0h16v16H0z" fill="none" />
+	<path fill="currentColor" d="M14.236 1.764a2.62 2.62 0 0 0-3.707 0L2.657 9.635a2.96 2.96 0 0 0-.772 1.355l-.87 3.386a.5.5 0 0 0 .61.608l3.385-.869a2.95 2.95 0 0 0 1.354-.772l7.872-7.872a2.62 2.62 0 0 0 0-3.707m-3 .707a1.621 1.621 0 1 1 2.293 2.293l-.779.779l-2.293-2.293zM9.75 3.957l2.293 2.293l-6.386 6.386a1.95 1.95 0 0 1-.896.51l-2.567.66l.66-2.567a1.94 1.94 0 0 1 .51-.896z" />
 </svg>"#;
 
 fn date_bucket_label_for_today(timestamp_secs: i64, today: NaiveDate) -> String {
@@ -533,6 +532,8 @@ pub fn render_collection_page(
             let tag = t.tag_color(fl.color);
             let folder_id = fl.id;
             let desc_fade = fades.get("col-desc-btn").copied().unwrap_or(0.0);
+            let icon_hov = fades.get("col-icon-badge-hov").copied().unwrap_or(0.0);
+            let edit_icon_fg = if t.is_dark() { t.bg_canvas } else { 0xffffffff };
             inner = inner
                 .child(
                     div()
@@ -551,37 +552,60 @@ pub fn render_collection_page(
                                 .min_w(px(0.))
                                 .child(
                                     div()
+                                        .id("collection-icon-badge-wrap")
                                         .relative()
+                                        .on_hover({
+                                            let root = root.clone();
+                                            move |hovered, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        "col-icon-badge-hov",
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
                                         .child(
-                                            div()
-                                                .id("collection-icon-badge")
-                                                .relative()
-                                                .w(rem(32.))
-                                                .h(rem(32.))
-                                                .rounded(rem(8.))
-                                                .bg(rgba(tag.bg))
-                                                .border(px(2.))
-                                                .border_color(rgba(tag.border))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.border_color(rgba(t.border_strong)))
-                                                .on_clickable({
-                                                    let root = root.clone();
-                                                    move |_, _, cx| {
-                                                        let _ = root.update(cx, |r, cx| {
-                                                            r.toggle_icon_picker(cx)
-                                                        });
-                                                    }
-                                                })
-                                                .child(
-                                                    svg()
-                                                        .data(icon_by_name(&fl.icon))
-                                                        .w(rem(16.))
-                                                        .h(rem(16.))
-                                                        .text_color(rgba(tag.fg)),
-                                                ),
+                                            super::tinted_bevel_box_with_border(
+                                                t,
+                                                tag.bg,
+                                                tag.border,
+                                                tag.fg,
+                                                9.0,
+                                                1.5,
+                                                svg()
+                                                    .data(icon_by_name(&fl.icon))
+                                                    .w(rem(16.))
+                                                    .h(rem(16.))
+                                                    .text_color(rgba(tag.fg)),
+                                            )
+                                            .id("collection-icon-badge")
+                                            .relative()
+                                            .w(rem(32.))
+                                            .h(rem(32.))
+                                            .cursor_pointer()
+                                            .when(icon_hov > 0.005, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(rem(9.))
+                                                        .bg(rgba(with_alpha(
+                                                            t.text_primary,
+                                                            icon_hov
+                                                                * if t.is_dark() { 0.14 } else { 0.06 },
+                                                        ))),
+                                                )
+                                            })
+                                            .on_clickable({
+                                                let root = root.clone();
+                                                move |_, _, cx| {
+                                                    let _ = root.update(cx, |r, cx| {
+                                                        r.toggle_icon_picker(cx)
+                                                    });
+                                                }
+                                            }),
                                         )
                                         .child(
                                             div()
@@ -619,22 +643,11 @@ pub fn render_collection_page(
                                                         .items_center()
                                                         .justify_center()
                                                         .child(
-                                                            div()
-                                                                .relative()
-                                                                .left(px(1.))
-                                                                .top(px(-1.))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .child(
-                                                                    svg()
-                                                                        .data(EDIT_BADGE_ICON)
-                                                                        .w(rem(7.))
-                                                                        .h(rem(7.))
-                                                                        .text_color(rgba(
-                                                                            0xffffffff,
-                                                                        )),
-                                                                ),
+                                                            svg()
+                                                                .data(EDIT_BADGE_ICON)
+                                                                .w(rem(7.5))
+                                                                .h(rem(7.5))
+                                                                .text_color(rgba(edit_icon_fg)),
                                                         ),
                                                 ),
                                         )
@@ -717,6 +730,8 @@ pub fn render_collection_page(
         }
         CollectionKind::Space(sp, folder_count) => {
             let tag = t.tag_color(sp.color);
+            let icon_hov = fades.get("col-icon-badge-hov").copied().unwrap_or(0.0);
+            let edit_icon_fg = if t.is_dark() { t.bg_canvas } else { 0xffffffff };
             inner = inner
                 .child(
                     div()
@@ -735,37 +750,60 @@ pub fn render_collection_page(
                                 .min_w(px(0.))
                                 .child(
                                     div()
+                                        .id("collection-icon-badge-wrap")
                                         .relative()
+                                        .on_hover({
+                                            let root = root.clone();
+                                            move |hovered, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        "col-icon-badge-hov",
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
                                         .child(
-                                            div()
-                                                .id("collection-icon-badge")
-                                                .relative()
-                                                .w(rem(32.))
-                                                .h(rem(32.))
-                                                .rounded(rem(8.))
-                                                .bg(rgba(tag.bg))
-                                                .border(px(2.))
-                                                .border_color(rgba(tag.border))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.border_color(rgba(t.border_strong)))
-                                                .on_clickable({
-                                                    let root = root.clone();
-                                                    move |_, _, cx| {
-                                                        let _ = root.update(cx, |r, cx| {
-                                                            r.toggle_icon_picker(cx)
-                                                        });
-                                                    }
-                                                })
-                                                .child(
-                                                    svg()
-                                                        .data(icon_by_name(&sp.icon))
-                                                        .w(rem(16.))
-                                                        .h(rem(16.))
-                                                        .text_color(rgba(tag.fg)),
-                                                ),
+                                            super::tinted_bevel_box_with_border(
+                                                t,
+                                                tag.bg,
+                                                tag.border,
+                                                tag.fg,
+                                                9.0,
+                                                1.5,
+                                                svg()
+                                                    .data(icon_by_name(&sp.icon))
+                                                    .w(rem(16.))
+                                                    .h(rem(16.))
+                                                    .text_color(rgba(tag.fg)),
+                                            )
+                                            .id("collection-icon-badge")
+                                            .relative()
+                                            .w(rem(32.))
+                                            .h(rem(32.))
+                                            .cursor_pointer()
+                                            .when(icon_hov > 0.005, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(rem(9.))
+                                                        .bg(rgba(with_alpha(
+                                                            t.text_primary,
+                                                            icon_hov
+                                                                * if t.is_dark() { 0.14 } else { 0.06 },
+                                                        ))),
+                                                )
+                                            })
+                                            .on_clickable({
+                                                let root = root.clone();
+                                                move |_, _, cx| {
+                                                    let _ = root.update(cx, |r, cx| {
+                                                        r.toggle_icon_picker(cx)
+                                                    });
+                                                }
+                                            }),
                                         )
                                         .child(
                                             div()
@@ -803,22 +841,11 @@ pub fn render_collection_page(
                                                         .items_center()
                                                         .justify_center()
                                                         .child(
-                                                            div()
-                                                                .relative()
-                                                                .left(px(1.))
-                                                                .top(px(-1.))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .child(
-                                                                    svg()
-                                                                        .data(EDIT_BADGE_ICON)
-                                                                        .w(rem(7.))
-                                                                        .h(rem(7.))
-                                                                        .text_color(rgba(
-                                                                            0xffffffff,
-                                                                        )),
-                                                                ),
+                                                            svg()
+                                                                .data(EDIT_BADGE_ICON)
+                                                                .w(rem(7.5))
+                                                                .h(rem(7.5))
+                                                                .text_color(rgba(edit_icon_fg)),
                                                         ),
                                                 ),
                                         )

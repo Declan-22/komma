@@ -690,50 +690,38 @@ pub fn render_create_modal(
                                     })
                                     // Clickable icon + color badge button
                                     .child(
-                                        div()
-                                            .id("modal-icon-trigger")
-                                            .w(rem(24.))
-                                            .h(rem(24.))
-                                            .rounded(rem(6.))
-                                            .bg(rgba(badge_bg))
-                                            .border(px(if focused_control
-                                                == Some(CreateModalControl::IconTrigger)
-                                            {
-                                                1.5
-                                            } else {
-                                                1.0
-                                            }))
-                                            .border_color(rgba(if focused_control
-                                                == Some(CreateModalControl::IconTrigger)
-                                            {
-                                                t.accent
-                                            } else {
-                                                badge_border
-                                            }))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_clickable({
-                                                let root = root.clone();
-                                                move |_, _, cx| {
-                                                    let _ = root.update(cx, |r, cx| {
-                                                        r.toggle_modal_icon_picker(cx)
-                                                    });
-                                                }
-                                            })
-                                            .child(
-                                                svg()
-                                                    .data(if is_speaker {
-                                                        speaker_icon_by_name(&modal.icon)
-                                                    } else {
-                                                        icon_by_name(&modal.icon)
-                                                    })
-                                                    .w(rem(14.))
-                                                    .h(rem(14.))
-                                                    .text_color(rgba(badge_fg)),
-                                            ),
+                                        super::tinted_bevel_box(
+                                            t,
+                                            badge_bg,
+                                            badge_border,
+                                            badge_fg,
+                                            6.5,
+                                            svg()
+                                                .data(if is_speaker {
+                                                    speaker_icon_by_name(&modal.icon)
+                                                } else {
+                                                    icon_by_name(&modal.icon)
+                                                })
+                                                .w(rem(13.5))
+                                                .h(rem(13.5))
+                                                .text_color(rgba(badge_fg)),
+                                        )
+                                        .id("modal-icon-trigger")
+                                        .w(rem(24.))
+                                        .h(rem(24.))
+                                        .cursor_pointer()
+                                        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep trigger press from dismissing open popover before click toggle
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_clickable({
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_modal_icon_picker(cx)
+                                                });
+                                            }
+                                        }),
                                     )
                                     // Interactive name text field (click/drag/double-click/select)
                                     .child(render_text_field_content(
@@ -783,10 +771,7 @@ pub fn render_create_modal(
                                 modal.picker_open
                                     || fades.get("cm-icon-pop").copied().unwrap_or(0.0) > 0.005,
                                 |el| {
-                                    let p = fades
-                                        .get("cm-icon-pop")
-                                        .copied()
-                                        .unwrap_or(if modal.picker_open { 1.0 } else { 0.0 });
+                                    let p = fades.get("cm-icon-pop").copied().unwrap_or(0.0);
                                     el.child(render_icon_color_popover(
                                         &t_copy,
                                         root.clone(),
@@ -949,6 +934,10 @@ pub fn render_create_modal(
                                                 });
                                             }
                                         })
+                                        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep trigger press from dismissing open dropdown before click toggle
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .child(
                                             div()
                                                 .flex()
@@ -956,23 +945,20 @@ pub fn render_create_modal(
                                                 .items_center()
                                                 .gap(rem(8.))
                                                 .child(
-                                                    div()
-                                                        .w(rem(22.))
-                                                        .h(rem(22.))
-                                                        .rounded(rem(5.))
-                                                        .bg(rgba(sp_tag.bg))
-                                                        .border_1()
-                                                        .border_color(rgba(sp_tag.border))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(
-                                                            svg()
-                                                                .data(icon_by_name(&sp.icon))
-                                                                .w(rem(12.))
-                                                                .h(rem(12.))
-                                                                .text_color(rgba(sp_tag.fg)),
-                                                        ),
+                                                    super::tinted_bevel_box(
+                                                        t,
+                                                        sp_tag.bg,
+                                                        sp_tag.border,
+                                                        sp_tag.fg,
+                                                        5.5,
+                                                        svg()
+                                                            .data(icon_by_name(&sp.icon))
+                                                            .w(rem(11.5))
+                                                            .h(rem(11.5))
+                                                            .text_color(rgba(sp_tag.fg)),
+                                                    )
+                                                    .w(rem(22.))
+                                                    .h(rem(22.)),
                                                 )
                                                 .child(
                                                     div()
@@ -995,9 +981,7 @@ pub fn render_create_modal(
                                     modal.space_dropdown_open
                                         || fades.get("cm-space-dd").copied().unwrap_or(0.0) > 0.005,
                                     |wrap| {
-                                        let p = fades.get("cm-space-dd").copied().unwrap_or(
-                                            if modal.space_dropdown_open { 1.0 } else { 0.0 },
-                                        );
+                                        let p = fades.get("cm-space-dd").copied().unwrap_or(0.0);
                                         wrap.child(render_space_dropdown(
                                             &t_copy,
                                             root.clone(),
@@ -1079,6 +1063,10 @@ pub fn render_create_modal(
                                                 });
                                             }
                                         })
+                                        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep trigger press from dismissing open dropdown before click toggle
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .child(
                                             div()
                                                 .flex()
@@ -1114,9 +1102,7 @@ pub fn render_create_modal(
                                     modal.template_dropdown_open
                                         || fades.get("cm-tpl-dd").copied().unwrap_or(0.0) > 0.005,
                                     |wrap| {
-                                        let p = fades.get("cm-tpl-dd").copied().unwrap_or(
-                                            if modal.template_dropdown_open { 1.0 } else { 0.0 },
-                                        );
+                                        let p = fades.get("cm-tpl-dd").copied().unwrap_or(0.0);
                                         wrap.child(render_template_dropdown(
                                             &t_copy,
                                             root.clone(),
@@ -1535,23 +1521,20 @@ fn render_space_dropdown(
                         let _ = root_c.update(cx, |r, cx| r.set_modal_space(sid, cx));
                     })
                     .child(
-                        div()
-                            .w(rem(20.))
-                            .h(rem(20.))
-                            .rounded(rem(5.))
-                            .bg(rgba(sp_tag.bg))
-                            .border_1()
-                            .border_color(rgba(sp_tag.border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .data(icon_by_name(&sp.icon))
-                                    .w(rem(12.))
-                                    .h(rem(12.))
-                                    .text_color(rgba(sp_tag.fg)),
-                            ),
+                        super::tinted_bevel_box(
+                            &t_copy,
+                            sp_tag.bg,
+                            sp_tag.border,
+                            sp_tag.fg,
+                            5.5,
+                            svg()
+                                .data(icon_by_name(&sp.icon))
+                                .w(rem(11.5))
+                                .h(rem(11.5))
+                                .text_color(rgba(sp_tag.fg)),
+                        )
+                        .w(rem(20.))
+                        .h(rem(20.)),
                     )
                     .child(
                         div()
@@ -2436,43 +2419,46 @@ pub fn render_speaker_merge_modal(
                                                     t_copy.unknown_speaker.text,
                                                 )
                                             };
-                                        div()
-                                            .pl(rem(7.))
-                                            .pr(rem(3.))
-                                            .py(rem(3.))
-                                            .rounded(rem(7.))
-                                            .bg(rgba(chip_bg))
-                                            .border_1()
-                                            .border_color(rgba(chip_bd))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(rem(5.))
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_UI)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_size(rem(11.5))
-                                                    .text_color(rgba(chip_fg))
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h(rem(17.))
-                                                    .min_w(rem(17.))
-                                                    .px(rem(if g.selected_count >= 10 { 4.5 } else { 0. }))
-                                                    .rounded(rem(4.5))
-                                                    .bg(rgba(chip_bd))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .font_family(FONT_UI)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_size(rem(10.5))
-                                                    .line_height(rem(10.5))
-                                                    .text_color(rgba(chip_fg))
-                                                    .child(g.selected_count.to_string()),
-                                            )
+                                        super::tinted_bevel_pill(
+                                            &t_copy,
+                                            chip_bg,
+                                            chip_bd,
+                                            chip_fg,
+                                            7.5,
+                                            div()
+                                                .pl(rem(7.))
+                                                .pr(rem(3.))
+                                                .py(rem(2.5))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(rem(5.))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(11.5))
+                                                        .text_color(rgba(chip_fg))
+                                                        .child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(rem(17.))
+                                                        .min_w(rem(17.))
+                                                        .px(rem(if g.selected_count >= 10 { 4.5 } else { 0. }))
+                                                        .rounded(rem(4.5))
+                                                        .bg(rgba(chip_bd))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_size(rem(10.5))
+                                                        .line_height(rem(10.5))
+                                                        .text_color(rgba(chip_fg))
+                                                        .child(g.selected_count.to_string()),
+                                                ),
+                                        )
                                     })),
                             ),
                     )

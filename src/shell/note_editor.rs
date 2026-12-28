@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, HighlightStyle, Hsla,
@@ -2397,24 +2398,20 @@ fn render_speaker_picker(
                             .gap(rem(8.))
                             .min_w(px(0.))
                             .child(
-                                div()
-                                    .w(rem(16.))
-                                    .h(rem(16.))
-                                    .rounded(rem(5.))
-                                    .bg(rgba(acc.bg))
-                                    .border_1()
-                                    .border_color(rgba(acc.border))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .data(sp_icon)
-                                            .w(rem(10.))
-                                            .h(rem(10.))
-                                            .text_color(rgba(acc.text)),
-                                    ),
+                                super::tinted_bevel_box(
+                                    &t_copy,
+                                    acc.bg,
+                                    acc.border,
+                                    acc.text,
+                                    5.5,
+                                    svg()
+                                        .data(sp_icon)
+                                        .w(rem(9.5))
+                                        .h(rem(9.5))
+                                        .text_color(rgba(acc.text)),
+                                )
+                                .w(rem(16.))
+                                .h(rem(16.)),
                             )
                             .child(
                                 div()
@@ -2582,61 +2579,73 @@ fn render_speaker_chip(
     };
     let hov_key = format!("spk-chip-hov-{block_idx}-{chip_idx}");
     let hov = fades.get(&hov_key).copied().unwrap_or(0.0);
-    let bg = lerp_rgb(base_bg, t.text_primary, hov * 0.10);
     let name_owned = name.to_string();
     let root_h = root.clone();
 
-    div()
-        .id(format!("spk-chip-{block_idx}-{chip_idx}-{name}"))
-        .h(rem(20.))
-        .px(rem(5.5))
-        .rounded(rem(6.))
-        .bg(rgba(bg))
-        .border_1()
-        .border_color(rgba(border))
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(rem(4.))
-        .on_hover(move |hovered, _, cx| {
-            let _ = root_h.update(cx, |r, cx| {
-                r.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
-            });
-        })
-        .on_clickable(move |_, _, cx| {
-            let _ = root.update(cx, |r, cx| r.open_speaker_from_chip(&name_owned, cx));
-        })
-        .when_some(icon, |el, ic| {
-            el.child(
-                svg()
-                    .data(ic)
-                    .w(rem(11.))
-                    .h(rem(11.))
-                    .flex_shrink_0()
-                    .text_color(rgba(fg)),
-            )
-        })
-        .when(icon.is_none(), |el| {
-            el.child(
+    super::tinted_bevel_pill(
+        t,
+        base_bg,
+        border,
+        fg,
+        7.0,
+        div()
+            .h(rem(18.))
+            .px(rem(5.5))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(rem(4.))
+            .when_some(icon, |el, ic| {
+                el.child(
+                    svg()
+                        .data(ic)
+                        .w(rem(11.))
+                        .h(rem(11.))
+                        .flex_shrink_0()
+                        .text_color(rgba(fg)),
+                )
+            })
+            .when(icon.is_none(), |el| {
+                el.child(
+                    div()
+                        .w(rem(6.))
+                        .h(rem(6.))
+                        .rounded_full()
+                        .bg(rgba(fg))
+                        .flex_shrink_0(),
+                )
+            })
+            .child(
                 div()
-                    .w(rem(6.))
-                    .h(rem(6.))
-                    .rounded_full()
-                    .bg(rgba(fg))
-                    .flex_shrink_0(),
-            )
-        })
-        .child(
+                    .font_family(FONT_UI)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(rem(12.5))
+                    .line_height(rem(16.))
+                    .text_color(rgba(fg))
+                    .child(name.to_string()),
+            ),
+    )
+    .id(format!("spk-chip-{block_idx}-{chip_idx}-{name}"))
+    .relative()
+    .cursor_pointer()
+    .when(hov > 0.005, |el| {
+        el.child(
             div()
-                .font_family(FONT_UI)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(rem(12.5))
-                .line_height(rem(16.))
-                .text_color(rgba(fg))
-                .child(name.to_string()),
+                .absolute()
+                .inset_0()
+                .rounded(rem(7.))
+                .bg(rgba(with_alpha(t.text_primary, hov * 0.14))),
         )
-        .into_any_element()
+    })
+    .on_hover(move |hovered, _, cx| {
+        let _ = root_h.update(cx, |r, cx| {
+            r.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
+        });
+    })
+    .on_clickable(move |_, _, cx| {
+        let _ = root.update(cx, |r, cx| r.open_speaker_from_chip(&name_owned, cx));
+    })
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3353,10 +3362,213 @@ fn render_shimmer_text(
         .into_any_element()
 }
 
-pub const ENHANCE_BANNER_FADE_SECS: f32 = 0.18;
-pub const ENHANCE_BANNER_SLIDE_SECS: f32 = 0.22;
+const ENHANCE_ICON_LOAD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M20.5 5.5h-11C5.787 5.5 3 8.185 3 12m.5 6.5h11c3.713 0 6.5-2.685 6.5-6.5" />
+		<path d="M18.5 3S21 4.841 21 5.5S18.5 8 18.5 8m-13 8S3 17.841 3 18.5S5.5 21 5.5 21" />
+	</g>
+</svg>"#;
+
+const ENHANCE_ICON_READ: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 14.5h10m-10-5h6m3.5 12c.93 0 1.394 0 1.78-.077a4 4 0 0 0 3.143-3.143c.077-.386.077-.85.077-1.78m-14 5c-.93 0-1.394 0-1.78-.077a4 4 0 0 1-3.143-3.143c-.077-.386-.077-.85-.077-1.78m5-14c-.93 0-1.394 0-1.78.077A4 4 0 0 0 2.577 5.72C2.5 6.106 2.5 6.57 2.5 7.5M19 3.438V5m0 0v1.563M19 5h-1.25M19 5h1.25m1.25 0l-1.084-.361a1.67 1.67 0 0 1-1.055-1.055L19 2.5l-.361 1.084a1.67 1.67 0 0 1-1.055 1.055L16.5 5l1.084.361c.498.166.889.557 1.055 1.055L19 7.5l.361-1.084a1.67 1.67 0 0 1 1.055-1.055z" />
+</svg>"#;
+
+const ENHANCE_ICON_DRAFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-width="1.5">
+		<path stroke-linecap="round" stroke-linejoin="round" d="M19.75 11v-1c0-3.771 0-5.657-1.171-6.828S15.52 2 11.75 2h-1C6.98 2 5.093 2 3.922 3.172S2.75 6.229 2.75 10v4c0 3.771 0 5.657 1.172 6.828S6.979 22 10.75 22" />
+		<path stroke-linecap="round" d="M7.25 7h8m-8 5h8" />
+		<path stroke-linejoin="round" d="M13.25 20.827V22h1.174c.409 0 .614 0 .798-.076s.329-.221.618-.51l4.824-4.825c.273-.273.41-.41.482-.556c.139-.28.139-.61 0-.89c-.073-.147-.21-.283-.482-.556c-.274-.273-.41-.41-.557-.483a1 1 0 0 0-.89 0c-.147.073-.284.21-.556.483l-4.824 4.824c-.29.289-.434.434-.51.618s-.077.388-.077.798Z" />
+	</g>
+</svg>"#;
+
+const ENHANCE_ICON_WRITE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m15 6.5l3 3M4.276 21.34L3 21.5l.16-1.276c.168-1.35.253-2.024.546-2.623s.773-1.08 1.735-2.042L16.775 4.225a2.475 2.475 0 0 1 3.5 3.5L8.941 19.059c-.962.961-1.442 1.442-2.042 1.735s-1.273.378-2.623.546M6 3.625V5.5m0 0v1.875M6 5.5H4.5m1.5 0h1.5m1.5 0l-1.301-.434a2 2 0 0 1-1.265-1.265L6 2.5l-.434 1.301a2 2 0 0 1-1.265 1.265L3 5.5l1.301.434a2 2 0 0 1 1.265 1.265L6 8.5l.434-1.301a2 2 0 0 1 1.265-1.265zm10 10.75v1.25m0 0v1.25m0-1.25h-1m1 0h1m1 0l-.867-.29a1.33 1.33 0 0 1-.844-.843L19 15.5l-.29.867a1.33 1.33 0 0 1-.843.844L17 17.5l.867.29c.399.132.711.444.844.843L19 19.5l.29-.867a1.33 1.33 0 0 1 .843-.844z" />
+</svg>"#;
+
+const ENHANCE_ICON_GROUND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5" d="M17.992 5.75c2.21 0 4 1.885 4 4.211c0 3.065-1.414 5.782-3.592 7.469c-.783.606-1.175.909-1.441.797a.5.5 0 0 1-.208-.162c-.174-.232.053-.775.505-1.862c.245-.588.367-.881.321-1.167a.8.8 0 0 0-.084-.272c-.123-.262-.612-.579-1.591-1.212c-1.146-.74-1.91-2.072-1.91-3.591c0-1.49.735-2.8 1.845-3.548a3.84 3.84 0 0 1 2.155-.663Zm-12 0c2.21 0 4 1.885 4 4.211c0 3.065-1.414 5.782-3.592 7.469c-.783.606-1.175.909-1.441.797a.5.5 0 0 1-.208-.162c-.174-.232.053-.775.505-1.862c.245-.588.367-.881.321-1.167a.8.8 0 0 0-.084-.272c-.123-.262-.612-.579-1.591-1.212c-1.146-.74-1.91-2.072-1.91-3.591c0-1.49.735-2.8 1.845-3.548a3.84 3.84 0 0 1 2.155-.663Z" clip-rule="evenodd" />
+</svg>"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnhanceStepKind {
+    LoadModel,
+    ReadContext,
+    Draft,
+    WriteNotes,
+    GroundCitations,
+}
+
+impl EnhanceStepKind {
+    fn icon_svg(self) -> &'static [u8] {
+        match self {
+            EnhanceStepKind::LoadModel => ENHANCE_ICON_LOAD,
+            EnhanceStepKind::ReadContext => ENHANCE_ICON_READ,
+            EnhanceStepKind::Draft => ENHANCE_ICON_DRAFT,
+            EnhanceStepKind::WriteNotes => ENHANCE_ICON_WRITE,
+            EnhanceStepKind::GroundCitations => ENHANCE_ICON_GROUND,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EnhanceStep {
+    pub kind: EnhanceStepKind,
+    pub label: String,
+    pub detail: Option<String>,
+    pub active: bool,
+    pub appeared_at: Instant,
+}
+
+pub const ENHANCE_STEP_ENTER_SECS: f32 = 0.22;
+pub const ENHANCE_BANNER_FADE_SECS: f32 = 0.22;
+pub const ENHANCE_BANNER_SLIDE_SECS: f32 = 0.26;
 pub const ENHANCE_BANNER_EXIT_TOTAL_SECS: f32 =
     ENHANCE_BANNER_FADE_SECS + ENHANCE_BANNER_SLIDE_SECS;
+
+fn render_enhance_timeline(
+    t: &Theme,
+    steps: &[EnhanceStep],
+    display_secs: f32,
+    banner_opacity: f32,
+    height_frac: f32,
+    reduced_motion: bool,
+) -> AnyElement {
+    let ease_out = |p: f32| {
+        let inv = 1.0 - p.clamp(0.0, 1.0);
+        1.0 - inv * inv * inv
+    };
+
+    let row_h = 20.0_f32;
+    let conn_h = 10.0_f32;
+    let bottom_pad = 8.0_f32;
+
+    let mut total_h = 0.0_f32;
+    let mut rows = div().w_full().flex().flex_col();
+
+    for (i, step) in steps.iter().enumerate() {
+        let enter_p = if reduced_motion {
+            1.0
+        } else {
+            ease_out((step.appeared_at.elapsed().as_secs_f32() / ENHANCE_STEP_ENTER_SECS).clamp(0.0, 1.0))
+        };
+        let step_alpha = (banner_opacity * enter_p).clamp(0.0, 1.0);
+        let seg_h = if i == 0 {
+            row_h * enter_p
+        } else {
+            (conn_h + row_h) * enter_p
+        };
+        total_h += seg_h;
+
+        let icon_col = if step.active {
+            with_alpha(t.text_secondary, step_alpha)
+        } else {
+            with_alpha(t.text_muted, step_alpha)
+        };
+
+        let mut step_block = div()
+            .w_full()
+            .h(rem(seg_h))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_end();
+
+        if i > 0 {
+            step_block = step_block.child(
+                div()
+                    .w(rem(16.))
+                    .h(rem(conn_h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(rem(conn_h - 2.0))
+                            .bg(rgba(with_alpha(t.border_color, step_alpha))),
+                    ),
+            );
+        }
+
+        step_block = step_block.child(
+            div()
+                .w_full()
+                .h(rem(row_h))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(8.))
+                .child(
+                    div()
+                        .w(rem(16.))
+                        .h(rem(16.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .data(step.kind.icon_svg())
+                                .w(rem(14.))
+                                .h(rem(14.))
+                                .text_color(rgba(icon_col)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(7.))
+                        .child(if step.active && !reduced_motion {
+                            render_shimmer_text(
+                                &step.label,
+                                display_secs,
+                                t.text_faint,
+                                t.text_primary,
+                                step_alpha,
+                            )
+                        } else {
+                            div()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::NORMAL)
+                                .text_size(rem(12.5))
+                                .text_color(rgba(with_alpha(t.text_secondary, step_alpha)))
+                                .child(step.label.clone())
+                                .into_any_element()
+                        })
+                        .when_some(step.detail.as_deref().filter(|d| !d.is_empty()), |el, d| {
+                            el.child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_size(rem(12.))
+                                    .text_color(rgba(with_alpha(t.text_faint, step_alpha)))
+                                    .child(d.to_string()),
+                            )
+                        }),
+                ),
+        );
+
+        rows = rows.child(step_block);
+    }
+
+    let container_h = (total_h + bottom_pad) * height_frac.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(rem(container_h))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .child(rows)
+        .into_any_element()
+}
 
 /// AI-generated text in `text_muted` while reused user notes stay `text_primary`,
 /// and 100% verbatim transcript quote hover cards powered by `crate::enhance::ground_bullet`.
@@ -3376,7 +3588,8 @@ pub fn render_enhanced_view(
     col_w_rem: f32,
     is_enhancing: bool,
     enhance_anim_secs: f32,
-    banner_exit: Option<(&str, f32, f32)>,
+    enhance_steps: &[EnhanceStep],
+    banner_exit: Option<(&[EnhanceStep], f32, f32)>,
     status_text: Option<&str>,
     hovered_bullet: Option<usize>,
     search_query: &str,
@@ -3476,69 +3689,57 @@ pub fn render_enhanced_view(
         .flex()
         .flex_col()
         .gap(rem(3.))
-        // Live status bar with light-sweep shimmer text (text_faint -> text_secondary),
-        // elapsed timer, and two-phase exit animation (fade out first, then slide content up)
+        // Live vertical timeline stepper with per-step drop-down + active shimmer,
+        // and two-phase exit animation (fade out completely first, then slide up)
         .when(is_enhancing || banner_exit.is_some() || active_status.is_some(), |el| {
-            let (status_msg, display_secs, use_shimmer, banner_opacity, height_frac) =
-                if is_enhancing {
-                    (
-                        active_status.unwrap_or("Enhancing locally…"),
-                        enhance_anim_secs,
-                        true,
-                        1.0_f32,
-                        1.0_f32,
-                    )
-                } else if let Some((exit_status, frozen_secs, exit_t)) = banner_exit {
-                    let ease_out = |p: f32| {
-                        let inv = 1.0 - p.clamp(0.0, 1.0);
-                        1.0 - inv * inv * inv
-                    };
-                    if exit_t < ENHANCE_BANNER_FADE_SECS {
-                        let fade_p = (exit_t / ENHANCE_BANNER_FADE_SECS).clamp(0.0, 1.0);
-                        (exit_status, frozen_secs, true, 1.0 - ease_out(fade_p), 1.0)
-                    } else {
-                        let slide_p = ((exit_t - ENHANCE_BANNER_FADE_SECS)
-                            / ENHANCE_BANNER_SLIDE_SECS)
-                            .clamp(0.0, 1.0);
-                        (exit_status, frozen_secs, true, 0.0, 1.0 - ease_out(slide_p))
-                    }
+            let ease_out = |p: f32| {
+                let inv = 1.0 - p.clamp(0.0, 1.0);
+                1.0 - inv * inv * inv
+            };
+            if is_enhancing && !enhance_steps.is_empty() {
+                el.child(render_enhance_timeline(
+                    t,
+                    enhance_steps,
+                    enhance_anim_secs,
+                    1.0,
+                    1.0,
+                    reduced_motion,
+                ))
+            } else if let Some((exit_steps, frozen_secs, exit_t)) = banner_exit {
+                let (banner_opacity, height_frac) = if exit_t < ENHANCE_BANNER_FADE_SECS {
+                    let fade_p = (exit_t / ENHANCE_BANNER_FADE_SECS).clamp(0.0, 1.0);
+                    (1.0 - ease_out(fade_p), 1.0)
                 } else {
-                    (active_status.unwrap_or(""), 0.0, false, 1.0, 1.0)
+                    let slide_p = ((exit_t - ENHANCE_BANNER_FADE_SECS)
+                        / ENHANCE_BANNER_SLIDE_SECS)
+                        .clamp(0.0, 1.0);
+                    (0.0, 1.0 - ease_out(slide_p))
                 };
-
-            let banner_h_rem = 28.0 * height_frac;
-
-            el.child(
-                div()
-                    .w_full()
-                    .h(rem(banner_h_rem))
-                    .overflow_hidden()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .h(rem(22.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .child(if use_shimmer && !reduced_motion {
-                                render_shimmer_text(
-                                    status_msg,
-                                    display_secs,
-                                    t.text_faint,
-                                    t.text_secondary,
-                                    banner_opacity,
-                                )
-                            } else {
-                                div()
-                                    .font_family(FONT_UI)
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_size(rem(12.5))
-                                    .text_color(rgba(with_alpha(t.text_muted, banner_opacity)))
-                                    .child(status_msg.to_string())
-                                    .into_any_element()
-                            }),
-                    ),
-            )
+                el.child(render_enhance_timeline(
+                    t,
+                    exit_steps,
+                    frozen_secs,
+                    banner_opacity,
+                    height_frac,
+                    reduced_motion,
+                ))
+            } else if let Some(msg) = active_status {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(rem(26.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .font_family(FONT_UI)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(rem(12.5))
+                        .text_color(rgba(t.text_muted))
+                        .child(msg.to_string()),
+                )
+            } else {
+                el
+            }
         })
         .when(top_spacer_rem > 0.5, |el| {
             el.child(div().w_full().h(rem(top_spacer_rem)).flex_shrink_0())

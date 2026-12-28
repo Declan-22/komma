@@ -187,14 +187,14 @@ fn main() {
 
     // Offload all layers to Vulkan GPU on Windows (or Metal on macOS), falling back to CPU.
     let gpu_params = LlamaModelParams::default().with_n_gpu_layers(99);
-    let model = match LlamaModel::load_from_file(&backend, &model_path, &gpu_params) {
-        Ok(m) => m,
+    let (model, used_gpu) = match LlamaModel::load_from_file(&backend, &model_path, &gpu_params) {
+        Ok(m) => (m, true),
         Err(gpu_err) => {
             eprintln!("[komma-llm] GPU load failed ({gpu_err}), falling back to CPU");
             emit_status("Loading model on CPU…");
             let cpu_params = LlamaModelParams::default().with_n_gpu_layers(0);
             match LlamaModel::load_from_file(&backend, &model_path, &cpu_params) {
-                Ok(m) => m,
+                Ok(m) => (m, false),
                 Err(e) => {
                     emit_error(&format!("Failed to load LLM: {e}"));
                     std::process::exit(1);
@@ -203,6 +203,11 @@ fn main() {
         }
     };
 
+    emit_status(if used_gpu {
+        "Loaded model · GPU"
+    } else {
+        "Loaded model · CPU"
+    });
     emit_status("Preparing notes & transcript…");
 
     let vocab = model.vocab();

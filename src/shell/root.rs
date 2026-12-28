@@ -41,10 +41,11 @@ use super::overlay_manager::{
     create_modal_focus_ring, event_popover_focus_ring, settings_modal_focus_ring,
 };
 use super::note_editor::{
-    AtMenuState, ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState,
-    SpeakerPickerState, col_for_pos_in_block, col_for_pos_in_speaker_chip_block,
-    estimate_block_editor_offset_rem, find_first_note_search_match, has_speaker_chips,
-    render_block_editor, render_enhanced_view, shape_text_line,
+    AtMenuState, BlockKind, ENHANCE_BANNER_EXIT_TOTAL_SECS, EnhanceStep, EnhanceStepKind, NoteDoc,
+    SlashCommand, SlashMenuState, SpeakerPickerState, col_for_pos_in_block,
+    col_for_pos_in_speaker_chip_block, estimate_block_editor_offset_rem,
+    find_first_note_search_match, has_speaker_chips, render_block_editor, render_enhanced_view,
+    shape_text_line,
 };
 use super::pages::{
     CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
@@ -418,7 +419,7 @@ pub enum FocusTarget {
 
 struct EnhanceBannerExit {
     meeting_id: i64,
-    last_status: String,
+    steps: Vec<EnhanceStep>,
     frozen_elapsed_secs: f32,
     started_at: Instant,
 }
@@ -774,6 +775,9 @@ pub struct RootView {
     enhance_started_at: Instant,
     enhance_banner_exit: Option<EnhanceBannerExit>,
     enhance_status: Option<String>,
+    enhance_steps: Vec<EnhanceStep>,
+    enhance_context_summary: String,
+    enhance_backend_label: Option<String>,
     enhance_start_gen: u64,
     enhance_start_pending: bool,
     hovered_enhanced_bullet: Option<usize>,
@@ -1153,6 +1157,9 @@ impl RootView {
             enhance_started_at: Instant::now(),
             enhance_banner_exit: None,
             enhance_status: None,
+            enhance_steps: Vec::new(),
+            enhance_context_summary: String::new(),
+            enhance_backend_label: None,
             enhance_start_gen: 0,
             enhance_start_pending: false,
             hovered_enhanced_bullet: None,
@@ -4487,6 +4494,9 @@ impl RootView {
                 modal.space_dropdown_open = false;
                 modal.template_dropdown_open = false;
                 self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+                self.animate_fade("cm-icon-pop", 0.0, cx);
+                self.animate_fade("cm-space-dd", 0.0, cx);
+                self.animate_fade("cm-tpl-dd", 0.0, cx);
                 cx.notify();
             }
         }
@@ -4529,6 +4539,10 @@ impl RootView {
             false
         };
         self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+        self.fades.entry("cm-icon-pop".to_string()).or_insert(0.0);
+        self.animate_fade("cm-icon-pop", if opened { 1.0 } else { 0.0 }, cx);
+        self.animate_fade("cm-space-dd", 0.0, cx);
+        self.animate_fade("cm-tpl-dd", 0.0, cx);
         if opened {
             self.push_overlay(OverlayKind::CreateModalIconPicker, 0);
             self.start_modal_popover_fade(cx);
@@ -4559,6 +4573,10 @@ impl RootView {
             (false, 0)
         };
         self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+        self.fades.entry("cm-space-dd".to_string()).or_insert(0.0);
+        self.animate_fade("cm-space-dd", if opened { 1.0 } else { 0.0 }, cx);
+        self.animate_fade("cm-icon-pop", 0.0, cx);
+        self.animate_fade("cm-tpl-dd", 0.0, cx);
         if opened {
             self.push_overlay(OverlayKind::CreateModalSpaceDropdown, initial_idx);
             self.clear_fades_with_prefix("modal-sp-opt-");
@@ -4586,6 +4604,10 @@ impl RootView {
             (false, 0)
         };
         self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+        self.fades.entry("cm-tpl-dd".to_string()).or_insert(0.0);
+        self.animate_fade("cm-tpl-dd", if opened { 1.0 } else { 0.0 }, cx);
+        self.animate_fade("cm-icon-pop", 0.0, cx);
+        self.animate_fade("cm-space-dd", 0.0, cx);
         if opened {
             self.push_overlay(OverlayKind::CreateModalTemplateDropdown, initial_idx);
             self.clear_fades_with_prefix("modal-tpl-opt-");
@@ -4650,6 +4672,7 @@ impl RootView {
             modal.kind = CreateModalKind::Folder { space_id };
             modal.space_dropdown_open = false;
             self.remove_overlay(OverlayKind::CreateModalSpaceDropdown);
+            self.animate_fade("cm-space-dd", 0.0, cx);
             cx.notify();
         }
     }
@@ -4659,6 +4682,7 @@ impl RootView {
             modal.default_template = template_id.to_string();
             modal.template_dropdown_open = false;
             self.remove_overlay(OverlayKind::CreateModalTemplateDropdown);
+            self.animate_fade("cm-tpl-dd", 0.0, cx);
             cx.notify();
         }
     }
@@ -8055,19 +8079,22 @@ impl RootView {
     fn begin_enhance_banner_exit(
         &mut self,
         meeting_id: i64,
-        last_status: String,
+        mut steps: Vec<EnhanceStep>,
         frozen_elapsed_secs: f32,
         cx: &mut Context<Self>,
     ) {
-        if self.reduced_motion_enabled() {
+        if self.reduced_motion_enabled() || steps.is_empty() {
             self.enhance_banner_exit = None;
             cx.notify();
             return;
         }
+        for s in &mut steps {
+            s.active = false;
+        }
         let started_at = Instant::now();
         self.enhance_banner_exit = Some(EnhanceBannerExit {
             meeting_id,
-            last_status,
+            steps,
             frozen_elapsed_secs,
             started_at,
         });
@@ -8104,13 +8131,132 @@ impl RootView {
         .detach();
     }
 
+    fn push_or_update_enhance_step(
+        &mut self,
+        kind: EnhanceStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let label = label.into();
+        if let Some(existing) = self.enhance_steps.iter_mut().find(|s| s.kind == kind) {
+            existing.label = label;
+            if detail.is_some() {
+                existing.detail = detail;
+            }
+            existing.active = true;
+            return;
+        }
+        // Settle previous active steps before dropping in the new one.
+        for prev in &mut self.enhance_steps {
+            if prev.active {
+                prev.active = false;
+                match prev.kind {
+                    EnhanceStepKind::LoadModel => {
+                        prev.label = "Loaded local model".to_string();
+                        if prev.detail.is_none() {
+                            prev.detail = self.enhance_backend_label.clone();
+                        }
+                    }
+                    EnhanceStepKind::ReadContext => {
+                        prev.label = "Read transcript & notes".to_string();
+                        if !self.enhance_context_summary.is_empty() {
+                            prev.detail = Some(self.enhance_context_summary.clone());
+                        }
+                    }
+                    EnhanceStepKind::Draft => {
+                        prev.label = "Drafted enhanced notes".to_string();
+                    }
+                    EnhanceStepKind::WriteNotes => {
+                        prev.label = "Wrote enhanced notes".to_string();
+                    }
+                    EnhanceStepKind::GroundCitations => {}
+                }
+            }
+        }
+        self.enhance_steps.push(EnhanceStep {
+            kind,
+            label,
+            detail,
+            active: true,
+            appeared_at: Instant::now(),
+        });
+    }
+
+    fn apply_enhance_status_to_steps(&mut self, msg: &str) {
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(backend) = trimmed.strip_prefix("Loaded model · ") {
+            let nice = if backend.eq_ignore_ascii_case("GPU") {
+                if cfg!(target_os = "macos") {
+                    "Metal GPU"
+                } else {
+                    "Vulkan GPU"
+                }
+            } else {
+                backend
+            };
+            self.enhance_backend_label = Some(nice.to_string());
+            if let Some(s) = self
+                .enhance_steps
+                .iter_mut()
+                .find(|s| s.kind == EnhanceStepKind::LoadModel)
+            {
+                s.detail = Some(nice.to_string());
+            }
+        } else if trimmed.starts_with("Loading model on CPU") {
+            self.enhance_backend_label = Some("CPU".to_string());
+            self.push_or_update_enhance_step(
+                EnhanceStepKind::LoadModel,
+                "Loading local model",
+                Some("CPU fallback".to_string()),
+            );
+        } else if trimmed.starts_with("Loading local model") {
+            self.push_or_update_enhance_step(
+                EnhanceStepKind::LoadModel,
+                "Loading local model",
+                None,
+            );
+        } else if trimmed.starts_with("Preparing notes") {
+            let detail = (!self.enhance_context_summary.is_empty())
+                .then(|| self.enhance_context_summary.clone());
+            self.push_or_update_enhance_step(
+                EnhanceStepKind::ReadContext,
+                "Reading transcript & notes",
+                detail,
+            );
+        } else if let Some(pct) = trimmed.strip_prefix("Reading transcript · ") {
+            let detail = if !self.enhance_context_summary.is_empty() {
+                Some(format!("{} · {pct}", self.enhance_context_summary))
+            } else {
+                Some(pct.to_string())
+            };
+            self.push_or_update_enhance_step(
+                EnhanceStepKind::ReadContext,
+                "Reading transcript & notes",
+                detail,
+            );
+        } else if trimmed.starts_with("Drafting enhanced notes") {
+            self.push_or_update_enhance_step(
+                EnhanceStepKind::Draft,
+                "Drafting enhanced notes",
+                None,
+            );
+        } else if trimmed.starts_with("Writing enhanced notes") {
+            self.push_or_update_enhance_step(
+                EnhanceStepKind::WriteNotes,
+                "Writing enhanced notes",
+                None,
+            );
+        }
+    }
+
     pub fn cancel_enhancement(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.enhance_session.take() {
             let target_mid = session.meeting_id;
-            let last_status = self
-                .enhance_status
-                .take()
-                .unwrap_or_else(|| "Enhancing locally…".to_string());
+            self.enhance_status = None;
+            let frozen_steps = std::mem::take(&mut self.enhance_steps);
             let frozen_secs = self.enhance_started_at.elapsed().as_secs_f32();
             session.stop();
 
@@ -8134,7 +8280,7 @@ impl RootView {
                     }
                 }
             }
-            self.begin_enhance_banner_exit(target_mid, last_status, frozen_secs, cx);
+            self.begin_enhance_banner_exit(target_mid, frozen_steps, frozen_secs, cx);
         }
     }
 
@@ -8289,6 +8435,35 @@ impl RootView {
         self.hovered_enhanced_bullet = None;
         self.enhance_banner_exit = None;
         self.enhance_status = Some("Loading local model…".to_string());
+        self.enhance_backend_label = None;
+        self.enhance_context_summary = {
+            let seg_count = segments.len();
+            if seg_count > 0 {
+                let mut spk_keys: HashSet<(u8, Option<i64>, String)> = HashSet::new();
+                for s in &segments {
+                    let ch = match s.channel {
+                        SpeakerChannel::Mic => 0,
+                        SpeakerChannel::Desktop => 1,
+                    };
+                    spk_keys.insert((ch, s.speaker_id, s.speaker_label.clone()));
+                }
+                let spk_n = spk_keys.len().max(1);
+                if spk_n > 1 {
+                    format!("{seg_count} lines, {spk_n} speakers")
+                } else {
+                    format!("{seg_count} lines")
+                }
+            } else {
+                "Notes only".to_string()
+            }
+        };
+        self.enhance_steps = vec![EnhanceStep {
+            kind: EnhanceStepKind::LoadModel,
+            label: "Loading local model".to_string(),
+            detail: None,
+            active: true,
+            appeared_at: Instant::now(),
+        }];
         self.enhance_started_at = Instant::now();
         self.enhance_session = Some(EnhanceSession::start(
             mid,
@@ -8328,6 +8503,7 @@ impl RootView {
                         for ev in events {
                             match ev {
                                 EnhanceEvent::Status(msg) => {
+                                    root.apply_enhance_status_to_steps(&msg);
                                     root.enhance_status =
                                         if msg.is_empty() { None } else { Some(msg) };
                                     state_changed = true;
@@ -8341,12 +8517,12 @@ impl RootView {
                                     }
                                 }
                                 EnhanceEvent::Finished(final_md) => {
-                                    let last_status = root
-                                        .enhance_status
-                                        .take()
-                                        .unwrap_or_else(|| "Writing enhanced notes…".to_string());
+                                    root.enhance_status = None;
                                     let frozen_secs =
                                         root.enhance_started_at.elapsed().as_secs_f32();
+                                    let mut grounded_count = 0usize;
+                                    let mut final_sections = 0usize;
+                                    let mut final_bullets = 0usize;
                                     if !final_md.is_empty() {
                                         root.store
                                             .update_meeting_enhanced_notes(target_mid, &final_md);
@@ -8362,11 +8538,54 @@ impl RootView {
                                             root.refresh_enhanced_caches();
                                             root.enhanced_text_bounds.borrow_mut().clear();
                                             root.enhanced_row_heights.borrow_mut().clear();
+                                            grounded_count = root
+                                                .enhanced_grounded
+                                                .iter()
+                                                .filter(|g| g.is_some())
+                                                .count();
+                                            for b in &root.enhanced_doc.blocks {
+                                                if matches!(
+                                                    b.kind,
+                                                    BlockKind::Heading | BlockKind::Heading2
+                                                ) {
+                                                    final_sections += 1;
+                                                } else if matches!(
+                                                    b.kind,
+                                                    BlockKind::Bullet | BlockKind::Checklist { .. }
+                                                ) {
+                                                    final_bullets += 1;
+                                                }
+                                            }
                                         }
+                                    }
+                                    let mut frozen_steps = std::mem::take(&mut root.enhance_steps);
+                                    for s in &mut frozen_steps {
+                                        s.active = false;
+                                        if s.kind == EnhanceStepKind::WriteNotes {
+                                            s.label = "Wrote enhanced notes".to_string();
+                                            if final_sections > 0 || final_bullets > 0 {
+                                                s.detail = Some(format!(
+                                                    "{final_sections} sections, {final_bullets} bullets"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if grounded_count > 0 {
+                                        frozen_steps.push(EnhanceStep {
+                                            kind: EnhanceStepKind::GroundCitations,
+                                            label: "Grounded citations".to_string(),
+                                            detail: Some(format!(
+                                                "{grounded_count} {} linked",
+                                                if grounded_count == 1 { "quote" } else { "quotes" }
+                                            )),
+                                            active: false,
+                                            appeared_at: Instant::now()
+                                                - Duration::from_secs(1),
+                                        });
                                     }
                                     root.begin_enhance_banner_exit(
                                         target_mid,
-                                        last_status,
+                                        frozen_steps,
                                         frozen_secs,
                                         cx,
                                     );
@@ -8374,6 +8593,7 @@ impl RootView {
                                     finished = true;
                                 }
                                 EnhanceEvent::Error(err) => {
+                                    root.enhance_steps.clear();
                                     root.enhance_status = Some(err);
                                     if root
                                         .meetings
@@ -8416,6 +8636,16 @@ impl RootView {
                                     &m.title,
                                 );
                                 root.enhanced_doc = NoteDoc::from_enhanced_markdown(&preview);
+                                if let Some(w_step) = root
+                                    .enhance_steps
+                                    .iter_mut()
+                                    .find(|s| s.kind == EnhanceStepKind::WriteNotes)
+                                {
+                                    let words = preview.split_whitespace().count();
+                                    if words > 0 {
+                                        w_step.detail = Some(format!("{words} words"));
+                                    }
+                                }
                                 preview_dirty = false;
                                 last_preview_at = Some(Instant::now());
                                 state_changed = true;
@@ -13166,12 +13396,13 @@ impl RootView {
                                                 .as_ref()
                                                 .is_some_and(|s| s.meeting_id == mid),
                                             self.enhance_started_at.elapsed().as_secs_f32(),
+                                            &self.enhance_steps,
                                             self.enhance_banner_exit
                                                 .as_ref()
                                                 .filter(|e| e.meeting_id == mid)
                                                 .map(|e| {
                                                     (
-                                                        e.last_status.as_str(),
+                                                        e.steps.as_slice(),
                                                         e.frozen_elapsed_secs,
                                                         e.started_at.elapsed().as_secs_f32(),
                                                     )

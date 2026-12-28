@@ -446,11 +446,18 @@ fn render_speaker_row(
         0.0
     };
     let row_bg = with_alpha(t.bg_hover, row_fade.max(pop_k));
-    let clips_bg = with_alpha(t.bg_active_hover, clips_fade.max(pop_k));
+    let btn_hov_bg = |k: f32| {
+        if t.is_dark() {
+            with_alpha(t.text_primary, 0.11 * k)
+        } else {
+            with_alpha(t.bg_active_hover, k)
+        }
+    };
+    let clips_bg = btn_hov_bg(clips_fade.max(pop_k));
     let clips_fg = lerp_rgb(t.text_muted, t.text_primary, clips_fade.max(pop_k));
-    let edit_bg = with_alpha(t.bg_active_hover, edit_fade);
+    let edit_bg = btn_hov_bg(edit_fade);
     let edit_fg = lerp_rgb(t.text_muted, t.text_primary, edit_fade);
-    let del_bg = with_alpha(t.bg_active_hover, del_fade);
+    let del_bg = btn_hov_bg(del_fade);
     let del_fg = lerp_rgb(t.text_muted, t.error, del_fade);
 
     let root_row_h = root.clone();
@@ -485,35 +492,33 @@ fn render_speaker_row(
                 r.toggle_speaker_clips_popover(sp_id, cx);
             });
         })
-        // 30x30 icon / initial badge (exact match to note list)
+        // 30x30 double-bevel icon / initial badge
         .child(
-            div()
-                .w(rem(30.))
-                .h(rem(30.))
-                .rounded(rem(8.))
-                .bg(rgba(acc.bg))
-                .border_1()
-                .border_color(rgba(acc.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .when(!sp.icon.is_empty(), |b| {
-                    b.child(
-                        svg()
-                            .data(speaker_icon_by_name(&sp.icon))
-                            .w(rem(16.))
-                            .h(rem(16.))
-                            .text_color(rgba(acc.text)),
-                    )
-                })
-                .when(sp.icon.is_empty(), |b| {
-                    b.font_family(FONT_SERIF)
+            super::tinted_bevel_box(
+                t,
+                acc.bg,
+                acc.border,
+                acc.text,
+                8.5,
+                if !sp.icon.is_empty() {
+                    svg()
+                        .data(speaker_icon_by_name(&sp.icon))
+                        .w(rem(16.))
+                        .h(rem(16.))
+                        .text_color(rgba(acc.text))
+                        .into_any_element()
+                } else {
+                    div()
+                        .font_family(FONT_SERIF)
                         .font_weight(FontWeight::BOLD)
                         .text_size(rem(12.))
                         .text_color(rgba(acc.text))
                         .child(initial)
-                }),
+                        .into_any_element()
+                },
+            )
+            .w(rem(30.))
+            .h(rem(30.)),
         )
         // Speaker name + clip count (exact match to note title + "Me" subtitle)
         .child(
