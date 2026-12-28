@@ -196,6 +196,10 @@ pub fn copy_text_only(text: String) {
 /// Returns the work area `(x, y, width, height)` in logical pixels of the monitor
 /// containing the current cursor (or primary monitor), above the Windows taskbar.
 pub fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
+    #[cfg(test)]
+    if let Some(override_area) = TEST_ACTIVE_MONITOR_WORK_AREA.with(|cell| *cell.borrow()) {
+        return Some(override_area);
+    }
     #[cfg(target_os = "windows")]
     {
         win::active_monitor_work_area_win32()
@@ -342,6 +346,24 @@ pub fn reveal_hud_window_no_activate() {
     win::reveal_hud_window_no_activate_win32();
 }
 
+/// Reposition the currently open Voice Typing HUD `HWND` to the given logical bounds
+/// without activating it or stealing keyboard focus. Handles mixed-DPI monitor transitions.
+pub fn reposition_hud_window_no_activate(
+    logical_x: f32,
+    logical_y: f32,
+    logical_w: f32,
+    logical_h: f32,
+) {
+    #[cfg(test)]
+    TEST_LAST_REPOSITION.with(|cell| {
+        *cell.borrow_mut() = Some((logical_x, logical_y, logical_w, logical_h));
+    });
+    #[cfg(target_os = "windows")]
+    win::reposition_hud_window_no_activate_win32(logical_x, logical_y, logical_w, logical_h);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (logical_x, logical_y, logical_w, logical_h);
+}
+
 /// Return the current OS cursor position in logical pixels relative to the HUD client area,
 /// or `None` on non-Windows platforms or if the HUD window handle is unavailable.
 pub fn hud_cursor_position_logical() -> Option<(f32, f32)> {
@@ -465,11 +487,27 @@ impl HudPostPresentRevealState {
 thread_local! {
     static TEST_LAST_HIT_TEST_REGIONS: std::cell::RefCell<Option<Vec<HudRegionRect>>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_ACTIVE_MONITOR_WORK_AREA: std::cell::RefCell<Option<(f32, f32, f32, f32)>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_LAST_REPOSITION: std::cell::RefCell<Option<(f32, f32, f32, f32)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn take_test_hit_test_regions() -> Option<Vec<HudRegionRect>> {
     TEST_LAST_HIT_TEST_REGIONS.with(|cell| cell.borrow_mut().take())
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_active_monitor_work_area(area: Option<(f32, f32, f32, f32)>) {
+    TEST_ACTIVE_MONITOR_WORK_AREA.with(|cell| {
+        *cell.borrow_mut() = area;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_reposition() -> Option<(f32, f32, f32, f32)> {
+    TEST_LAST_REPOSITION.with(|cell| cell.borrow_mut().take())
 }
 
 /// Update the stored logical pointer hit-test rectangles for the HUD `HWND` so `WM_NCHITTEST`
@@ -1240,6 +1278,45 @@ mod win {
         }
     }
 
+    unsafe fn position_hud_window_win32(
+        hwnd: HWND,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+        extra_flags: UINT,
+    ) {
+        let target_dpi = unsafe { active_monitor_dpi_win32() }
+            .unwrap_or_else(|| unsafe { hud_window_dpi(hwnd) });
+        let (phys_x, phys_y, phys_w, phys_h) =
+            logical_window_rect_to_physical(logical_x, logical_y, logical_w, logical_h, target_dpi);
+        let dpi_before = unsafe { GetDpiForWindow(hwnd) };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | extra_flags,
+            );
+            // If moving onto a monitor with a different DPI fired WM_DPICHANGED (where GPUI
+            // applies Windows' suggested rect), snap the HWND back to our exact bounds.
+            if GetDpiForWindow(hwnd) != dpi_before {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    phys_x,
+                    phys_y,
+                    phys_w,
+                    phys_h,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
     pub fn configure_hud_window_hidden_win32(
         hwnd_raw: usize,
         logical_x: f32,
@@ -1295,36 +1372,36 @@ mod win {
             // 3. Position and size the hidden HWND explicitly because GPUI defers
             //    SetWindowPlacement when `show: false`. Use the target monitor's DPI so
             //    mixed-DPI secondary monitors align cleanly above the taskbar.
-            let target_dpi = active_monitor_dpi_win32().unwrap_or_else(|| hud_window_dpi(hwnd));
-            let (phys_x, phys_y, phys_w, phys_h) =
-                logical_window_rect_to_physical(logical_x, logical_y, logical_w, logical_h, target_dpi);
-            let dpi_before = GetDpiForWindow(hwnd);
-            SetWindowPos(
+            position_hud_window_win32(
                 hwnd,
-                HWND_TOPMOST,
-                phys_x,
-                phys_y,
-                phys_w,
-                phys_h,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                logical_x,
+                logical_y,
+                logical_w,
+                logical_h,
+                SWP_FRAMECHANGED,
             );
-            // If moving onto a monitor with a different DPI fired WM_DPICHANGED (where GPUI
-            // applies Windows' suggested rect), snap the hidden HWND back to our exact bounds.
-            if GetDpiForWindow(hwnd) != dpi_before {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    phys_x,
-                    phys_y,
-                    phys_w,
-                    phys_h,
-                    SWP_NOACTIVATE,
-                );
-            }
 
             // 4. Queue a paint on the hidden HWND so GPUI presents the first transparent
             //    DirectX frame before ShowWindow(SW_SHOWNOACTIVATE) reveals the window.
             PostMessageW(hwnd, WM_PAINT, 0, 0);
+        }
+    }
+
+    pub fn reposition_hud_window_no_activate_win32(
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            position_hud_window_win32(hwnd, logical_x, logical_y, logical_w, logical_h, 0);
         }
     }
 
