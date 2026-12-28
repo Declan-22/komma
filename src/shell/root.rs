@@ -62,9 +62,9 @@ use crate::voice_typing::{
     build_chord_from_gpui, find_reserved_app_conflict, is_modifier_key,
 };
 use crate::voice_typing_engine::{
-    DictationCapture, DictationResult, VoiceTypingAsrWorker, VoiceTypingMeter,
+    DictationResult, VoiceTypingAsrWorker, VoiceTypingCaptureWorker, VoiceTypingMeter,
 };
-use crate::voice_typing_os::{self, VoiceTypingHotkeyEvent};
+use crate::voice_typing_os::{self, ForegroundFocusState, VoiceTypingHotkeyEvent};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
@@ -552,6 +552,42 @@ impl MeetingToolbarWidthCache {
     }
 }
 
+const VOICE_TYPING_MODEL_CANDIDATES: [&str; 3] = [
+    PARAKEET_V3_ID,
+    COHERE_NANO_Q8_ID,
+    COHERE_NANO_Q4_ID,
+];
+
+struct ActiveVoiceTypingSession {
+    hands_free: bool,
+    model_path: Option<std::path::PathBuf>,
+}
+
+fn resolve_voice_typing_model_path_blocking() -> Option<std::path::PathBuf> {
+    for id in VOICE_TYPING_MODEL_CANDIDATES {
+        if models::is_model_downloaded(id) {
+            if let Some(spec) = models::files_for_model(id).first() {
+                let path = models::model_dir(id).join(spec.filename);
+                if path.exists() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_text_input_focused(
+    foreground: ForegroundFocusState,
+    self_focused: bool,
+) -> bool {
+    match foreground {
+        ForegroundFocusState::ExternalTextInput => true,
+        ForegroundFocusState::ExternalNonInput => false,
+        ForegroundFocusState::SelfApp => self_focused,
+    }
+}
+
 pub struct RootView {
     pub focus: FocusHandle,
     store: Store,
@@ -794,8 +830,8 @@ pub struct RootView {
     voice_typing_shortcut_error: Option<String>,
     voice_typing_meter: Arc<VoiceTypingMeter>,
     voice_typing_asr: VoiceTypingAsrWorker,
-    voice_typing_capture: Option<DictationCapture>,
-    voice_typing_hands_free_active: bool,
+    voice_typing_capture_worker: VoiceTypingCaptureWorker,
+    voice_typing_session: Option<ActiveVoiceTypingSession>,
     voice_typing_transcribing: bool,
     voice_typing_cancel_gen: u64,
     voice_typing_hud_window: Option<gpui::WindowHandle<VoiceTypingHudView>>,
@@ -809,7 +845,10 @@ pub struct RootView {
     voice_typing_lang_picker_open: bool,
     voice_typing_mic_picker_open: bool,
     voice_typing_hook_task: Option<gpui::Task<()>>,
+    voice_typing_start_task: Option<gpui::Task<()>>,
+    voice_typing_model_probe_task: Option<gpui::Task<()>>,
     voice_typing_transcribe_task: Option<gpui::Task<()>>,
+    voice_typing_paste_task: Option<gpui::Task<()>>,
     dictionary: Vec<DictionaryEntry>,
     compiled_dictionary: crate::dictionary::CompiledDictionary,
     dict_term_input: TextFieldState,
@@ -958,6 +997,7 @@ impl RootView {
             .get("voice_typing.mic")
             .filter(|s| !s.trim().is_empty());
         let voice_typing_asr = VoiceTypingAsrWorker::new();
+        let voice_typing_capture_worker = VoiceTypingCaptureWorker::new();
         voice_typing_os::update_hook_shortcuts(&voice_typing_shortcuts);
         voice_typing_os::set_hook_enabled(voice_typing_enabled);
         if voice_typing_enabled {
@@ -1062,8 +1102,8 @@ impl RootView {
             voice_typing_shortcut_error: None,
             voice_typing_meter: Arc::new(VoiceTypingMeter::default()),
             voice_typing_asr,
-            voice_typing_capture: None,
-            voice_typing_hands_free_active: false,
+            voice_typing_capture_worker,
+            voice_typing_session: None,
             voice_typing_transcribing: false,
             voice_typing_cancel_gen: 0,
             voice_typing_hud_window: None,
@@ -1077,7 +1117,10 @@ impl RootView {
             voice_typing_lang_picker_open: false,
             voice_typing_mic_picker_open: false,
             voice_typing_hook_task: None,
+            voice_typing_start_task: None,
+            voice_typing_model_probe_task: None,
             voice_typing_transcribe_task: None,
+            voice_typing_paste_task: None,
             dictionary,
             compiled_dictionary,
             dict_term_input: TextFieldState::default(),
@@ -3500,18 +3543,10 @@ impl RootView {
     }
 
     fn resolve_voice_typing_model_path(&self) -> Option<std::path::PathBuf> {
-        let candidates = [
-            PARAKEET_V3_ID,
-            COHERE_NANO_Q8_ID,
-            COHERE_NANO_Q4_ID,
-        ];
-        for id in candidates {
-            if models::is_model_downloaded(id) {
+        for id in VOICE_TYPING_MODEL_CANDIDATES {
+            if self.is_model_ready(id) {
                 if let Some(spec) = models::files_for_model(id).first() {
-                    let path = models::model_dir(id).join(spec.filename);
-                    if path.exists() {
-                        return Some(path);
-                    }
+                    return Some(models::model_dir(id).join(spec.filename));
                 }
             }
         }
@@ -3556,22 +3591,26 @@ impl RootView {
         }
         match ev {
             VoiceTypingHotkeyEvent::HoldStart => {
-                if self.voice_typing_capture.is_none() && !self.voice_typing_transcribing {
+                if self.voice_typing_session.is_none() && !self.voice_typing_transcribing {
                     self.start_voice_typing_dictation(false, cx);
                 }
             }
             VoiceTypingHotkeyEvent::HoldRelease => {
-                if self.voice_typing_capture.is_some() && !self.voice_typing_hands_free_active {
+                if self
+                    .voice_typing_session
+                    .as_ref()
+                    .is_some_and(|s| !s.hands_free)
+                {
                     self.finish_voice_typing_dictation(cx);
                 }
             }
             VoiceTypingHotkeyEvent::HandsFreeToggle => {
-                if self.voice_typing_capture.is_some() {
-                    if self.voice_typing_hands_free_active {
+                if let Some(session) = self.voice_typing_session.as_mut() {
+                    if session.hands_free {
                         self.finish_voice_typing_dictation(cx);
                     } else {
                         // Promote just-started hold capture into Hands-free mode (double-tap).
-                        self.voice_typing_hands_free_active = true;
+                        session.hands_free = true;
                     }
                 } else if !self.voice_typing_transcribing {
                     self.start_voice_typing_dictation(true, cx);
@@ -3582,16 +3621,31 @@ impl RootView {
             }
             VoiceTypingHotkeyEvent::PasteLast => {
                 if let Some(last) = self.voice_typing_history.first().cloned() {
-                    if self.is_any_text_input_focused() {
-                        voice_typing_os::copy_and_paste_text(last.text);
-                        self.show_voice_typing_hud(VoiceTypingHudMode::Pasted, cx);
-                    } else {
-                        voice_typing_os::copy_text_only(last.text.clone());
-                        self.show_voice_typing_hud(
-                            VoiceTypingHudMode::Copied { text: last.text },
-                            cx,
-                        );
-                    }
+                    let cancel_gen = self.voice_typing_cancel_gen;
+                    self.voice_typing_paste_task = Some(cx.spawn(async move |this, cx| {
+                        let focus_state = cx
+                            .background_executor()
+                            .spawn(async move { voice_typing_os::foreground_focus_state() })
+                            .await;
+                        let _ = this.update(cx, |root, cx| {
+                            if root.voice_typing_cancel_gen != cancel_gen {
+                                return;
+                            }
+                            if resolve_text_input_focused(
+                                focus_state,
+                                root.is_self_text_input_focused(),
+                            ) {
+                                voice_typing_os::copy_and_paste_text(last.text);
+                                root.show_voice_typing_hud(VoiceTypingHudMode::Pasted, cx);
+                            } else {
+                                voice_typing_os::copy_text_only(last.text.clone());
+                                root.show_voice_typing_hud(
+                                    VoiceTypingHudMode::Copied { text: last.text },
+                                    cx,
+                                );
+                            }
+                        });
+                    }));
                 }
             }
             VoiceTypingHotkeyEvent::OpenHistory => {
@@ -3601,33 +3655,41 @@ impl RootView {
     }
 
     fn start_voice_typing_dictation(&mut self, hands_free: bool, cx: &mut Context<Self>) {
-        let Some(model_path) = self.resolve_voice_typing_model_path() else {
-            self.show_voice_typing_hud(
-                VoiceTypingHudMode::Error {
-                    message: "Download Parakeet in Local Models to use Voice typing.".to_string(),
-                },
-                cx,
-            );
-            return;
-        };
-
-        // 1. Start mic capture IMMEDIATELY (<5ms) so zero words are ever clipped.
-        self.voice_typing_meter.reset();
-        let capture = match DictationCapture::start(
-            self.voice_typing_mic
-                .as_deref()
-                .or(self.selected_input_device.as_deref()),
-            Arc::clone(&self.voice_typing_meter),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                self.show_voice_typing_hud(VoiceTypingHudMode::Error { message: e }, cx);
-                return;
+        let resolved_model_path = if self.model_readiness_loaded {
+            match self.resolve_voice_typing_model_path() {
+                Some(path) => Some(path),
+                None => {
+                    self.show_voice_typing_hud(
+                        VoiceTypingHudMode::Error {
+                            message: "Download Parakeet in Local Models to use Voice typing."
+                                .to_string(),
+                        },
+                        cx,
+                    );
+                    return;
+                }
             }
+        } else {
+            None
         };
 
-        self.voice_typing_capture = Some(capture);
-        self.voice_typing_hands_free_active = hands_free;
+        let cancel_gen = self.voice_typing_cancel_gen;
+
+        // 1. Enqueue mic capture off-thread immediately so the UI thread never blocks on CPAL.
+        self.voice_typing_meter.reset();
+        let input_device = self
+            .voice_typing_mic
+            .as_deref()
+            .or(self.selected_input_device.as_deref())
+            .map(str::to_string);
+        let start_rx = self
+            .voice_typing_capture_worker
+            .start(input_device, Arc::clone(&self.voice_typing_meter));
+
+        self.voice_typing_session = Some(ActiveVoiceTypingSession {
+            hands_free,
+            model_path: resolved_model_path.clone(),
+        });
         self.voice_typing_transcribing = false;
         voice_typing_os::set_dictation_active(true);
 
@@ -3635,23 +3697,88 @@ impl RootView {
         //    SwapChain creation and Vulkan backend initialization never race on the GPU driver.
         self.show_voice_typing_hud(VoiceTypingHudMode::Listening, cx);
 
+        // Surface any async audio capture startup errors on the UI thread, gated by cancel_gen.
+        self.voice_typing_start_task = Some(cx.spawn(async move |this, cx| {
+            let start_res = cx
+                .background_executor()
+                .spawn(async move {
+                    start_rx
+                        .recv()
+                        .unwrap_or_else(|_| Err("Audio capture worker unavailable.".to_string()))
+                })
+                .await;
+            if let Err(message) = start_res {
+                let _ = this.update(cx, |root, cx| {
+                    if root.voice_typing_cancel_gen != cancel_gen {
+                        return;
+                    }
+                    root.voice_typing_cancel_gen = root.voice_typing_cancel_gen.wrapping_add(1);
+                    root.voice_typing_session = None;
+                    root.voice_typing_transcribing = false;
+                    root.voice_typing_model_probe_task = None;
+                    root.voice_typing_transcribe_task = None;
+                    root.voice_typing_meter.reset();
+                    voice_typing_os::set_dictation_active(false);
+                    root.show_voice_typing_hud(VoiceTypingHudMode::Error { message }, cx);
+                });
+            }
+        }));
+
         // 3. Warm up Parakeet on the background worker thread while the user speaks.
-        self.voice_typing_asr.warm_up(model_path);
+        //    If startup model readiness has not loaded yet, resolve the ready model path on
+        //    the background executor before warming up.
+        if let Some(model_path) = resolved_model_path {
+            self.voice_typing_model_probe_task = None;
+            self.voice_typing_asr.warm_up(model_path);
+        } else {
+            self.voice_typing_model_probe_task = Some(cx.spawn(async move |this, cx| {
+                let probed = cx
+                    .background_executor()
+                    .spawn(async move { resolve_voice_typing_model_path_blocking() })
+                    .await;
+                let _ = this.update(cx, |root, cx| {
+                    if root.voice_typing_cancel_gen != cancel_gen {
+                        return;
+                    }
+                    match probed {
+                        Some(path) => {
+                            if let Some(session) = root.voice_typing_session.as_mut() {
+                                session.model_path = Some(path.clone());
+                                root.voice_typing_asr.warm_up(path);
+                            }
+                        }
+                        None => {
+                            if root.voice_typing_session.take().is_some() {
+                                root.voice_typing_cancel_gen =
+                                    root.voice_typing_cancel_gen.wrapping_add(1);
+                                root.voice_typing_capture_worker.cancel();
+                                root.voice_typing_start_task = None;
+                                root.voice_typing_transcribing = false;
+                                root.voice_typing_meter.reset();
+                                voice_typing_os::set_dictation_active(false);
+                                root.show_voice_typing_hud(
+                                    VoiceTypingHudMode::Error {
+                                        message:
+                                            "Download Parakeet in Local Models to use Voice typing."
+                                                .to_string(),
+                                    },
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                });
+            }));
+        }
     }
 
     fn finish_voice_typing_dictation(&mut self, cx: &mut Context<Self>) {
-        let Some(capture) = self.voice_typing_capture.take() else {
+        let Some(session) = self.voice_typing_session.take() else {
             return;
         };
-        self.voice_typing_hands_free_active = false;
-        let samples = capture.finish();
+        self.voice_typing_model_probe_task = None;
+        let samples_rx = self.voice_typing_capture_worker.finish();
         self.voice_typing_meter.reset();
-
-        let Some(model_path) = self.resolve_voice_typing_model_path() else {
-            voice_typing_os::set_dictation_active(false);
-            self.close_voice_typing_hud(cx);
-            return;
-        };
 
         // Immediately switch the 9 waveform bars into the left-to-right shimmer wave!
         self.voice_typing_transcribing = true;
@@ -3659,12 +3786,36 @@ impl RootView {
 
         let cancel_gen = self.voice_typing_cancel_gen;
         let dict = self.compiled_dictionary.clone();
-        let reply_rx = self.voice_typing_asr.transcribe(model_path, samples, dict);
+        let asr = self.voice_typing_asr.clone();
+        let session_model_path = session.model_path;
 
         self.voice_typing_transcribe_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, focus_state) = cx
                 .background_executor()
-                .spawn(async move { reply_rx.recv().unwrap_or(DictationResult::Empty) })
+                .spawn(async move {
+                    let samples = samples_rx.recv().unwrap_or_default();
+                    let model_path = match session_model_path {
+                        Some(path) => Some(path),
+                        None => resolve_voice_typing_model_path_blocking(),
+                    };
+                    let Some(model_path) = model_path else {
+                        return (
+                            DictationResult::Error(
+                                "Download Parakeet in Local Models to use Voice typing."
+                                    .to_string(),
+                            ),
+                            ForegroundFocusState::ExternalNonInput,
+                        );
+                    };
+                    let reply_rx = asr.transcribe(model_path, samples, dict);
+                    let result = reply_rx.recv().unwrap_or(DictationResult::Empty);
+                    let focus_state = if matches!(result, DictationResult::Text(_)) {
+                        voice_typing_os::foreground_focus_state()
+                    } else {
+                        ForegroundFocusState::ExternalNonInput
+                    };
+                    (result, focus_state)
+                })
                 .await;
 
             let _ = this.update(cx, |root, cx| {
@@ -3683,7 +3834,10 @@ impl RootView {
                         let entry = root.store.add_voice_typing_history(&text);
                         root.voice_typing_history.insert(0, entry);
                         root.voice_typing_history.truncate(50);
-                        if root.is_any_text_input_focused() {
+                        if resolve_text_input_focused(
+                            focus_state,
+                            root.is_self_text_input_focused(),
+                        ) {
                             voice_typing_os::copy_and_paste_text(text);
                             root.show_voice_typing_hud(VoiceTypingHudMode::Pasted, cx);
                         } else {
@@ -3702,31 +3856,27 @@ impl RootView {
         }));
     }
 
-    fn is_any_text_input_focused(&self) -> bool {
-        match voice_typing_os::foreground_focus_state() {
-            voice_typing_os::ForegroundFocusState::ExternalTextInput => true,
-            voice_typing_os::ForegroundFocusState::ExternalNonInput => false,
-            voice_typing_os::ForegroundFocusState::SelfApp => {
-                self.create_modal.is_some()
-                    || self.transcript_search_open
-                    || self.editing_speaker_id.is_some()
-                    || (self.settings_modal_open
-                        && (self.settings_tab == SettingsTab::Dictionary
-                            || (self.settings_tab == SettingsTab::VoiceTyping
-                                && self.voice_typing_subpage == VoiceTypingSubpage::Replacements)))
-                    || (self.overlays.is_empty() && self.active_meeting_id.is_some())
-            }
-        }
+    fn is_self_text_input_focused(&self) -> bool {
+        self.create_modal.is_some()
+            || self.transcript_search_open
+            || self.editing_speaker_id.is_some()
+            || (self.settings_modal_open
+                && (self.settings_tab == SettingsTab::Dictionary
+                    || (self.settings_tab == SettingsTab::VoiceTyping
+                        && self.voice_typing_subpage == VoiceTypingSubpage::Replacements)))
+            || (self.overlays.is_empty() && self.active_meeting_id.is_some())
     }
 
     fn cancel_voice_typing_dictation(&mut self, cx: &mut Context<Self>) {
         self.voice_typing_cancel_gen = self.voice_typing_cancel_gen.wrapping_add(1);
-        if let Some(capture) = self.voice_typing_capture.take() {
-            capture.cancel();
+        if self.voice_typing_session.take().is_some() {
+            self.voice_typing_capture_worker.cancel();
         }
-        self.voice_typing_hands_free_active = false;
         self.voice_typing_transcribing = false;
+        self.voice_typing_start_task = None;
+        self.voice_typing_model_probe_task = None;
         self.voice_typing_transcribe_task = None;
+        self.voice_typing_paste_task = None;
         self.voice_typing_meter.reset();
         voice_typing_os::set_dictation_active(false);
         self.close_voice_typing_hud(cx);
@@ -17846,6 +17996,8 @@ mod tests {
             new_speaker_name: TextFieldState::default(),
             new_speaker_color_idx: 0,
             list_scroll: ScrollHandle::new(),
+            scope_measured_h: Rc::new(Cell::new(0.0)),
+            merge_opt_measured_h: Rc::new(Cell::new(0.0)),
             progress: 1.0,
             closing: false,
         }
@@ -20850,6 +21002,119 @@ mod tests {
             });
 
             let _ = std::fs::remove_file(&db_path);
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn resolve_text_input_focused_combines_foreground_and_self_state() {
+        assert!(resolve_text_input_focused(
+            ForegroundFocusState::ExternalTextInput,
+            false
+        ));
+        assert!(resolve_text_input_focused(
+            ForegroundFocusState::ExternalTextInput,
+            true
+        ));
+        assert!(!resolve_text_input_focused(
+            ForegroundFocusState::ExternalNonInput,
+            true
+        ));
+        assert!(!resolve_text_input_focused(
+            ForegroundFocusState::ExternalNonInput,
+            false
+        ));
+        assert!(resolve_text_input_focused(
+            ForegroundFocusState::SelfApp,
+            true
+        ));
+        assert!(!resolve_text_input_focused(
+            ForegroundFocusState::SelfApp,
+            false
+        ));
+    }
+
+    #[test]
+    fn resolve_voice_typing_model_path_uses_cached_readiness_without_disk_io() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, _cx| {
+                root.model_readiness.clear();
+                root.model_readiness_loaded = true;
+                assert_eq!(root.resolve_voice_typing_model_path(), None);
+
+                root.model_readiness
+                    .insert(COHERE_NANO_Q4_ID.to_string(), true);
+                let q4 = root
+                    .resolve_voice_typing_model_path()
+                    .expect("cohere q4 should resolve from cache");
+                assert!(q4.ends_with(models::files_for_model(COHERE_NANO_Q4_ID)[0].filename));
+
+                // Parakeet takes priority over Cohere when both are ready in cache.
+                root.model_readiness
+                    .insert(PARAKEET_V3_ID.to_string(), true);
+                let parakeet = root
+                    .resolve_voice_typing_model_path()
+                    .expect("parakeet should take priority");
+                assert!(
+                    parakeet.ends_with(models::files_for_model(PARAKEET_V3_ID)[0].filename)
+                );
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn rapid_hotkey_transitions_update_session_and_cancel_cleanly() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, cx| {
+                root.voice_typing_enabled = true;
+                root.model_readiness_loaded = true;
+                root.model_readiness
+                    .insert(PARAKEET_V3_ID.to_string(), true);
+
+                // 1) HoldStart -> HandsFreeToggle promotes hold session to hands-free
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::HoldStart, cx);
+                assert!(root.voice_typing_session.as_ref().is_some_and(|s| !s.hands_free));
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::HandsFreeToggle, cx);
+                assert!(root.voice_typing_session.as_ref().is_some_and(|s| s.hands_free));
+
+                // HoldRelease while hands-free is ignored
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::HoldRelease, cx);
+                assert!(root.voice_typing_session.is_some());
+
+                // 2) Cancel clears session and increments cancel_gen
+                let prev_gen = root.voice_typing_cancel_gen;
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::Cancel, cx);
+                assert!(root.voice_typing_session.is_none());
+                assert!(!root.voice_typing_transcribing);
+                assert_eq!(root.voice_typing_cancel_gen, prev_gen.wrapping_add(1));
+
+                // 3) HoldStart -> HoldRelease transitions to transcribing without stuck session
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::HoldStart, cx);
+                assert!(root.voice_typing_session.is_some());
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::HoldRelease, cx);
+                assert!(root.voice_typing_session.is_none());
+                assert!(root.voice_typing_transcribing);
+
+                // Cleanup
+                root.handle_voice_typing_hotkey(VoiceTypingHotkeyEvent::Cancel, cx);
+                assert!(!root.voice_typing_transcribing);
+            });
+
             cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());
             })

@@ -242,6 +242,139 @@ impl DictationCapture {
     }
 }
 
+trait CaptureSession {
+    fn finish(self) -> Vec<f32>;
+    fn cancel(self);
+}
+
+impl CaptureSession for DictationCapture {
+    fn finish(self) -> Vec<f32> {
+        DictationCapture::finish(self)
+    }
+
+    fn cancel(self) {
+        DictationCapture::cancel(self);
+    }
+}
+
+enum CaptureCmd {
+    Start {
+        input_device_name: Option<String>,
+        meter: Arc<VoiceTypingMeter>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Finish {
+        reply: mpsc::Sender<Vec<f32>>,
+    },
+    Cancel,
+}
+
+/// Persistent dedicated OS-thread worker that owns `DictationCapture` / `cpal::Stream`
+/// so audio device enumeration, stream setup, and stream teardown never block the UI thread.
+#[derive(Clone)]
+pub struct VoiceTypingCaptureWorker {
+    tx: mpsc::Sender<CaptureCmd>,
+}
+
+impl VoiceTypingCaptureWorker {
+    pub fn new() -> Self {
+        Self::with_starter(|input_device_name, meter| {
+            DictationCapture::start(input_device_name, meter)
+        })
+    }
+
+    fn with_starter<C, F>(start_fn: F) -> Self
+    where
+        C: CaptureSession + 'static,
+        F: Fn(Option<&str>, Arc<VoiceTypingMeter>) -> Result<C, String> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<CaptureCmd>();
+        let _ = std::thread::Builder::new()
+            .name("komma-vt-mic".into())
+            .spawn(move || capture_worker_loop(rx, start_fn));
+        Self { tx }
+    }
+
+    /// Non-blocking: enqueue a microphone capture start in FIFO order.
+    pub fn start(
+        &self,
+        input_device_name: Option<String>,
+        meter: Arc<VoiceTypingMeter>,
+    ) -> mpsc::Receiver<Result<(), String>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(CaptureCmd::Start {
+                input_device_name,
+                meter,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            let (err_tx, err_rx) = mpsc::channel();
+            let _ = err_tx.send(Err("Audio capture worker unavailable.".to_string()));
+            return err_rx;
+        }
+        reply_rx
+    }
+
+    /// Non-blocking: enqueue capture teardown and receive recorded 16 kHz mono PCM samples.
+    pub fn finish(&self) -> mpsc::Receiver<Vec<f32>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let _ = self.tx.send(CaptureCmd::Finish { reply: reply_tx });
+        reply_rx
+    }
+
+    /// Non-blocking: enqueue immediate cancellation and stream teardown.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(CaptureCmd::Cancel);
+    }
+}
+
+fn capture_worker_loop<C, F>(rx: mpsc::Receiver<CaptureCmd>, start_fn: F)
+where
+    C: CaptureSession,
+    F: Fn(Option<&str>, Arc<VoiceTypingMeter>) -> Result<C, String>,
+{
+    let mut active: Option<C> = None;
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            CaptureCmd::Start {
+                input_device_name,
+                meter,
+                reply,
+            } => {
+                if let Some(prev) = active.take() {
+                    prev.cancel();
+                }
+                match start_fn(input_device_name.as_deref(), meter) {
+                    Ok(capture) => {
+                        active = Some(capture);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            CaptureCmd::Finish { reply } => {
+                let samples = active.take().map(CaptureSession::finish).unwrap_or_default();
+                let _ = reply.send(samples);
+            }
+            CaptureCmd::Cancel => {
+                if let Some(capture) = active.take() {
+                    capture.cancel();
+                }
+            }
+        }
+    }
+
+    if let Some(capture) = active.take() {
+        capture.cancel();
+    }
+}
+
 struct LinearResampler {
     ratio: f64,
     phase: f64,
@@ -350,6 +483,7 @@ enum WorkerCmd {
 }
 
 /// Persistent background ASR worker with lazy-load + 60-second warm cache.
+#[derive(Clone)]
 pub struct VoiceTypingAsrWorker {
     tx: mpsc::Sender<WorkerCmd>,
 }
@@ -578,4 +712,136 @@ fn trim_silence(samples: &[f32]) -> &[f32] {
     let s = start.saturating_sub(pad);
     let e = (last_active + pad).min(samples.len());
     &samples[s..e]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeCapture {
+        id: usize,
+        samples: Vec<f32>,
+        log: Arc<Mutex<Vec<String>>>,
+        active_count: Arc<AtomicUsize>,
+    }
+
+    impl CaptureSession for FakeCapture {
+        fn finish(self) -> Vec<f32> {
+            self.active_count.fetch_sub(1, Ordering::SeqCst);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("finish:{}", self.id));
+            self.samples
+        }
+
+        fn cancel(self) {
+            self.active_count.fetch_sub(1, Ordering::SeqCst);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("cancel:{}", self.id));
+        }
+    }
+
+    #[test]
+    fn capture_worker_executes_start_finish_and_cancel_in_fifo_order() {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let next_id = Arc::new(AtomicUsize::new(0));
+
+        let log_bg = Arc::clone(&log);
+        let active_bg = Arc::clone(&active_count);
+        let next_id_bg = Arc::clone(&next_id);
+
+        let worker = VoiceTypingCaptureWorker::with_starter(move |device, _meter| {
+            let id = next_id_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            active_bg.fetch_add(1, Ordering::SeqCst);
+            log_bg
+                .lock()
+                .unwrap()
+                .push(format!("start:{id}:{}", device.unwrap_or("default")));
+            Ok(FakeCapture {
+                id,
+                samples: vec![id as f32; 4],
+                log: Arc::clone(&log_bg),
+                active_count: Arc::clone(&active_bg),
+            })
+        });
+
+        let meter = Arc::new(VoiceTypingMeter::default());
+
+        // Rapid HoldStart -> HoldRelease
+        let start1 = worker.start(Some("Mic A".into()), Arc::clone(&meter));
+        let finish1 = worker.finish();
+        assert_eq!(start1.recv().unwrap(), Ok(()));
+        assert_eq!(finish1.recv().unwrap(), vec![1.0; 4]);
+
+        // Rapid HoldStart -> Cancel -> HoldStart -> Finish
+        let start2 = worker.start(None, Arc::clone(&meter));
+        worker.cancel();
+        let start3 = worker.start(Some("Mic B".into()), Arc::clone(&meter));
+        let finish3 = worker.finish();
+
+        assert_eq!(start2.recv().unwrap(), Ok(()));
+        assert_eq!(start3.recv().unwrap(), Ok(()));
+        assert_eq!(finish3.recv().unwrap(), vec![3.0; 4]);
+        assert_eq!(active_count.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "start:1:Mic A",
+                "finish:1",
+                "start:2:default",
+                "cancel:2",
+                "start:3:Mic B",
+                "finish:3",
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_worker_cancels_previous_stream_on_overlapping_start_and_handles_errors() {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let next_id = Arc::new(AtomicUsize::new(0));
+
+        let log_bg = Arc::clone(&log);
+        let active_bg = Arc::clone(&active_count);
+        let next_id_bg = Arc::clone(&next_id);
+
+        let worker = VoiceTypingCaptureWorker::with_starter(move |device, _meter| {
+            if device == Some("broken") {
+                log_bg.lock().unwrap().push("start:err".into());
+                return Err("No mic".into());
+            }
+            let id = next_id_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            active_bg.fetch_add(1, Ordering::SeqCst);
+            log_bg.lock().unwrap().push(format!("start:{id}"));
+            Ok(FakeCapture {
+                id,
+                samples: vec![0.5; 2],
+                log: Arc::clone(&log_bg),
+                active_count: Arc::clone(&active_bg),
+            })
+        });
+
+        let meter = Arc::new(VoiceTypingMeter::default());
+
+        // Start 1, then overlapping Start 2 without finishing 1 -> 1 must be cancelled.
+        let s1 = worker.start(None, Arc::clone(&meter));
+        let s2 = worker.start(Some("broken".into()), Arc::clone(&meter));
+        let f_after_err = worker.finish();
+
+        assert_eq!(s1.recv().unwrap(), Ok(()));
+        assert_eq!(s2.recv().unwrap(), Err("No mic".to_string()));
+        assert!(f_after_err.recv().unwrap().is_empty());
+        assert_eq!(active_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["start:1", "cancel:1", "start:err"]
+        );
+    }
 }

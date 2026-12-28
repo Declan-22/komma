@@ -4,14 +4,368 @@
 //! - System-wide clipboard copy + `SendInput` (`Ctrl+V`) text injection into any focused app.
 //! - Non-activating topmost window style helper for the floating Voice Typing HUD.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
-use crate::voice_typing::VoiceTypingShortcuts;
+use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction, VoiceTypingShortcuts};
+
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RCONTROL: u32 = 0xA3;
+const VK_LSHIFT: u32 = 0xA0;
+const VK_RSHIFT: u32 = 0xA1;
+const VK_LMENU: u32 = 0xA4;
+const VK_RMENU: u32 = 0xA5;
+const VK_LWIN: u32 = 0x5B;
+const VK_RWIN: u32 = 0x5C;
+
+const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
+const UIA_COMBO_BOX_CONTROL_TYPE_ID: i32 = 50003;
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        VK_LCONTROL
+            | VK_RCONTROL
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    )
+}
+
+fn key_label_to_vk(label: &str) -> Option<u32> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "left ctrl" | "ctrl" => Some(VK_LCONTROL),
+        "right ctrl" => Some(VK_RCONTROL),
+        "left shift" | "shift" => Some(VK_LSHIFT),
+        "right shift" => Some(VK_RSHIFT),
+        "left alt" | "alt" | "left opt" => Some(VK_LMENU),
+        "right alt" | "right opt" => Some(VK_RMENU),
+        "left win" | "win" | "left cmd" => Some(VK_LWIN),
+        "right win" | "right cmd" => Some(VK_RWIN),
+        "space" => Some(0x20),
+        "esc" | "escape" => Some(0x1B),
+        "enter" => Some(0x0D),
+        "tab" => Some(0x09),
+        "backspace" => Some(0x08),
+        "delete" => Some(0x2E),
+        "insert" => Some(0x2D),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" => Some(0x21),
+        "pagedown" => Some(0x22),
+        "left" => Some(0x25),
+        "up" => Some(0x26),
+        "right" => Some(0x27),
+        "down" => Some(0x28),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                Some((b - b'a' + 0x41) as u32)
+            } else if b.is_ascii_digit() {
+                Some(b as u32)
+            } else {
+                match b {
+                    b'-' => Some(0xBD),
+                    b'=' => Some(0xBB),
+                    b'[' => Some(0xDB),
+                    b']' => Some(0xDD),
+                    b'\\' => Some(0xDC),
+                    b';' => Some(0xBA),
+                    b'\'' => Some(0xDE),
+                    b',' => Some(0xBC),
+                    b'.' => Some(0xBE),
+                    b'/' => Some(0xBF),
+                    b'`' => Some(0xC0),
+                    _ => None,
+                }
+            }
+        }
+        s if s.starts_with('f') && s.len() <= 3 => {
+            let n: u32 = s[1..].parse().ok()?;
+            if (1..=24).contains(&n) {
+                Some(0x70 + n - 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn chord_to_vks(chord: &ShortcutChord) -> Option<Arc<[u32]>> {
+    let mut out = Vec::with_capacity(chord.keys.len());
+    for k in &chord.keys {
+        out.push(key_label_to_vk(k)?);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Arc::from(out))
+    }
+}
+
+fn chord_matches_exact(pressed: &HashSet<u32>, chord_vks: &[u32]) -> bool {
+    pressed.len() == chord_vks.len() && chord_vks.iter().all(|vk| pressed.contains(vk))
+}
+
+fn binding_single_chord_vks(binding: &ShortcutBinding) -> Option<Arc<[u32]>> {
+    if binding.chords.len() == 1 {
+        chord_to_vks(&binding.chords[0])
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompiledShortcuts {
+    cancel_voice_typing: Vec<Arc<[u32]>>,
+    hands_free_sequences: Vec<(Arc<[u32]>, Arc<[u32]>)>,
+    hands_free_single: Vec<Arc<[u32]>>,
+    hold_to_talk: Vec<Arc<[u32]>>,
+    paste_last_dictation: Vec<Arc<[u32]>>,
+    open_history: Vec<Arc<[u32]>>,
+}
+
+impl CompiledShortcuts {
+    fn compile(shortcuts: &VoiceTypingShortcuts) -> Self {
+        let cancel_voice_typing = shortcuts
+            .cancel_voice_typing
+            .iter()
+            .filter_map(binding_single_chord_vks)
+            .collect();
+
+        let mut hands_free_sequences = Vec::new();
+        let mut hands_free_single = Vec::new();
+        for b in &shortcuts.hands_free {
+            if b.chords.len() == 2 {
+                if let (Some(c0), Some(c1)) = (chord_to_vks(&b.chords[0]), chord_to_vks(&b.chords[1]))
+                {
+                    hands_free_sequences.push((c0, c1));
+                }
+            } else if let Some(vks) = binding_single_chord_vks(b) {
+                hands_free_single.push(vks);
+            }
+        }
+
+        let hold_to_talk = shortcuts
+            .hold_to_talk
+            .iter()
+            .filter_map(binding_single_chord_vks)
+            .collect();
+
+        let paste_last_dictation = shortcuts
+            .paste_last_dictation
+            .iter()
+            .filter_map(binding_single_chord_vks)
+            .collect();
+
+        let open_history = shortcuts
+            .open_history
+            .iter()
+            .filter_map(binding_single_chord_vks)
+            .collect();
+
+        Self {
+            cancel_voice_typing,
+            hands_free_sequences,
+            hands_free_single,
+            hold_to_talk,
+            paste_last_dictation,
+            open_history,
+        }
+    }
+}
+
+impl Default for CompiledShortcuts {
+    fn default() -> Self {
+        Self::compile(&VoiceTypingShortcuts::default())
+    }
+}
+
+struct HookState {
+    pressed: HashSet<u32>,
+    /// Active hold-to-talk chord (precompiled VKs) if currently holding.
+    holding_chord: Option<Arc<[u32]>>,
+    hold_started_at: Option<Instant>,
+    /// Last quick tap of a chord (for 2-chord sequence / double-tap Hands-free).
+    last_tap: Option<(Arc<[u32]>, Instant)>,
+    /// Prevent key-repeat from re-triggering single-shot actions while held.
+    latched_action: Option<VoiceTypingAction>,
+}
+
+impl Default for HookState {
+    fn default() -> Self {
+        Self {
+            pressed: HashSet::with_capacity(16),
+            holding_chord: None,
+            hold_started_at: None,
+            last_tap: None,
+            latched_action: None,
+        }
+    }
+}
+
+impl HookState {
+    #[allow(dead_code)]
+    fn handle_key_down(
+        &mut self,
+        vk: u32,
+        now: Instant,
+        dictation_active: bool,
+        shortcuts: &CompiledShortcuts,
+    ) -> (bool, Option<VoiceTypingHotkeyEvent>) {
+        let was_already_down = !self.pressed.insert(vk);
+        let mut swallow = false;
+        let mut emitted = None;
+
+        // 1. Cancel (only active when currently dictating)
+        if !was_already_down && dictation_active {
+            for vks in &shortcuts.cancel_voice_typing {
+                if chord_matches_exact(&self.pressed, vks) {
+                    self.holding_chord = None;
+                    self.latched_action = Some(VoiceTypingAction::CancelVoiceTyping);
+                    emitted = Some(VoiceTypingHotkeyEvent::Cancel);
+                    swallow = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. Two-chord sequence Hands-free (e.g. double-tap left Ctrl + Space)
+        if !swallow && !was_already_down {
+            for (c0, c1) in &shortcuts.hands_free_sequences {
+                if chord_matches_exact(&self.pressed, c1) {
+                    if let Some((ref prev_vks, prev_t)) = self.last_tap {
+                        if prev_vks.as_ref() == c0.as_ref()
+                            && now.saturating_duration_since(prev_t) <= Duration::from_millis(420)
+                        {
+                            self.last_tap = None;
+                            self.holding_chord = None;
+                            self.latched_action = Some(VoiceTypingAction::HandsFree);
+                            emitted = Some(VoiceTypingHotkeyEvent::HandsFreeToggle);
+                            swallow = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Single-chord Hands-free
+        if !swallow && !was_already_down && self.latched_action.is_none() {
+            for vks in &shortcuts.hands_free_single {
+                if chord_matches_exact(&self.pressed, vks) {
+                    self.latched_action = Some(VoiceTypingAction::HandsFree);
+                    emitted = Some(VoiceTypingHotkeyEvent::HandsFreeToggle);
+                    swallow = true;
+                    break;
+                }
+            }
+        }
+
+        // 4. Hold to talk
+        if !swallow && self.holding_chord.is_none() && self.latched_action.is_none() {
+            for vks in &shortcuts.hold_to_talk {
+                if chord_matches_exact(&self.pressed, vks) {
+                    self.holding_chord = Some(Arc::clone(vks));
+                    self.hold_started_at = Some(now);
+                    emitted = Some(VoiceTypingHotkeyEvent::HoldStart);
+                    swallow = true;
+                    break;
+                }
+            }
+        } else if !swallow && self.holding_chord.is_some() && was_already_down {
+            // Swallow key repeats of the held trigger key (e.g. Space) while talking.
+            if let Some(ref chord) = self.holding_chord {
+                if chord.contains(&vk) && !is_modifier_vk(vk) {
+                    swallow = true;
+                }
+            }
+        }
+
+        // 5. Paste last dictation
+        if !swallow && !was_already_down && self.latched_action.is_none() {
+            for vks in &shortcuts.paste_last_dictation {
+                if chord_matches_exact(&self.pressed, vks) {
+                    self.latched_action = Some(VoiceTypingAction::PasteLastDictation);
+                    emitted = Some(VoiceTypingHotkeyEvent::PasteLast);
+                    swallow = true;
+                    break;
+                }
+            }
+        }
+
+        // 6. Open history
+        if !swallow && !was_already_down && self.latched_action.is_none() {
+            for vks in &shortcuts.open_history {
+                if chord_matches_exact(&self.pressed, vks) {
+                    self.latched_action = Some(VoiceTypingAction::OpenHistory);
+                    emitted = Some(VoiceTypingHotkeyEvent::OpenHistory);
+                    swallow = true;
+                    break;
+                }
+            }
+        }
+
+        (swallow, emitted)
+    }
+
+    #[allow(dead_code)]
+    fn handle_key_up(&mut self, vk: u32, now: Instant) -> Option<VoiceTypingHotkeyEvent> {
+        self.pressed.remove(&vk);
+        let mut emitted = None;
+
+        if self
+            .holding_chord
+            .as_ref()
+            .is_some_and(|chord| chord.contains(&vk))
+        {
+            if let Some(chord) = self.holding_chord.take() {
+                let elapsed = self
+                    .hold_started_at
+                    .take()
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or_default();
+                // Record quick tap for potential double-tap Hands-free sequence.
+                if elapsed <= Duration::from_millis(360) {
+                    self.last_tap = Some((chord, now));
+                } else {
+                    self.last_tap = None;
+                }
+                emitted = Some(VoiceTypingHotkeyEvent::HoldRelease);
+            }
+        }
+
+        if self.pressed.is_empty() {
+            self.latched_action = None;
+        }
+
+        emitted
+    }
+}
+
+#[allow(dead_code)]
+fn uia_props_indicate_editable(
+    ctrl_type: Option<i32>,
+    has_text_edit: bool,
+    has_value: bool,
+    is_read_only: bool,
+) -> bool {
+    has_text_edit
+        || (matches!(
+            ctrl_type,
+            Some(UIA_EDIT_CONTROL_TYPE_ID | UIA_COMBO_BOX_CONTROL_TYPE_ID)
+        ) && !is_read_only)
+        || (has_value && !is_read_only)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceTypingHotkeyEvent {
@@ -108,14 +462,14 @@ static EVENT_QUEUE: OnceLock<Arc<EventQueue>> = OnceLock::new();
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SHORTCUTS_SHARED: OnceLock<Mutex<VoiceTypingShortcuts>> = OnceLock::new();
+static SHORTCUTS_SHARED: OnceLock<Mutex<Arc<CompiledShortcuts>>> = OnceLock::new();
 
 fn queue() -> &'static Arc<EventQueue> {
     EVENT_QUEUE.get_or_init(|| Arc::new(EventQueue::new()))
 }
 
-fn shared_shortcuts() -> &'static Mutex<VoiceTypingShortcuts> {
-    SHORTCUTS_SHARED.get_or_init(|| Mutex::new(VoiceTypingShortcuts::default()))
+fn shared_shortcuts() -> &'static Mutex<Arc<CompiledShortcuts>> {
+    SHORTCUTS_SHARED.get_or_init(|| Mutex::new(Arc::new(CompiledShortcuts::default())))
 }
 
 pub fn init_global_hook() {
@@ -147,8 +501,9 @@ pub fn set_dictation_active(active: bool) {
 }
 
 pub fn update_hook_shortcuts(shortcuts: &VoiceTypingShortcuts) {
+    let compiled = Arc::new(CompiledShortcuts::compile(shortcuts));
     if let Ok(mut guard) = shared_shortcuts().lock() {
-        *guard = shortcuts.clone();
+        *guard = compiled;
     }
 }
 
@@ -554,18 +909,19 @@ pub fn clear_hud_window() {
 
 #[cfg(target_os = "windows")]
 mod win {
-    use std::collections::HashSet;
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::{
-        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HudRegionRect, VoiceTypingHotkeyEvent,
-        logical_window_rect_to_physical, queue, shared_shortcuts, work_area_rect_to_logical,
+        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HookState, HudRegionRect,
+        UIA_COMBO_BOX_CONTROL_TYPE_ID, UIA_EDIT_CONTROL_TYPE_ID, VK_LMENU, VK_LSHIFT, VK_LWIN,
+        VK_RMENU, VK_RSHIFT, VK_RWIN, logical_window_rect_to_physical, queue, shared_shortcuts,
+        uia_props_indicate_editable, work_area_rect_to_logical,
     };
-    use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction};
 
     type HHOOK = *mut c_void;
     type HINSTANCE = *mut c_void;
@@ -614,14 +970,6 @@ mod win {
     const WCA_ACCENT_POLICY: u32 = 0x13;
     const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
 
-    const VK_LCONTROL: u32 = 0xA2;
-    const VK_RCONTROL: u32 = 0xA3;
-    const VK_LSHIFT: u32 = 0xA0;
-    const VK_RSHIFT: u32 = 0xA1;
-    const VK_LMENU: u32 = 0xA4;
-    const VK_RMENU: u32 = 0xA5;
-    const VK_LWIN: u32 = 0x5B;
-    const VK_RWIN: u32 = 0x5C;
     const VK_CONTROL: u16 = 0x11;
     const VK_V: u16 = 0x56;
 
@@ -817,6 +1165,7 @@ mod win {
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: DWORD) -> i32;
+        fn CoUninitialize();
         fn CoCreateInstance(
             rclsid: *const GUID,
             p_unk_outer: *mut c_void,
@@ -858,8 +1207,6 @@ mod win {
     const UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID: i32 = 30043;
     const UIA_VALUE_IS_READ_ONLY_PROPERTY_ID: i32 = 30046;
     const UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID: i32 = 30119;
-    const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
-    const UIA_COMBO_BOX_CONTROL_TYPE_ID: i32 = 50003;
 
     // CLSID_CUIAutomation {FF48DBA4-60EF-4201-AA87-54103EEF594E}
     const CLSID_CUI_AUTOMATION: GUID = GUID {
@@ -878,19 +1225,6 @@ mod win {
 
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_STARTED: OnceLock<()> = OnceLock::new();
-
-    #[derive(Default)]
-    struct HookState {
-        pressed: HashSet<u32>,
-        /// Active hold-to-talk chord (VKs) if currently holding.
-        holding_chord: Option<Vec<u32>>,
-        hold_started_at: Option<Instant>,
-        /// Last quick tap of a chord (for 2-chord sequence / double-tap Hands-free).
-        last_tap: Option<(Vec<u32>, Instant)>,
-        /// Prevent key-repeat from re-triggering single-shot actions while held.
-        latched_action: Option<VoiceTypingAction>,
-    }
-
     static HOOK_STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
 
     fn hook_state() -> &'static Mutex<HookState> {
@@ -924,86 +1258,6 @@ mod win {
         }
     }
 
-    fn key_label_to_vk(label: &str) -> Option<u32> {
-        match label.trim().to_ascii_lowercase().as_str() {
-            "left ctrl" | "ctrl" => Some(VK_LCONTROL),
-            "right ctrl" => Some(VK_RCONTROL),
-            "left shift" | "shift" => Some(VK_LSHIFT),
-            "right shift" => Some(VK_RSHIFT),
-            "left alt" | "alt" | "left opt" => Some(VK_LMENU),
-            "right alt" | "right opt" => Some(VK_RMENU),
-            "left win" | "win" | "left cmd" => Some(VK_LWIN),
-            "right win" | "right cmd" => Some(VK_RWIN),
-            "space" => Some(0x20),
-            "esc" | "escape" => Some(0x1B),
-            "enter" => Some(0x0D),
-            "tab" => Some(0x09),
-            "backspace" => Some(0x08),
-            "delete" => Some(0x2E),
-            "insert" => Some(0x2D),
-            "home" => Some(0x24),
-            "end" => Some(0x23),
-            "pageup" => Some(0x21),
-            "pagedown" => Some(0x22),
-            "left" => Some(0x25),
-            "up" => Some(0x26),
-            "right" => Some(0x27),
-            "down" => Some(0x28),
-            s if s.len() == 1 => {
-                let b = s.as_bytes()[0];
-                if b.is_ascii_lowercase() {
-                    Some((b - b'a' + 0x41) as u32)
-                } else if b.is_ascii_digit() {
-                    Some(b as u32)
-                } else {
-                    match b {
-                        b'-' => Some(0xBD),
-                        b'=' => Some(0xBB),
-                        b'[' => Some(0xDB),
-                        b']' => Some(0xDD),
-                        b'\\' => Some(0xDC),
-                        b';' => Some(0xBA),
-                        b'\'' => Some(0xDE),
-                        b',' => Some(0xBC),
-                        b'.' => Some(0xBE),
-                        b'/' => Some(0xBF),
-                        b'`' => Some(0xC0),
-                        _ => None,
-                    }
-                }
-            }
-            s if s.starts_with('f') && s.len() <= 3 => {
-                let n: u32 = s[1..].parse().ok()?;
-                if (1..=24).contains(&n) {
-                    Some(0x70 + n - 1)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn chord_to_vks(chord: &ShortcutChord) -> Option<Vec<u32>> {
-        let mut out = Vec::with_capacity(chord.keys.len());
-        for k in &chord.keys {
-            out.push(key_label_to_vk(k)?);
-        }
-        if out.is_empty() { None } else { Some(out) }
-    }
-
-    fn chord_matches_exact(pressed: &HashSet<u32>, chord_vks: &[u32]) -> bool {
-        pressed.len() == chord_vks.len() && chord_vks.iter().all(|vk| pressed.contains(vk))
-    }
-
-    fn binding_single_chord_vks(binding: &ShortcutBinding) -> Option<Vec<u32>> {
-        if binding.chords.len() == 1 {
-            chord_to_vks(&binding.chords[0])
-        } else {
-            None
-        }
-    }
-
     unsafe extern "system" fn ll_keyboard_proc(
         n_code: i32,
         w_param: WPARAM,
@@ -1026,143 +1280,30 @@ mod win {
         }
 
         let vk = kb.vk_code;
-        let shortcuts = match shared_shortcuts().try_lock() {
-            Ok(g) => g.clone(),
-            Err(_) => return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) },
-        };
-
         let mut swallow = false;
-        if let Ok(mut st) = hook_state().try_lock() {
-            if is_down {
-                let was_already_down = !st.pressed.insert(vk);
 
-                // 1. Cancel (only active when currently dictating)
-                if !was_already_down && DICTATION_ACTIVE.load(Ordering::Acquire) {
-                    for b in &shortcuts.cancel_voice_typing {
-                        if let Some(vks) = binding_single_chord_vks(b) {
-                            if chord_matches_exact(&st.pressed, &vks) {
-                                st.holding_chord = None;
-                                st.latched_action = Some(VoiceTypingAction::CancelVoiceTyping);
-                                queue().push(VoiceTypingHotkeyEvent::Cancel);
-                                swallow = true;
-                                break;
-                            }
-                        }
-                    }
+        if is_down {
+            let shortcuts = match shared_shortcuts().try_lock() {
+                Ok(g) => Arc::clone(&*g),
+                Err(_) => return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) },
+            };
+            if let Ok(mut st) = hook_state().try_lock() {
+                let (should_swallow, ev) = st.handle_key_down(
+                    vk,
+                    Instant::now(),
+                    DICTATION_ACTIVE.load(Ordering::Acquire),
+                    &shortcuts,
+                );
+                swallow = should_swallow;
+                if let Some(ev) = ev {
+                    queue().push(ev);
                 }
-
-                // 2. Two-chord sequence Hands-free (e.g. double-tap left Ctrl + Space)
-                if !swallow && !was_already_down {
-                    for b in &shortcuts.hands_free {
-                        if b.chords.len() == 2 {
-                            if let (Some(c0), Some(c1)) =
-                                (chord_to_vks(&b.chords[0]), chord_to_vks(&b.chords[1]))
-                            {
-                                if chord_matches_exact(&st.pressed, &c1) {
-                                    if let Some((ref prev_vks, prev_t)) = st.last_tap {
-                                        if prev_vks == &c0
-                                            && prev_t.elapsed() <= Duration::from_millis(420)
-                                        {
-                                            st.last_tap = None;
-                                            st.holding_chord = None;
-                                            st.latched_action = Some(VoiceTypingAction::HandsFree);
-                                            queue().push(VoiceTypingHotkeyEvent::HandsFreeToggle);
-                                            swallow = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Single-chord Hands-free
-                if !swallow && !was_already_down && st.latched_action.is_none() {
-                    for b in &shortcuts.hands_free {
-                        if let Some(vks) = binding_single_chord_vks(b) {
-                            if chord_matches_exact(&st.pressed, &vks) {
-                                st.latched_action = Some(VoiceTypingAction::HandsFree);
-                                queue().push(VoiceTypingHotkeyEvent::HandsFreeToggle);
-                                swallow = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // 4. Hold to talk
-                if !swallow && st.holding_chord.is_none() && st.latched_action.is_none() {
-                    for b in &shortcuts.hold_to_talk {
-                        if let Some(vks) = binding_single_chord_vks(b) {
-                            if chord_matches_exact(&st.pressed, &vks) {
-                                st.holding_chord = Some(vks);
-                                st.hold_started_at = Some(Instant::now());
-                                queue().push(VoiceTypingHotkeyEvent::HoldStart);
-                                swallow = true;
-                                break;
-                            }
-                        }
-                    }
-                } else if !swallow && st.holding_chord.is_some() && was_already_down {
-                    // Swallow key repeats of the held trigger key (e.g. Space) while talking.
-                    if let Some(ref chord) = st.holding_chord {
-                        if chord.contains(&vk) && !is_modifier_vk(vk) {
-                            swallow = true;
-                        }
-                    }
-                }
-
-                // 5. Paste last dictation
-                if !swallow && !was_already_down && st.latched_action.is_none() {
-                    for b in &shortcuts.paste_last_dictation {
-                        if let Some(vks) = binding_single_chord_vks(b) {
-                            if chord_matches_exact(&st.pressed, &vks) {
-                                st.latched_action = Some(VoiceTypingAction::PasteLastDictation);
-                                queue().push(VoiceTypingHotkeyEvent::PasteLast);
-                                swallow = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // 6. Open history
-                if !swallow && !was_already_down && st.latched_action.is_none() {
-                    for b in &shortcuts.open_history {
-                        if let Some(vks) = binding_single_chord_vks(b) {
-                            if chord_matches_exact(&st.pressed, &vks) {
-                                st.latched_action = Some(VoiceTypingAction::OpenHistory);
-                                queue().push(VoiceTypingHotkeyEvent::OpenHistory);
-                                swallow = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            } else if is_up {
-                st.pressed.remove(&vk);
-
-                if let Some(chord) = st.holding_chord.clone() {
-                    if chord.contains(&vk) {
-                        let elapsed = st
-                            .hold_started_at
-                            .map(|t| t.elapsed())
-                            .unwrap_or_default();
-                        st.holding_chord = None;
-                        st.hold_started_at = None;
-                        // Record quick tap for potential double-tap Hands-free sequence.
-                        if elapsed <= Duration::from_millis(360) {
-                            st.last_tap = Some((chord, Instant::now()));
-                        } else {
-                            st.last_tap = None;
-                        }
-                        queue().push(VoiceTypingHotkeyEvent::HoldRelease);
-                    }
-                }
-
-                if st.pressed.is_empty() {
-                    st.latched_action = None;
+            }
+        } else if is_up {
+            // Skip `shared_shortcuts()` completely on keyup.
+            if let Ok(mut st) = hook_state().try_lock() {
+                if let Some(ev) = st.handle_key_up(vk, Instant::now()) {
+                    queue().push(ev);
                 }
             }
         }
@@ -1172,20 +1313,6 @@ mod win {
         } else {
             unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }
         }
-    }
-
-    fn is_modifier_vk(vk: u32) -> bool {
-        matches!(
-            vk,
-            VK_LCONTROL
-                | VK_RCONTROL
-                | VK_LSHIFT
-                | VK_RSHIFT
-                | VK_LMENU
-                | VK_RMENU
-                | VK_LWIN
-                | VK_RWIN
-        )
     }
 
     pub fn set_clipboard_text_win32(text: &str) -> bool {
@@ -1302,11 +1429,14 @@ mod win {
         }
     }
 
-    unsafe fn uia_get_prop_i32(elem: *mut c_void, prop_id: i32) -> Option<i32> {
+    unsafe fn uia_read_prop_i32(
+        elem: *mut c_void,
+        vtable_index: usize,
+        prop_id: i32,
+    ) -> Option<i32> {
         let vtbl = unsafe { *(elem as *const *const *const c_void) };
-        // IUIAutomationElement::GetCurrentPropertyValue is vtable index 10.
         let get_prop: unsafe extern "system" fn(*mut c_void, i32, *mut VARIANT) -> i32 =
-            unsafe { std::mem::transmute(*vtbl.add(10)) };
+            unsafe { std::mem::transmute(*vtbl.add(vtable_index)) };
         let mut var: VARIANT = unsafe { std::mem::zeroed() };
         let hr = unsafe { get_prop(elem, prop_id, &mut var) };
         if hr < 0 {
@@ -1328,10 +1458,14 @@ mod win {
         out
     }
 
-    unsafe fn uia_get_prop_bool(elem: *mut c_void, prop_id: i32) -> Option<bool> {
+    unsafe fn uia_read_prop_bool(
+        elem: *mut c_void,
+        vtable_index: usize,
+        prop_id: i32,
+    ) -> Option<bool> {
         let vtbl = unsafe { *(elem as *const *const *const c_void) };
         let get_prop: unsafe extern "system" fn(*mut c_void, i32, *mut VARIANT) -> i32 =
-            unsafe { std::mem::transmute(*vtbl.add(10)) };
+            unsafe { std::mem::transmute(*vtbl.add(vtable_index)) };
         let mut var: VARIANT = unsafe { std::mem::zeroed() };
         let hr = unsafe { get_prop(elem, prop_id, &mut var) };
         if hr < 0 {
@@ -1349,55 +1483,215 @@ mod win {
         out
     }
 
-    /// Query Windows UI Automation for whether the currently focused element in any
-    /// app (Chrome, Electron, VS Code, Discord, Notepad, Office, etc.) is an editable text input.
-    fn uia_focused_element_is_editable() -> Option<bool> {
-        unsafe {
-            let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
-            let mut uia: *mut c_void = null_mut();
-            let hr = CoCreateInstance(
-                &CLSID_CUI_AUTOMATION,
-                null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IUI_AUTOMATION,
-                &mut uia,
-            );
-            if hr < 0 || uia.is_null() {
-                return None;
+    // IUIAutomationElement::GetCurrentPropertyValue is vtable index 10.
+    const UIA_ELEM_GET_CURRENT_PROP_VTBL: usize = 10;
+    // IUIAutomationElement::GetCachedPropertyValue is vtable index 12.
+    const UIA_ELEM_GET_CACHED_PROP_VTBL: usize = 12;
+
+    struct ThreadLocalUia {
+        com_initialized: bool,
+        uia: *mut c_void,
+        cache_request: *mut c_void,
+    }
+
+    impl ThreadLocalUia {
+        fn new() -> Self {
+            unsafe {
+                let hr_com = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+                let com_initialized = hr_com >= 0;
+                let mut uia: *mut c_void = null_mut();
+                let hr = CoCreateInstance(
+                    &CLSID_CUI_AUTOMATION,
+                    null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IUI_AUTOMATION,
+                    &mut uia,
+                );
+                if hr < 0 || uia.is_null() {
+                    return Self {
+                        com_initialized,
+                        uia: null_mut(),
+                        cache_request: null_mut(),
+                    };
+                }
+
+                let cache_request = Self::build_cache_request(uia);
+                Self {
+                    com_initialized,
+                    uia,
+                    cache_request,
+                }
+            }
+        }
+
+        unsafe fn build_cache_request(uia: *mut c_void) -> *mut c_void {
+            let vtbl = unsafe { *(uia as *const *const *const c_void) };
+            // IUIAutomation::CreateCacheRequest is vtable index 20.
+            let create_req: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                unsafe { std::mem::transmute(*vtbl.add(20)) };
+            let mut req: *mut c_void = null_mut();
+            let hr = unsafe { create_req(uia, &mut req) };
+            if hr < 0 || req.is_null() {
+                return null_mut();
             }
 
-            let vtbl = *(uia as *const *const *const c_void);
-            // IUIAutomation::GetFocusedElement is vtable index 8.
-            let get_focused: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl.add(8));
-            let mut elem: *mut c_void = null_mut();
-            let hr = get_focused(uia, &mut elem);
-            if hr < 0 || elem.is_null() {
-                com_release(uia);
+            let req_vtbl = unsafe { *(req as *const *const *const c_void) };
+            // IUIAutomationCacheRequest::AddProperty is vtable index 3.
+            let add_prop: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+                unsafe { std::mem::transmute(*req_vtbl.add(3)) };
+            for prop_id in [
+                UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID,
+                UIA_CONTROL_TYPE_PROPERTY_ID,
+                UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID,
+                UIA_VALUE_IS_READ_ONLY_PROPERTY_ID,
+            ] {
+                if unsafe { add_prop(req, prop_id) } < 0 {
+                    unsafe { com_release(req) };
+                    return null_mut();
+                }
+            }
+            req
+        }
+
+        fn query_focused_editable(&mut self) -> Option<bool> {
+            if self.uia.is_null() {
                 return None;
             }
+            unsafe {
+                let vtbl = *(self.uia as *const *const *const c_void);
 
-            let ctrl_type = uia_get_prop_i32(elem, UIA_CONTROL_TYPE_PROPERTY_ID);
-            let has_text_edit =
-                uia_get_prop_bool(elem, UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID)
-                    .unwrap_or(false);
-            let has_value =
-                uia_get_prop_bool(elem, UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID)
-                    .unwrap_or(false);
-            let is_read_only =
-                uia_get_prop_bool(elem, UIA_VALUE_IS_READ_ONLY_PROPERTY_ID).unwrap_or(false);
+                // Fast path: single cross-process UIA IPC via GetFocusedElementBuildCache.
+                if !self.cache_request.is_null() {
+                    // IUIAutomation::GetFocusedElementBuildCache is vtable index 12.
+                    let get_focused_cached: unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> i32 = std::mem::transmute(*vtbl.add(12));
+                    let mut elem: *mut c_void = null_mut();
+                    let hr = get_focused_cached(self.uia, self.cache_request, &mut elem);
+                    if hr >= 0 && !elem.is_null() {
+                        let has_text_edit = uia_read_prop_bool(
+                            elem,
+                            UIA_ELEM_GET_CACHED_PROP_VTBL,
+                            UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID,
+                        )
+                        .unwrap_or(false);
+                        let ctrl_type = uia_read_prop_i32(
+                            elem,
+                            UIA_ELEM_GET_CACHED_PROP_VTBL,
+                            UIA_CONTROL_TYPE_PROPERTY_ID,
+                        );
+                        let has_value = uia_read_prop_bool(
+                            elem,
+                            UIA_ELEM_GET_CACHED_PROP_VTBL,
+                            UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID,
+                        )
+                        .unwrap_or(false);
+                        let is_read_only = uia_read_prop_bool(
+                            elem,
+                            UIA_ELEM_GET_CACHED_PROP_VTBL,
+                            UIA_VALUE_IS_READ_ONLY_PROPERTY_ID,
+                        )
+                        .unwrap_or(false);
+                        com_release(elem);
+                        return Some(uia_props_indicate_editable(
+                            ctrl_type,
+                            has_text_edit,
+                            has_value,
+                            is_read_only,
+                        ));
+                    }
+                }
 
-            com_release(elem);
-            com_release(uia);
+                // Fallback: GetFocusedElement + short-circuiting GetCurrentPropertyValue
+                // starting with UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID.
+                // IUIAutomation::GetFocusedElement is vtable index 8.
+                let get_focused: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl.add(8));
+                let mut elem: *mut c_void = null_mut();
+                let hr = get_focused(self.uia, &mut elem);
+                if hr < 0 || elem.is_null() {
+                    return None;
+                }
 
-            let editable = has_text_edit
-                || (matches!(
+                let has_text_edit = uia_read_prop_bool(
+                    elem,
+                    UIA_ELEM_GET_CURRENT_PROP_VTBL,
+                    UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID,
+                )
+                .unwrap_or(false);
+                if has_text_edit {
+                    com_release(elem);
+                    return Some(true);
+                }
+
+                let ctrl_type = uia_read_prop_i32(
+                    elem,
+                    UIA_ELEM_GET_CURRENT_PROP_VTBL,
+                    UIA_CONTROL_TYPE_PROPERTY_ID,
+                );
+                let is_edit_ctrl = matches!(
                     ctrl_type,
                     Some(UIA_EDIT_CONTROL_TYPE_ID | UIA_COMBO_BOX_CONTROL_TYPE_ID)
-                ) && !is_read_only)
-                || (has_value && !is_read_only);
-            Some(editable)
+                );
+                let has_value = if is_edit_ctrl {
+                    false
+                } else {
+                    uia_read_prop_bool(
+                        elem,
+                        UIA_ELEM_GET_CURRENT_PROP_VTBL,
+                        UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID,
+                    )
+                    .unwrap_or(false)
+                };
+                if !is_edit_ctrl && !has_value {
+                    com_release(elem);
+                    return Some(false);
+                }
+
+                let is_read_only = uia_read_prop_bool(
+                    elem,
+                    UIA_ELEM_GET_CURRENT_PROP_VTBL,
+                    UIA_VALUE_IS_READ_ONLY_PROPERTY_ID,
+                )
+                .unwrap_or(false);
+                com_release(elem);
+                Some(uia_props_indicate_editable(
+                    ctrl_type,
+                    false,
+                    has_value,
+                    is_read_only,
+                ))
+            }
         }
+    }
+
+    impl Drop for ThreadLocalUia {
+        fn drop(&mut self) {
+            unsafe {
+                com_release(self.cache_request);
+                com_release(self.uia);
+                if self.com_initialized {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static THREAD_LOCAL_UIA: RefCell<Option<ThreadLocalUia>> = const { RefCell::new(None) };
+    }
+
+    /// Query Windows UI Automation for whether the currently focused element in any
+    /// app (Chrome, Electron, VS Code, Discord, Notepad, Office, etc.) is an editable text input.
+    /// Reuses a thread-local `IUIAutomation` + `IUIAutomationCacheRequest` for single-IPC queries.
+    fn uia_focused_element_is_editable() -> Option<bool> {
+        THREAD_LOCAL_UIA.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cached = slot.get_or_insert_with(ThreadLocalUia::new);
+            cached.query_focused_editable()
+        })
     }
 
     pub fn foreground_focus_state_win32() -> super::ForegroundFocusState {
@@ -2032,5 +2326,127 @@ mod tests {
         assert!(fast.revealed);
         assert!(!fast.request_reveal());
         assert!(!fast.on_transparent_present());
+    }
+
+    #[test]
+    fn compiled_shortcuts_precompile_default_and_custom_bindings() {
+        let mut shortcuts = VoiceTypingShortcuts::default();
+        shortcuts
+            .hands_free
+            .push(ShortcutBinding::single(["left Alt", "F9"]));
+        let compiled = CompiledShortcuts::compile(&shortcuts);
+
+        assert_eq!(compiled.hold_to_talk.len(), 1);
+        assert_eq!(compiled.hold_to_talk[0].as_ref(), &[VK_LCONTROL, 0x20]);
+        assert_eq!(compiled.hands_free_sequences.len(), 1);
+        assert_eq!(
+            compiled.hands_free_sequences[0].0.as_ref(),
+            &[VK_LCONTROL, 0x20]
+        );
+        assert_eq!(
+            compiled.hands_free_sequences[0].1.as_ref(),
+            &[VK_LCONTROL, 0x20]
+        );
+        assert_eq!(compiled.hands_free_single.len(), 1);
+        assert_eq!(compiled.hands_free_single[0].as_ref(), &[VK_LMENU, 0x78]);
+        assert_eq!(compiled.cancel_voice_typing.len(), 1);
+        assert_eq!(compiled.cancel_voice_typing[0].as_ref(), &[0x1B]);
+        assert_eq!(compiled.paste_last_dictation.len(), 1);
+        assert_eq!(
+            compiled.paste_last_dictation[0].as_ref(),
+            &[VK_LSHIFT, VK_LMENU, 0x5A]
+        );
+        assert_eq!(compiled.open_history.len(), 1);
+        assert_eq!(
+            compiled.open_history[0].as_ref(),
+            &[VK_LSHIFT, VK_LMENU, 0x48]
+        );
+    }
+
+    #[test]
+    fn hook_state_handles_hold_repeat_double_tap_cancel_and_keyup_without_shortcuts() {
+        let compiled = CompiledShortcuts::default();
+        let mut st = HookState::default();
+        let t0 = Instant::now();
+
+        // Press Left Ctrl + Space -> HoldStart (swallowed)
+        assert_eq!(
+            st.handle_key_down(VK_LCONTROL, t0, false, &compiled),
+            (false, None)
+        );
+        assert_eq!(
+            st.handle_key_down(0x20, t0 + Duration::from_millis(10), false, &compiled),
+            (true, Some(VoiceTypingHotkeyEvent::HoldStart))
+        );
+        assert!(st.holding_chord.is_some());
+
+        // Key repeat of Space while holding -> swallowed, no new event
+        assert_eq!(
+            st.handle_key_down(0x20, t0 + Duration::from_millis(80), true, &compiled),
+            (true, None)
+        );
+
+        // Quick release of Space -> HoldRelease (does not require CompiledShortcuts)
+        assert_eq!(
+            st.handle_key_up(0x20, t0 + Duration::from_millis(150)),
+            Some(VoiceTypingHotkeyEvent::HoldRelease)
+        );
+        assert!(st.holding_chord.is_none());
+        assert!(st.last_tap.is_some());
+
+        // Second tap of Space within 420ms while Ctrl still held -> HandsFreeToggle
+        assert_eq!(
+            st.handle_key_down(0x20, t0 + Duration::from_millis(250), false, &compiled),
+            (true, Some(VoiceTypingHotkeyEvent::HandsFreeToggle))
+        );
+        assert_eq!(st.handle_key_up(0x20, t0 + Duration::from_millis(280)), None);
+        assert_eq!(
+            st.handle_key_up(VK_LCONTROL, t0 + Duration::from_millis(290)),
+            None
+        );
+
+        // Esc while dictating -> Cancel
+        assert_eq!(
+            st.handle_key_down(0x1B, t0 + Duration::from_millis(400), true, &compiled),
+            (true, Some(VoiceTypingHotkeyEvent::Cancel))
+        );
+        assert_eq!(st.handle_key_up(0x1B, t0 + Duration::from_millis(420)), None);
+
+        // Esc when not dictating -> not swallowed
+        assert_eq!(
+            st.handle_key_down(0x1B, t0 + Duration::from_millis(500), false, &compiled),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn uia_props_indicate_editable_matches_expected_truth_table() {
+        assert!(uia_props_indicate_editable(None, true, false, true));
+        assert!(uia_props_indicate_editable(
+            Some(UIA_EDIT_CONTROL_TYPE_ID),
+            false,
+            false,
+            false
+        ));
+        assert!(!uia_props_indicate_editable(
+            Some(UIA_EDIT_CONTROL_TYPE_ID),
+            false,
+            false,
+            true
+        ));
+        assert!(uia_props_indicate_editable(
+            Some(UIA_COMBO_BOX_CONTROL_TYPE_ID),
+            false,
+            false,
+            false
+        ));
+        assert!(uia_props_indicate_editable(Some(50000), false, true, false));
+        assert!(!uia_props_indicate_editable(Some(50000), false, true, true));
+        assert!(!uia_props_indicate_editable(
+            Some(50000),
+            false,
+            false,
+            false
+        ));
     }
 }
