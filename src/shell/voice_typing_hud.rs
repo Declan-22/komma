@@ -82,13 +82,28 @@ fn smoothstep(x: f32) -> f32 {
     c * c * (3.0 - 2.0 * c)
 }
 
-/// Solid opaque border color blended over `bg_elevated`.
-fn solid_hud_border(t: &Theme) -> u32 {
+/// Translucent 14% white/black border color so `quad_fragment`'s
+/// `over(background_color, border_color)` resolves to the exact 14% tint at
+/// `op = 1.0` while minimizing alpha buildup on the 1px border ring during fades.
+fn hud_border_color(t: &Theme) -> u32 {
     if t.is_dark() {
-        lerp_rgb(t.bg_elevated, 0xffffffff, 0.14)
+        with_alpha(0xffffffff, 0.14)
     } else {
-        lerp_rgb(t.bg_elevated, 0x000000ff, 0.14)
+        with_alpha(0x000000ff, 0.14)
     }
+}
+
+/// Right-edge text fade mask strength for history rows; stays off during intermediate
+/// container fade frames so no extra translucent overlay quad stacks over `hud_box`.
+fn history_right_fade_strength(op: f32) -> f32 {
+    smoothstep(((op - 0.90) / 0.10).clamp(0.0, 1.0))
+}
+
+/// Hover highlight fill strength gated by container opacity so intermediate fade frames
+/// do not stack a second translucent quad over `hud_box`.
+fn hud_hover_fill_strength(hover_k: f32, container_op: f32) -> f32 {
+    let op_gate = smoothstep(((container_op - 0.90) / 0.10).clamp(0.0, 1.0));
+    hover_k.clamp(0.0, 1.0) * op_gate
 }
 
 #[derive(Clone, Default)]
@@ -163,23 +178,24 @@ impl HudContainerBounds {
     }
 }
 
-/// Filled 1px rounded shell (`p(1px)` + `rounded(12px)` outer, `rounded(11px)` inner `bg_elevated`).
-/// Uses pure filled rounded quads (no `border_1()` SDF stroke) so rounded corners are 100%
-/// razor-smooth on transparent Windows surfaces with zero jaggedness inside or outside.
-/// Solid colors are painted inside `.opacity(op)` so `op` is applied once across the shell.
+/// Single bordered rounded quad (`bg_elevated` + 1px `hud_border_color`) under `.opacity(op)`.
+/// `quad_fragment` resolves the fill and 1px border in a single pass with zero interior bleed
+/// during intermediate fade frames.
 fn hud_box(
     t: &Theme,
     op: f32,
     bounds_slot: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
     inner: impl IntoElement,
 ) -> gpui::Div {
-    let border_col = solid_hud_border(t);
+    let border_col = hud_border_color(t);
     div()
         .relative()
         .opacity(op)
-        .p(px(1.))
         .rounded(px(HUD_OUTER_RADIUS))
-        .bg(rgba(border_col))
+        .bg(rgba(t.bg_elevated))
+        .border_1()
+        .border_color(rgba(border_col))
+        .overflow_hidden()
         // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside HUD from shifting window
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(bounds_slot, |el, slot| {
@@ -191,16 +207,10 @@ fn hud_box(
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .inset_0(),
+                .inset(px(-1.)),
             )
         })
-        .child(
-            div()
-                .rounded(px(HUD_INNER_RADIUS))
-                .bg(rgba(t.bg_elevated))
-                .overflow_hidden()
-                .child(inner),
-        )
+        .child(inner)
 }
 
 fn hit_test_sync_canvas(bounds: HudContainerBounds) -> AnyElement {
@@ -680,6 +690,7 @@ impl VoiceTypingHudView {
         } else {
             smoothstep(self.history_btn_hov)
         };
+        let btn_bg_k = hud_hover_fill_strength(btn_k, op);
 
         let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.bottom_pill));
         hud_box(
@@ -721,7 +732,9 @@ impl VoiceTypingHudView {
                         .w(px(22.))
                         .h(px(22.))
                         .rounded(px(7.))
-                        .bg(rgba(with_alpha(t.bg_hover, btn_k)))
+                        .when(btn_bg_k > 0.005, |el| {
+                            el.bg(rgba(with_alpha(t.bg_hover, btn_bg_k)))
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -766,6 +779,7 @@ impl VoiceTypingHudView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let close_k = smoothstep(self.close_btn_hov);
+        let close_bg_k = hud_hover_fill_strength(close_k, op);
         let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.preview_pill));
 
         hud_box(
@@ -804,7 +818,9 @@ impl VoiceTypingHudView {
                         .w(px(22.))
                         .h(px(22.))
                         .rounded(px(7.))
-                        .bg(rgba(with_alpha(t.bg_hover, close_k)))
+                        .when(close_bg_k > 0.005, |el| {
+                            el.bg(rgba(with_alpha(t.bg_hover, close_bg_k)))
+                        })
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -838,7 +854,7 @@ impl VoiceTypingHudView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now_ts = Local::now().timestamp();
-        let right_fade_k = smoothstep(((op - 0.35) / 0.65).clamp(0.0, 1.0));
+        let right_fade_k = history_right_fade_strength(op);
 
         let mut recent: Vec<&VoiceTypingHistoryEntry> = self.history.iter().take(5).collect();
         recent.reverse();
@@ -873,7 +889,8 @@ impl VoiceTypingHudView {
                 let eid = entry.id;
                 let text_owned = entry.text.clone();
                 let hov = smoothstep(self.row_hovs.get(&eid).copied().unwrap_or(0.0));
-                let row_bg = lerp_rgb(t.bg_elevated, t.bg_hover, hov);
+                let row_bg_k = hud_hover_fill_strength(hov, op);
+                let row_bg = lerp_rgb(t.bg_elevated, t.bg_hover, row_bg_k);
                 let eff_strength = row_strength + (1.0 - row_strength) * hov;
                 let text_col = lerp_rgb(row_bg, t.text_primary, eff_strength);
                 let time_col = lerp_rgb(row_bg, t.text_faint, eff_strength);
@@ -887,7 +904,9 @@ impl VoiceTypingHudView {
                         .py(px(7.))
                         .when(is_first, |el| el.rounded_t(px(HUD_INNER_RADIUS)))
                         .when(is_last, |el| el.rounded_b(px(HUD_INNER_RADIUS)))
-                        .when(hov > 0.005, |el| el.bg(rgba(with_alpha(t.bg_hover, hov))))
+                        .when(row_bg_k > 0.005, |el| {
+                            el.bg(rgba(with_alpha(t.bg_hover, row_bg_k)))
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1344,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn hud_box_applies_opacity_once_with_solid_outer_border() {
+    fn hud_box_applies_opacity_once_with_single_bordered_quad() {
         for theme in [Theme::light(), Theme::dark()] {
             let op = 0.42_f32;
             let mut el = hud_box(&theme, op, None, div());
@@ -1352,9 +1371,98 @@ mod tests {
             assert_eq!(style.opacity, Some(op));
             assert_eq!(
                 style.background,
-                Some(gpui::Fill::Color(rgba(solid_hud_border(&theme)).into()))
+                Some(gpui::Fill::Color(rgba(theme.bg_elevated).into()))
+            );
+            assert_eq!(
+                style.border_color,
+                Some(rgba(hud_border_color(&theme)).into())
+            );
+            assert_eq!(style.border_widths.top, Some(px(1.).into()));
+            assert_eq!(style.border_widths.right, Some(px(1.).into()));
+            assert_eq!(style.border_widths.bottom, Some(px(1.).into()));
+            assert_eq!(style.border_widths.left, Some(px(1.).into()));
+            assert_eq!(
+                style.corner_radii.top_left,
+                Some(px(HUD_OUTER_RADIUS).into())
+            );
+            assert_eq!(
+                style.corner_radii.bottom_right,
+                Some(px(HUD_OUTER_RADIUS).into())
             );
         }
+    }
+
+    #[test]
+    fn right_fade_and_hover_fills_are_gated_during_partial_opacity() {
+        for partial_op in [0.0_f32, 0.35, 0.5, 0.85, 0.90] {
+            assert_eq!(
+                history_right_fade_strength(partial_op),
+                0.0,
+                "right_fade_k should stay 0 at partial opacity {partial_op}"
+            );
+            assert_eq!(
+                hud_hover_fill_strength(1.0, partial_op),
+                0.0,
+                "hover fill should stay 0 at partial opacity {partial_op}"
+            );
+        }
+
+        // Near full opacity, both smoothly ramp in.
+        let mid_fade = history_right_fade_strength(0.95);
+        assert!(mid_fade > 0.0 && mid_fade < 1.0);
+        let mid_hover = hud_hover_fill_strength(0.8, 0.95);
+        assert!(mid_hover > 0.0 && mid_hover < 0.8);
+
+        // At full opacity, both reach their full values.
+        assert_eq!(history_right_fade_strength(1.0), 1.0);
+        assert_eq!(hud_hover_fill_strength(1.0, 1.0), 1.0);
+        assert_eq!(hud_hover_fill_strength(0.5, 1.0), 0.5);
+        assert_eq!(hud_hover_fill_strength(0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn hud_box_bounds_slot_tracks_outer_border_box() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                            0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| make_test_hud(VoiceTypingHudMode::Listening)),
+                )
+                .expect("headless window");
+
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+
+            // `render_waveform_pill` sets inner height to 30px; with 1px border on top and
+            // bottom, the outer border-box height must be 32px.
+            win.read_with(cx, |hud, _| {
+                let bounds = hud
+                    .container_bounds
+                    .waveform_pill
+                    .get()
+                    .expect("waveform pill bounds should be recorded");
+                assert!(
+                    (bounds.size.height.as_f32() - 32.0).abs() < 0.01,
+                    "expected outer border-box height 32.0 (30px inner + 2px border), got {}",
+                    bounds.size.height.as_f32()
+                );
+            })
+            .unwrap();
+
+            let _ = win.update(cx, |_, window, _| window.remove_window());
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 
     #[test]
