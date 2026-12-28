@@ -2968,6 +2968,7 @@ dependencies = [
  "dirs",
  "gpui",
  "gpui_platform",
+ "gpui_windows",
  "ort",
  "raw-window-handle",
  "rusqlite",

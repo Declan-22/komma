@@ -14,6 +14,7 @@ mod keyboard;
 mod platform;
 mod system_notifications;
 mod system_settings;
+pub(crate) mod transparent_hit_test;
 mod util;
 mod vsync;
 mod window;
@@ -38,5 +39,10 @@ pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
+pub use transparent_hit_test::{
+    TransparentHitTestRect, register_transparent_hit_test_window,
+    request_transparent_window_reveal_no_activate, unregister_transparent_hit_test_window,
+    update_transparent_hit_test_rects,
+};
 
 pub(crate) use windows::Win32::Foundation::HWND;

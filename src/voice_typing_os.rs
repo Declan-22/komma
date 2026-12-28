@@ -216,7 +216,8 @@ pub struct HudRegionRect {
     pub corner_radius: f32,
 }
 
-/// Physical-pixel rounded rectangle passed to Win32 `CreateRoundRectRgn`.
+/// Physical-pixel rounded rectangle (retained for DPI scaling unit tests).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PhysicalRoundRect {
     pub left: i32,
@@ -229,6 +230,7 @@ pub(crate) struct PhysicalRoundRect {
 /// Convert logical container bounds to physical rounded-region coordinates for the given DPI scale.
 /// Expands each rect by 1 physical pixel and slightly insets the corner ellipse so anti-aliased
 /// rounded corners rendered by GPUI are never clipped at 100%, 125%, 150%, or 200% scaling.
+#[allow(dead_code)]
 pub(crate) fn logical_rects_to_physical(
     rects: &[HudRegionRect],
     scale: f32,
@@ -353,10 +355,131 @@ pub fn hud_cursor_position_logical() -> Option<(f32, f32)> {
     }
 }
 
-/// Restrict Win32 pointer hit-testing (and window region) on the HUD `HWND` to the union of
-/// currently visible container rectangles. Updates the OS region only when the physical
-/// rectangles change. Empty visible sets apply an empty 0x0 region rather than `NULL`.
+/// Test whether a logical point `(px, py)` falls inside a visible rounded HUD container rect.
+#[allow(dead_code)]
+pub(crate) fn hud_region_contains_point(rect: &HudRegionRect, px: f32, py: f32) -> bool {
+    if !px.is_finite()
+        || !py.is_finite()
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return false;
+    }
+    let right = rect.x + rect.width;
+    let bottom = rect.y + rect.height;
+    if px < rect.x || px > right || py < rect.y || py > bottom {
+        return false;
+    }
+    let rad = if rect.corner_radius.is_finite() && rect.corner_radius > 0.0 {
+        rect.corner_radius
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5)
+    } else {
+        return true;
+    };
+    let dx = if px < rect.x + rad {
+        (rect.x + rad) - px
+    } else if px > right - rad {
+        px - (right - rad)
+    } else {
+        0.0
+    };
+    let dy = if py < rect.y + rad {
+        (rect.y + rad) - py
+    } else if py > bottom - rad {
+        py - (bottom - rad)
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy <= rad * rad
+}
+
+/// Perform DPI-scaled client-space hit-testing against visible logical HUD regions.
+/// Matches `WM_NCHITTEST` (`ScreenToClient` + `GetDpiForWindow`) and `hud_cursor_position_logical_win32`.
+#[allow(dead_code)]
+pub(crate) fn hud_regions_hit_test_physical(
+    rects: &[HudRegionRect],
+    client_phys_x: i32,
+    client_phys_y: i32,
+    dpi: f32,
+) -> bool {
+    let dpi = if dpi.is_finite() && dpi >= 96.0 {
+        dpi
+    } else {
+        96.0
+    };
+    let scale = dpi / 96.0;
+    let logical_x = client_phys_x as f32 / scale;
+    let logical_y = client_phys_y as f32 / scale;
+    rects
+        .iter()
+        .any(|r| hud_region_contains_point(r, logical_x, logical_y))
+}
+
+/// Pure state machine modeling post-present HUD reveal synchronization:
+/// ensures `ShowWindow(SW_SHOWNOACTIVATE)` is only scheduled after at least one transparent
+/// `DirectXRenderer::present()` has completed, and never more than once per open.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HudPostPresentRevealState {
+    pub has_presented: bool,
+    pub reveal_requested: bool,
+    pub revealed: bool,
+}
+
+#[allow(dead_code)]
+impl HudPostPresentRevealState {
+    /// Record a completed transparent `Present()`. Returns `true` iff a deferred reveal should
+    /// now be posted to the Win32 message loop.
+    pub fn on_transparent_present(&mut self) -> bool {
+        self.has_presented = true;
+        if self.reveal_requested && !self.revealed {
+            self.revealed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a reveal request. Returns `true` iff the first transparent `Present()` has already
+    /// completed so a reveal message can be posted immediately.
+    pub fn request_reveal(&mut self) -> bool {
+        if self.revealed {
+            return false;
+        }
+        self.reveal_requested = true;
+        if self.has_presented {
+            self.revealed = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAST_HIT_TEST_REGIONS: std::cell::RefCell<Option<Vec<HudRegionRect>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_hit_test_regions() -> Option<Vec<HudRegionRect>> {
+    TEST_LAST_HIT_TEST_REGIONS.with(|cell| cell.borrow_mut().take())
+}
+
+/// Update the stored logical pointer hit-test rectangles for the HUD `HWND` so `WM_NCHITTEST`
+/// returns `HTCLIENT` inside visible containers and `HTTRANSPARENT` outside without calling
+/// `SetWindowRgn`.
 pub fn update_hud_hit_test_regions(rects: &[HudRegionRect]) {
+    #[cfg(test)]
+    TEST_LAST_HIT_TEST_REGIONS.with(|cell| {
+        *cell.borrow_mut() = Some(rects.to_vec());
+    });
     #[cfg(target_os = "windows")]
     win::update_hud_hit_test_regions_win32(rects);
     #[cfg(not(target_os = "windows"))]
@@ -379,9 +502,8 @@ mod win {
     use std::time::{Duration, Instant};
 
     use super::{
-        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HudRegionRect, PhysicalRoundRect,
-        VoiceTypingHotkeyEvent, logical_rects_to_physical, logical_window_rect_to_physical, queue,
-        shared_shortcuts, work_area_rect_to_logical,
+        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HudRegionRect, VoiceTypingHotkeyEvent,
+        logical_window_rect_to_physical, queue, shared_shortcuts, work_area_rect_to_logical,
     };
     use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction};
 
@@ -389,8 +511,6 @@ mod win {
     type HINSTANCE = *mut c_void;
     type HMODULE = *mut c_void;
     type HWND = *mut c_void;
-    type HRGN = *mut c_void;
-    type HGDIOBJ = *mut c_void;
     type HMONITOR = *mut c_void;
     type HGLOBAL = *mut c_void;
     type LRESULT = isize;
@@ -424,7 +544,6 @@ mod win {
     const HWND_TOPMOST: HWND = (-1isize) as HWND;
     const SWP_NOACTIVATE: UINT = 0x0010;
     const SWP_FRAMECHANGED: UINT = 0x0020;
-    const SW_SHOWNOACTIVATE: i32 = 4;
 
     const DWMWA_NCRENDERING_POLICY: DWORD = 2;
     const DWMNCRP_DISABLED: u32 = 1;
@@ -434,7 +553,6 @@ mod win {
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const WCA_ACCENT_POLICY: u32 = 0x13;
     const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
-    const RGN_OR: i32 = 2;
 
     const VK_LCONTROL: u32 = 0xA2;
     const VK_RCONTROL: u32 = 0xA3;
@@ -584,8 +702,6 @@ mod win {
             cy: i32,
             u_flags: UINT,
         ) -> BOOL;
-        fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
-        fn SetWindowRgn(hwnd: HWND, hrgn: HRGN, b_redraw: BOOL) -> i32;
     }
 
     #[link(name = "shcore")]
@@ -596,14 +712,6 @@ mod win {
             dpi_x: *mut UINT,
             dpi_y: *mut UINT,
         ) -> i32;
-    }
-
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
-        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
-        fn CombineRgn(hrgn_dst: HRGN, hrgn_src1: HRGN, hrgn_src2: HRGN, i_mode: i32) -> i32;
-        fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     }
 
     #[link(name = "dwmapi")]
@@ -1088,12 +1196,6 @@ mod win {
     }
 
     static HUD_HWND: AtomicUsize = AtomicUsize::new(0);
-    static LAST_HUD_REGION: OnceLock<Mutex<Option<(usize, Vec<PhysicalRoundRect>)>>> =
-        OnceLock::new();
-
-    fn last_hud_region() -> &'static Mutex<Option<(usize, Vec<PhysicalRoundRect>)>> {
-        LAST_HUD_REGION.get_or_init(|| Mutex::new(None))
-    }
 
     unsafe fn hud_window_dpi(hwnd: HWND) -> f32 {
         let win_dpi = if !hwnd.is_null() {
@@ -1155,6 +1257,7 @@ mod win {
                 return;
             }
             HUD_HWND.store(hwnd_raw, Ordering::Release);
+            gpui_windows::register_transparent_hit_test_window(hwnd_raw);
 
             // 1. Disable Windows 11 DWM drop shadow, corner rounding, and 1px DWM border ring
             //    while the HWND is still hidden so it never flashes chrome or shadow.
@@ -1226,13 +1329,14 @@ mod win {
     }
 
     pub fn reveal_hud_window_no_activate_win32() {
-        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
+        let hwnd_raw = HUD_HWND.load(Ordering::Acquire);
+        let hwnd = hwnd_raw as HWND;
         if hwnd.is_null() {
             return;
         }
         unsafe {
             if IsWindow(hwnd) != 0 {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                gpui_windows::request_transparent_window_reveal_no_activate(hwnd_raw);
             }
         }
     }
@@ -1268,55 +1372,32 @@ mod win {
             if IsWindow(hwnd) == 0 {
                 return;
             }
-            let scale = hud_window_dpi(hwnd) / 96.0;
-            let physical = logical_rects_to_physical(rects, scale);
-
-            if let Ok(guard) = last_hud_region().lock() {
-                if let Some((prev_hwnd, prev_rects)) = guard.as_ref() {
-                    if *prev_hwnd == hwnd_raw && *prev_rects == physical {
-                        return;
-                    }
-                }
-            }
-
-            // Build combined region. For an empty visible set, this produces an empty 0x0 region
-            // rather than passing NULL to SetWindowRgn (which would reset to the full 344x276 rect).
-            let combined = CreateRectRgn(0, 0, 0, 0);
-            if combined.is_null() {
-                return;
-            }
-            for pr in &physical {
-                let part = CreateRoundRectRgn(
-                    pr.left,
-                    pr.top,
-                    pr.right,
-                    pr.bottom,
-                    pr.ellipse,
-                    pr.ellipse,
-                );
-                if !part.is_null() {
-                    CombineRgn(combined, combined, part, RGN_OR);
-                    DeleteObject(part as HGDIOBJ);
-                }
-            }
-
-            // Per Win32 SetWindowRgn contract: Windows takes ownership of `combined` on success;
-            // only delete it ourselves if SetWindowRgn fails (returns 0).
-            if SetWindowRgn(hwnd, combined, 1) == 0 {
-                DeleteObject(combined as HGDIOBJ);
-                return;
-            }
-
-            if let Ok(mut guard) = last_hud_region().lock() {
-                *guard = Some((hwnd_raw, physical));
-            }
         }
+        let converted = rects
+            .iter()
+            .filter(|r| {
+                r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.width > 0.0
+                    && r.height > 0.0
+            })
+            .map(|r| gpui_windows::TransparentHitTestRect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                corner_radius: r.corner_radius,
+            })
+            .collect();
+        gpui_windows::update_transparent_hit_test_rects(hwnd_raw, converted);
     }
 
     pub fn clear_hud_window_win32() {
-        HUD_HWND.store(0, Ordering::Release);
-        if let Ok(mut guard) = last_hud_region().lock() {
-            *guard = None;
+        let prev = HUD_HWND.swap(0, Ordering::AcqRel);
+        if prev != 0 {
+            gpui_windows::unregister_transparent_hit_test_window(prev);
         }
     }
 }
@@ -1455,5 +1536,144 @@ mod tests {
             logical_window_rect_to_physical(100.0, 200.0, 344.0, 276.0, 0.0),
             (100, 200, 344, 276)
         );
+    }
+
+    #[test]
+    fn hud_region_contains_point_handles_inside_outside_and_rounded_corners() {
+        let pill = HudRegionRect {
+            x: 120.0,
+            y: 234.0,
+            width: 104.0,
+            height: 32.0,
+            corner_radius: 12.0,
+        };
+
+        // Center and edges inside pill
+        assert!(hud_region_contains_point(&pill, 172.0, 250.0));
+        assert!(hud_region_contains_point(&pill, 132.0, 234.0));
+        assert!(hud_region_contains_point(&pill, 120.0, 250.0));
+
+        // Transparent area outside pill
+        assert!(!hud_region_contains_point(&pill, 10.0, 10.0));
+        assert!(!hud_region_contains_point(&pill, 119.5, 250.0));
+        assert!(!hud_region_contains_point(&pill, 224.5, 250.0));
+        assert!(!hud_region_contains_point(&pill, 172.0, 233.5));
+        assert!(!hud_region_contains_point(&pill, 172.0, 266.5));
+
+        // Outer corner cutout outside the 12px rounded arc -> transparent
+        assert!(!hud_region_contains_point(&pill, 121.0, 235.0));
+        assert!(!hud_region_contains_point(&pill, 223.0, 265.0));
+        // Point inside the rounded corner arc -> interactive
+        assert!(hud_region_contains_point(&pill, 126.0, 240.0));
+
+        // Degenerate/NaN inputs never hit
+        assert!(!hud_region_contains_point(&pill, f32::NAN, 250.0));
+        let empty = HudRegionRect {
+            width: 0.0,
+            ..pill
+        };
+        assert!(!hud_region_contains_point(&empty, 120.0, 250.0));
+    }
+
+    #[test]
+    fn hud_regions_hit_test_physical_accounts_for_per_monitor_dpi() {
+        let regions = [
+            HudRegionRect {
+                x: 120.0,
+                y: 234.0,
+                width: 104.0,
+                height: 32.0,
+                corner_radius: 12.0,
+            },
+            HudRegionRect {
+                x: 16.0,
+                y: 40.0,
+                width: 312.0,
+                height: 186.0,
+                corner_radius: 12.0,
+            },
+        ];
+
+        for dpi in [96.0_f32, 120.0, 144.0, 192.0] {
+            let scale = dpi / 96.0;
+            // Inside bottom pill
+            assert!(
+                hud_regions_hit_test_physical(
+                    &regions,
+                    (172.0 * scale).round() as i32,
+                    (250.0 * scale).round() as i32,
+                    dpi,
+                ),
+                "dpi={dpi} bottom pill center should hit"
+            );
+            // Inside history card
+            assert!(
+                hud_regions_hit_test_physical(
+                    &regions,
+                    (150.0 * scale).round() as i32,
+                    (120.0 * scale).round() as i32,
+                    dpi,
+                ),
+                "dpi={dpi} history card center should hit"
+            );
+            // Transparent gap between history card (bottom 226) and bottom pill (top 234)
+            assert!(
+                !hud_regions_hit_test_physical(
+                    &regions,
+                    (172.0 * scale).round() as i32,
+                    (230.0 * scale).round() as i32,
+                    dpi,
+                ),
+                "dpi={dpi} transparent gap should pass through"
+            );
+            // Transparent margin outside both containers
+            assert!(
+                !hud_regions_hit_test_physical(
+                    &regions,
+                    (5.0 * scale).round() as i32,
+                    (5.0 * scale).round() as i32,
+                    dpi,
+                ),
+                "dpi={dpi} outer margin should pass through"
+            );
+        }
+
+        // Empty region list is always click-through
+        assert!(!hud_regions_hit_test_physical(&[], 172, 250, 96.0));
+    }
+
+    #[test]
+    fn post_present_reveal_state_waits_for_first_transparent_present() {
+        // Case 1: UI thread stalled beyond 16ms so reveal is requested before first Present().
+        let mut stalled = HudPostPresentRevealState::default();
+        assert!(
+            !stalled.request_reveal(),
+            "must not reveal before first transparent Present()"
+        );
+        assert!(!stalled.revealed);
+        assert!(
+            stalled.on_transparent_present(),
+            "first transparent Present() must trigger deferred reveal"
+        );
+        assert!(stalled.revealed);
+        // Subsequent presents or reveal requests are no-ops.
+        assert!(!stalled.on_transparent_present());
+        assert!(!stalled.request_reveal());
+
+        // Case 2: Initial hidden WM_PAINT presents transparent frame before tick 1 requests reveal.
+        let mut fast = HudPostPresentRevealState::default();
+        assert!(
+            !fast.on_transparent_present(),
+            "present before reveal request must wait for reveal request"
+        );
+        assert!(fast.has_presented);
+        assert!(!fast.revealed);
+        assert!(
+            fast.request_reveal(),
+            "reveal request after transparent Present() posts reveal immediately"
+        );
+        assert!(fast.revealed);
+        assert!(!fast.request_reveal());
+        assert!(!fast.on_transparent_present());
     }
 }
