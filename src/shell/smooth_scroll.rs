@@ -28,6 +28,8 @@ pub enum SmoothScrollId {
     SettingsAppearance,
     SettingsDictPanel,
     SettingsVoiceTyping,
+    SettingsVtLangDropdown,
+    SettingsVtMicDropdown,
 }
 
 /// Exponential decay rate (1/s) tuned so a discrete mouse wheel notch (48–120 px)

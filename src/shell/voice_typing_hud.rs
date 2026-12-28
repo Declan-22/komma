@@ -21,7 +21,6 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::ClickableControl;
-use super::render_dashed_divider;
 use super::root::RootView;
 use crate::persist::VoiceTypingHistoryEntry;
 use crate::theme::{self, FONT_MONO, FONT_UI, Theme, lerp_rgb, with_alpha};
@@ -47,6 +46,14 @@ const ICON_HUD_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width=
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M5 13l4 4L19 7" />
 </svg>"#;
 
+const ICON_HUD_PASTE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M19.502 13h-9m7-3s3 2.21 3 3c0 .791-3 3-3 3M13.998 2h-5a1.5 1.5 0 1 0 0 3h5a1.5 1.5 0 1 0 0-3" />
+		<path d="M15.498 3.5c1.554.047 2.48.22 3.121.862c.572.572.772 1.37.842 2.638M7.498 3.5c-1.553.047-2.48.22-3.121.862c-.879.879-.879 2.293-.879 5.121V16c0 2.828 0 4.243.879 5.121C5.255 22 6.67 22 9.498 22h4c2.829 0 4.243 0 5.121-.879c.49-.49.707-1.146.803-2.12" />
+	</g>
+</svg>"#;
+
 const ICON_HUD_HISTORY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
 	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7">
@@ -65,6 +72,7 @@ const ICON_HUD_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width=
 pub enum VoiceTypingHudMode {
     Listening,
     Transcribing,
+    Pasted,
     Copied { text: String },
     History,
     Error { message: String },
@@ -237,6 +245,9 @@ fn extract_win32_hwnd(window: &Window) -> Option<usize> {
 pub struct VoiceTypingHudView {
     root: WeakEntity<RootView>,
     mode: VoiceTypingHudMode,
+    bottom_is_pasted: bool,
+    bottom_pill_w: Option<f32>,
+    bottom_pill_target_w: Rc<Cell<Option<f32>>>,
     last_copied_text: Option<String>,
     meter: Arc<VoiceTypingMeter>,
     history: Vec<VoiceTypingHistoryEntry>,
@@ -286,6 +297,7 @@ impl VoiceTypingHudView {
             };
 
         let bounds = Bounds::new(point(px(x), px(y)), size(px(HUD_WIN_W), px(HUD_WIN_H)));
+        let initial_bottom_pasted = matches!(mode, VoiceTypingHudMode::Pasted);
         let initial_copied = match &mode {
             VoiceTypingHudMode::Copied { text } => Some(text.clone()),
             _ => None,
@@ -366,6 +378,9 @@ impl VoiceTypingHudView {
                     Self {
                         root,
                         mode,
+                        bottom_is_pasted: initial_bottom_pasted,
+                        bottom_pill_w: None,
+                        bottom_pill_target_w: Rc::new(Cell::new(None)),
                         last_copied_text: initial_copied,
                         meter,
                         history,
@@ -516,6 +531,11 @@ impl VoiceTypingHudView {
             self.non_hovered_elapsed = self.non_hovered_elapsed.saturating_add(dt);
             let elapsed = self.non_hovered_elapsed;
             match self.mode {
+                VoiceTypingHudMode::Pasted => {
+                    if elapsed >= Duration::from_millis(1150) {
+                        self.closing = true;
+                    }
+                }
                 VoiceTypingHudMode::Copied { .. } => {
                     if elapsed >= Duration::from_millis(2200) {
                         self.preview_dismissed = true;
@@ -554,7 +574,22 @@ impl VoiceTypingHudView {
             }
         }
 
-        // 5. Smooth hover fades on buttons & history rows
+        // 5. Smooth bottom-pill width interpolation when switching between Pasted and Copied
+        if let Some(target_w) = self.bottom_pill_target_w.get() {
+            match self.bottom_pill_w {
+                None => self.bottom_pill_w = Some(target_w),
+                Some(cur_w) => {
+                    let diff = target_w - cur_w;
+                    if diff.abs() < 0.25 {
+                        self.bottom_pill_w = Some(target_w);
+                    } else {
+                        self.bottom_pill_w = Some(cur_w + diff * 0.24);
+                    }
+                }
+            }
+        }
+
+        // 6. Smooth hover fades on buttons & history rows
         let hb_target = if self.hovered_history_btn { 1.0 } else { 0.0 };
         self.history_btn_hov += (hb_target - self.history_btn_hov) * 0.28;
         if (hb_target - self.history_btn_hov).abs() < 0.01 {
@@ -598,9 +633,34 @@ impl VoiceTypingHudView {
         history: Option<Vec<VoiceTypingHistoryEntry>>,
         cx: &mut Context<Self>,
     ) {
-        if let VoiceTypingHudMode::Copied { ref text } = mode {
-            self.last_copied_text = Some(text.clone());
-            self.preview_dismissed = false;
+        let was_bottom_mode = matches!(
+            self.mode,
+            VoiceTypingHudMode::Pasted
+                | VoiceTypingHudMode::Copied { .. }
+                | VoiceTypingHudMode::History
+        );
+        match &mode {
+            VoiceTypingHudMode::Pasted => {
+                self.bottom_is_pasted = true;
+            }
+            VoiceTypingHudMode::Copied { text } => {
+                self.bottom_is_pasted = false;
+                self.last_copied_text = Some(text.clone());
+                self.preview_dismissed = false;
+            }
+            VoiceTypingHudMode::History => {
+                if !was_bottom_mode {
+                    self.bottom_is_pasted = false;
+                }
+            }
+            _ => {
+                self.bottom_pill_w = None;
+                self.bottom_pill_target_w.set(None);
+            }
+        }
+        if !was_bottom_mode {
+            self.bottom_pill_w = None;
+            self.bottom_pill_target_w.set(None);
         }
         self.mode = mode;
         if let Some(h) = history {
@@ -692,6 +752,8 @@ impl VoiceTypingHudView {
         };
         let btn_bg_k = hud_hover_fill_strength(btn_k, op);
 
+        let is_pasted = self.bottom_is_pasted;
+        let target_w_slot = Rc::clone(&self.bottom_pill_target_w);
         let slot = track_bounds.then(|| Rc::clone(&self.container_bounds.bottom_pill));
         hud_box(
             t,
@@ -700,70 +762,107 @@ impl VoiceTypingHudView {
             div()
                 .id("vt-hud-bottom-pill")
                 .h(px(30.))
-                .pl(px(10.))
-                .pr(px(4.))
+                .when_some(self.bottom_pill_w, |el, w| el.w(px(w)))
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
+                .justify_center()
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.hovered_bottom = *hovered;
                     cx.notify();
                 }))
                 .child(
-                    svg()
-                        .data(ICON_HUD_CHECK)
-                        .w(px(13.))
-                        .h(px(13.))
+                    div()
+                        .relative()
                         .flex_shrink_0()
-                        .text_color(rgba(t.text_primary)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(12.5))
-                        .text_color(rgba(t.text_primary))
-                        .child("Copied"),
-                )
-                .child(
-                    div()
-                        .id("vt-hud-history-btn")
-                        .w(px(22.))
-                        .h(px(22.))
-                        .rounded(px(7.))
-                        .when(btn_bg_k > 0.005, |el| {
-                            el.bg(rgba(with_alpha(t.bg_hover, btn_bg_k)))
-                        })
+                        .h_full()
+                        .pl(px(10.))
+                        .pr(px(4.))
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.hovered_history_btn = *hovered;
-                            cx.notify();
-                        }))
-                        .on_clickable(cx.listener(|this, _, _, cx| {
-                            if matches!(this.mode, VoiceTypingHudMode::History) {
-                                if let Some(prev) = this.last_copied_text.clone() {
-                                    this.mode = VoiceTypingHudMode::Copied { text: prev };
-                                    this.preview_dismissed = true;
-                                    this.reset_mode_timer_and_hover();
-                                } else {
-                                    this.start_closing(cx);
-                                }
-                            } else {
-                                this.mode = VoiceTypingHudMode::History;
-                                this.reset_mode_timer_and_hover();
-                            }
-                            cx.notify();
-                        }))
+                        .gap(px(6.))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    let w = bounds.size.width.as_f32();
+                                    if w > 1.0 {
+                                        target_w_slot.set(Some(w));
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
                         .child(
                             svg()
-                                .data(ICON_HUD_HISTORY)
-                                .w(px(13.5))
-                                .h(px(13.5))
-                                .text_color(rgba(lerp_rgb(t.text_muted, t.text_primary, btn_k))),
+                                .data(if is_pasted {
+                                    ICON_HUD_PASTE
+                                } else {
+                                    ICON_HUD_CHECK
+                                })
+                                .w(px(if is_pasted { 14. } else { 13. }))
+                                .h(px(if is_pasted { 14. } else { 13. }))
+                                .flex_shrink_0()
+                                .text_color(rgba(t.text_primary)),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
+                                .text_color(rgba(t.text_primary))
+                                .child(if is_pasted { "Pasted" } else { "Copied" }),
+                        )
+                        .child(
+                            div()
+                                .id("vt-hud-history-btn")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(7.))
+                                .when(btn_bg_k > 0.005, |el| {
+                                    el.bg(rgba(with_alpha(t.bg_hover, btn_bg_k)))
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    this.hovered_history_btn = *hovered;
+                                    cx.notify();
+                                }))
+                                .on_clickable(cx.listener(|this, _, _, cx| {
+                                    if matches!(this.mode, VoiceTypingHudMode::History) {
+                                        if this.bottom_is_pasted {
+                                            this.mode = VoiceTypingHudMode::Pasted;
+                                            this.reset_mode_timer_and_hover();
+                                        } else if let Some(prev) = this.last_copied_text.clone() {
+                                            this.mode = VoiceTypingHudMode::Copied { text: prev };
+                                            this.preview_dismissed = true;
+                                            this.reset_mode_timer_and_hover();
+                                        } else {
+                                            this.start_closing(cx);
+                                        }
+                                    } else {
+                                        this.mode = VoiceTypingHudMode::History;
+                                        this.reset_mode_timer_and_hover();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .data(ICON_HUD_HISTORY)
+                                        .w(px(13.5))
+                                        .h(px(13.5))
+                                        .text_color(rgba(lerp_rgb(
+                                            t.text_muted,
+                                            t.text_primary,
+                                            btn_k,
+                                        ))),
+                                ),
                         ),
                 ),
         )
@@ -880,9 +979,14 @@ impl VoiceTypingHudView {
                     0.26 + 0.74 * (i as f32 / (count - 1) as f32)
                 };
                 if i > 0 {
-                    // Progressively fade dashed dividers toward the top (zero overlay quad needed!)
+                    // Progressively fade solid dividers toward the top
                     let div_col = lerp_rgb(t.bg_elevated, t.border_color, row_strength);
-                    rows = rows.child(render_dashed_divider(div_col, 10.0, 0.0));
+                    rows = rows.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .child(div().w_full().h(px(1.)).bg(rgba(div_col))),
+                    );
                 }
                 let is_first = i == 0;
                 let is_last = i + 1 == count;
@@ -890,11 +994,11 @@ impl VoiceTypingHudView {
                 let text_owned = entry.text.clone();
                 let hov = smoothstep(self.row_hovs.get(&eid).copied().unwrap_or(0.0));
                 let row_bg_k = hud_hover_fill_strength(hov, op);
-                let row_bg = lerp_rgb(t.bg_elevated, t.bg_hover, row_bg_k);
+                let row_bg = lerp_rgb(t.bg_elevated, t.bg_canvas, row_bg_k);
                 let eff_strength = row_strength + (1.0 - row_strength) * hov;
                 let text_col = lerp_rgb(row_bg, t.text_primary, eff_strength);
                 let time_col = lerp_rgb(row_bg, t.text_faint, eff_strength);
-                let needs_right_fade = entry.text.chars().count() > 26;
+                let needs_right_fade = entry.text.chars().count() > 20;
 
                 rows = rows.child(
                     div()
@@ -905,7 +1009,7 @@ impl VoiceTypingHudView {
                         .when(is_first, |el| el.rounded_t(px(HUD_INNER_RADIUS)))
                         .when(is_last, |el| el.rounded_b(px(HUD_INNER_RADIUS)))
                         .when(row_bg_k > 0.005, |el| {
-                            el.bg(rgba(with_alpha(t.bg_hover, row_bg_k)))
+                            el.bg(rgba(with_alpha(t.bg_canvas, row_bg_k)))
                         })
                         .flex()
                         .flex_row()
@@ -920,6 +1024,7 @@ impl VoiceTypingHudView {
                         }))
                         .on_clickable(cx.listener(move |this, _, _, cx| {
                             crate::voice_typing_os::copy_and_paste_text(text_owned.clone());
+                            this.bottom_is_pasted = false;
                             this.last_copied_text = Some(text_owned.clone());
                             this.preview_dismissed = false;
                             this.mode = VoiceTypingHudMode::Copied {
@@ -996,7 +1101,7 @@ impl VoiceTypingHudView {
             div()
                 .id("vt-hud-history-card")
                 .relative()
-                .w(px(312.))
+                .w(px(256.))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.hovered_history_card = *hovered;
                     cx.notify();
@@ -1046,6 +1151,9 @@ impl Render for VoiceTypingHudView {
             }
             VoiceTypingHudMode::Transcribing => {
                 self.render_waveform_pill(&t, root_op, true, track_primary)
+            }
+            VoiceTypingHudMode::Pasted => {
+                self.render_copied_bottom_pill(&t, root_op, track_primary, cx)
             }
             VoiceTypingHudMode::Copied { .. } | VoiceTypingHudMode::History => {
                 let eff_upper_op = root_op * smoothstep(self.upper_op);
@@ -1120,6 +1228,7 @@ mod tests {
     }
 
     fn make_test_hud(mode: VoiceTypingHudMode) -> VoiceTypingHudView {
+        let initial_bottom_pasted = matches!(mode, VoiceTypingHudMode::Pasted);
         let initial_copied = match &mode {
             VoiceTypingHudMode::Copied { text } => Some(text.clone()),
             _ => None,
@@ -1135,9 +1244,13 @@ mod tests {
             1.0
         };
         let now = Instant::now();
+        let initial_bottom_pasted = matches!(mode, VoiceTypingHudMode::Pasted);
         VoiceTypingHudView {
             root: WeakEntity::new_invalid(),
             mode,
+            bottom_is_pasted: initial_bottom_pasted,
+            bottom_pill_w: None,
+            bottom_pill_target_w: Rc::new(Cell::new(None)),
             last_copied_text: initial_copied,
             meter: Arc::new(VoiceTypingMeter::default()),
             history: Vec::new(),

@@ -16,7 +16,7 @@ use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::icons::ICON_TRASH;
-use crate::persist::DictionaryEntry;
+use crate::persist::{DictionaryEntry, VoiceTypingReplacement};
 use crate::reduced_motion::ReduceMotionMode;
 use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, lerp_rgb, rem, with_alpha};
 use crate::voice_typing::{ShortcutBinding, ShortcutChord, VoiceTypingAction, VoiceTypingShortcuts};
@@ -40,6 +40,13 @@ pub enum SettingsTab {
 pub enum VoiceTypingSubpage {
     Main,
     KeyboardShortcuts,
+    Replacements,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepField {
+    Trigger,
+    Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +209,37 @@ const CLOSE_X_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M17 7L7 17M7 7l10 10" />
 </svg>"#;
 
+const VT_REPLACE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9.663 20.111C10 19.607 10 18.904 10 17.5s0-2.107-.337-2.611a2 2 0 0 0-.552-.552C8.607 14 7.904 14 6.5 14s-2.107 0-2.611.337a2 2 0 0 0-.552.552C3 15.393 3 16.096 3 17.5s0 2.107.337 2.611a2 2 0 0 0 .552.552C4.393 21 5.096 21 6.5 21s2.107 0 2.611-.337a2 2 0 0 0 .552-.552M19.556 3c.247.051.45.13.628.249c.225.15.417.342.567.567c.12.178.198.38.249.628M19.556 10c.247-.051.45-.13.628-.249a2 2 0 0 0 .567-.567c.12-.178.198-.38.249-.628m-7-4.112c.051-.247.13-.45.249-.628a2 2 0 0 1 .567-.567c.178-.12.38-.198.628-.249m0 7a1.7 1.7 0 0 1-.628-.249a2.1 2.1 0 0 1-.567-.567A1.7 1.7 0 0 1 14 8.556M4 7.5S5.841 10 6.5 10S9 7.5 9 7.5m-2.5 1v-2c0-.464 0-.697.026-.892a3 3 0 0 1 2.582-2.582C9.303 3 9.536 3 10 3" />
+</svg>"#;
+
+const VT_LANGUAGES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M3.497 5h4.5m0 0h5.5m-5.5 0V3.5m-3 10c2.5-2 5.5-6 6-8.5m-4.5 2.5c.5 1.5 2.5 4 3.5 4.5" />
+		<path d="M4.997 13.5c2.5-2 5.5-6 6-8.5m.5 15.5l2.662-6.21c.786-1.834 1.179-2.75 1.838-2.75c.66 0 1.053.916 1.839 2.75l2.661 6.21m-7-4h5" />
+	</g>
+</svg>"#;
+
+const VT_MIC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+		<path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3m-3 0h6" />
+	</g>
+</svg>"#;
+
+const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m6 9l6 6l6-6" />
+</svg>"#;
+
+const CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M5 13l4 4L19 7" />
+</svg>"#;
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_modal(
     t: &Theme,
@@ -220,10 +258,21 @@ pub fn render_settings_modal(
     voice_typing_recording_keys: &[String],
     voice_typing_removing: &[RemovingVoiceTypingShortcut],
     voice_typing_shortcut_error: Option<&str>,
+    voice_typing_replacements: &[VoiceTypingReplacement],
+    rep_trigger: &TextFieldState,
+    rep_value: &TextFieldState,
+    rep_focus: RepField,
+    voice_typing_languages: &[String],
+    voice_typing_mic: Option<&str>,
+    audio_inputs: &[String],
+    lang_picker_open: bool,
+    mic_picker_open: bool,
     appearance_scroll: &ScrollHandle,
     dict_panel_scroll: &ScrollHandle,
     dict_scroll: &ScrollHandle,
     voice_typing_scroll: &ScrollHandle,
+    vt_lang_scroll: &ScrollHandle,
+    vt_mic_scroll: &ScrollHandle,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
     dict_aliases: &TextFieldState,
@@ -365,7 +414,19 @@ pub fn render_settings_modal(
             voice_typing_recording_keys,
             voice_typing_removing,
             voice_typing_shortcut_error,
+            voice_typing_replacements,
+            rep_trigger,
+            rep_value,
+            rep_focus,
+            voice_typing_languages,
+            voice_typing_mic,
+            audio_inputs,
+            lang_picker_open,
+            mic_picker_open,
+            caret_visible,
             voice_typing_scroll,
+            vt_lang_scroll,
+            vt_mic_scroll,
             focused_control,
             fades,
         ))
@@ -425,6 +486,7 @@ pub fn render_settings_modal(
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_card_cancel.update(cx, |r, cx| {
                             r.cancel_voice_typing_shortcut_recording(cx);
+                            r.close_voice_typing_pickers(cx);
                         });
                         cx.stop_propagation();
                     })
@@ -655,11 +717,12 @@ pub fn render_settings_modal(
                                 .gap(rem(8.))
                                     .child(
                                         div()
-                                            .pl(rem(10.))
-                                            .font_family(FONT_UI)
+                                            .pl(rem(6.))
+                                            .font_family(FONT_SERIF)
                                             .font_weight(FontWeight::NORMAL)
-                                            .text_size(rem(13.))
-                                            .text_color(rgba(t.text_muted))
+                                            .text_size(rem(19.))
+                                            .line_height(rem(23.))
+                                            .text_color(rgba(t.text_primary))
                                             .child("Appearance"),
                                     )
                                     .child(
@@ -1982,11 +2045,12 @@ fn render_dictionary_tab(
             .gap(rem(8.))
             .child(
                 div()
-                    .pl(rem(10.))
-                    .font_family(FONT_UI)
+                    .pl(rem(6.))
+                    .font_family(FONT_SERIF)
                     .font_weight(FontWeight::NORMAL)
-                    .text_size(rem(13.))
-                    .text_color(rgba(t.text_muted))
+                    .text_size(rem(19.))
+                    .line_height(rem(23.))
+                    .text_color(rgba(t.text_primary))
                     .child("Dictionary"),
             )
             // Add-term elevated card
@@ -2585,7 +2649,19 @@ fn render_voice_typing_tab(
     recording_keys: &[String],
     removing: &[RemovingVoiceTypingShortcut],
     shortcut_error: Option<&str>,
+    replacements: &[VoiceTypingReplacement],
+    rep_trigger: &TextFieldState,
+    rep_value: &TextFieldState,
+    rep_focus: RepField,
+    languages: &[String],
+    selected_mic: Option<&str>,
+    audio_inputs: &[String],
+    lang_picker_open: bool,
+    mic_picker_open: bool,
+    caret_visible: bool,
     scroll: &ScrollHandle,
+    lang_scroll: &ScrollHandle,
+    mic_scroll: &ScrollHandle,
     focused_control: Option<SettingsModalControl>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
@@ -2595,6 +2671,14 @@ fn render_voice_typing_tab(
             root.clone(),
             voice_typing_enabled,
             shortcuts,
+            replacements.len(),
+            languages,
+            selected_mic,
+            audio_inputs,
+            lang_picker_open,
+            mic_picker_open,
+            lang_scroll,
+            mic_scroll,
             focused_control,
             fades,
         ),
@@ -2606,6 +2690,17 @@ fn render_voice_typing_tab(
             recording_keys,
             removing,
             shortcut_error,
+            focused_control,
+            fades,
+        ),
+        VoiceTypingSubpage::Replacements => render_voice_typing_replacements(
+            t,
+            root.clone(),
+            replacements,
+            rep_trigger,
+            rep_value,
+            rep_focus,
+            caret_visible,
             focused_control,
             fades,
         ),
@@ -2625,6 +2720,9 @@ fn render_voice_typing_tab(
                 scroll.clone(),
                 root,
             )
+            .when(subpage == VoiceTypingSubpage::Replacements, |el| {
+                el.min_h_full()
+            })
             .p(rem(14.))
             .flex()
             .flex_col()
@@ -2634,14 +2732,24 @@ fn render_voice_typing_tab(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_voice_typing_main(
     t: &Theme,
     root: WeakEntity<RootView>,
     voice_typing_enabled: bool,
     shortcuts: &VoiceTypingShortcuts,
+    replacement_count: usize,
+    languages: &[String],
+    selected_mic: Option<&str>,
+    audio_inputs: &[String],
+    lang_picker_open: bool,
+    mic_picker_open: bool,
+    lang_scroll: &ScrollHandle,
+    mic_scroll: &ScrollHandle,
     focused_control: Option<SettingsModalControl>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
+    let t_copy = *t;
     let smooth = |x: f32| {
         let c = x.clamp(0.0, 1.0);
         c * c * (3.0 - 2.0 * c)
@@ -2653,10 +2761,350 @@ fn render_voice_typing_main(
             .unwrap_or(if voice_typing_enabled { 1.0 } else { 0.0 }),
     );
     let shortcuts_row_hov = fades.get("vt-hov-shortcuts-row").copied().unwrap_or(0.0);
+    let replace_row_hov = fades.get("vt-hov-replace-row").copied().unwrap_or(0.0);
+    let mic_btn_hov = fades.get("vt-hov-mic-btn").copied().unwrap_or(0.0);
+    let lang_add_hov = fades.get("vt-hov-lang-add").copied().unwrap_or(0.0);
 
     let root_toggle = root.clone();
     let root_sc_h = root.clone();
     let root_sc_c = root.clone();
+    let root_rep_h = root.clone();
+    let root_rep_c = root.clone();
+    let root_lang_h = root.clone();
+    let root_lang_toggle = root.clone();
+    let root_mic_h = root.clone();
+    let root_mic_toggle = root.clone();
+
+    let available_langs: Vec<&'static str> = crate::voice_typing::VOICE_TYPING_LANGUAGES
+        .iter()
+        .copied()
+        .filter(|cand| !languages.iter().any(|l| l == cand))
+        .collect();
+
+    let lang_dd_op = fades.get("vt-lang-dd-op").copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let mic_dd_op = fades.get("vt-mic-dd-op").copied().unwrap_or(0.0).clamp(0.0, 1.0);
+
+    let lang_dropdown: Option<AnyElement> =
+        if (lang_picker_open || lang_dd_op > 0.01) && !available_langs.is_empty() {
+            let mut inner = smooth_scroll_wrapper(
+                SmoothScrollId::SettingsVtLangDropdown,
+                lang_scroll.clone(),
+                root.clone(),
+            )
+            .w_full()
+            .px(rem(4.))
+            .py(rem(4.))
+            .flex()
+            .flex_col()
+            .gap(rem(2.));
+
+            for (i, &lang) in available_langs.iter().enumerate() {
+                let opt_key = format!("vt-hov-lang-opt-{i}");
+                let opt_hov = fades.get(&opt_key).copied().unwrap_or(0.0);
+                let root_oh = root.clone();
+                let root_oc = root.clone();
+                let lang_str = lang.to_string();
+                inner = inner.child(
+                    div()
+                        .id(format!("vt-lang-opt-{i}"))
+                        .w_full()
+                        .h(rem(24.))
+                        .pl(rem(6.))
+                        .pr(rem(6.))
+                        .rounded(rem(8.))
+                        .bg(rgba(with_alpha(t_copy.bg_hover, opt_hov)))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(t_copy.text_primary))
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_oh.update(cx, |r, cx| {
+                                r.animate_fade(&opt_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            let _ = root_oc.update(cx, |r, cx| {
+                                r.add_voice_typing_language(lang_str.clone(), cx);
+                            });
+                        })
+                        .child(lang),
+                );
+            }
+
+            let panel = div()
+                .id("settings-vt-lang-dropdown")
+                .track_scroll(lang_scroll)
+                .occlude()
+                .absolute()
+                .top(rem(26.))
+                .left_0()
+                .w(rem(184.))
+                .max_h(rem(200.))
+                .overflow_y_scroll()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside dropdown from closing it
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .rounded(rem(10.))
+                .bg(rgba(t.bg_canvas))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .shadow(vec![t.shadow_lg()])
+                .opacity(lang_dd_op)
+                .child(inner);
+            Some(deferred(panel).with_priority(1090).into_any_element())
+        } else {
+            None
+        };
+
+    // Borderless wrapping row of language chips (styled like keycap pills) + floating dropdown trigger
+    let can_remove_lang = languages.len() > 1;
+    let mut lang_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(rem(6.));
+
+    for (idx, lang) in languages.iter().enumerate() {
+        let lang_name = lang.clone();
+        let rem_key = format!("vt-hov-lang-rem-{idx}");
+        let rem_hov = fades.get(&rem_key).copied().unwrap_or(0.0);
+        let root_rh = root.clone();
+        let root_rc = root.clone();
+        lang_row = lang_row.child(
+            div()
+                .id(format!("vt-lang-chip-{idx}"))
+                .h(rem(22.))
+                .pl(rem(7.))
+                .pr(rem(4.))
+                .rounded(rem(5.5))
+                .bg(rgba(t_copy.bg_elevated))
+                .border_1()
+                .border_color(rgba(t_copy.border_color))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(4.))
+                .child(
+                    div()
+                        .font_family(FONT_UI)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(rem(11.5))
+                        .text_color(rgba(t_copy.text_secondary))
+                        .child(lang.clone()),
+                )
+                .child(
+                    div()
+                        .id(format!("vt-lang-chip-x-{idx}"))
+                        .w(rem(14.))
+                        .h(rem(14.))
+                        .rounded(rem(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_remove_lang, |el| el.cursor_pointer())
+                        .when(!can_remove_lang, |el| el.opacity(0.35))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_hover(move |hovered, _, cx| {
+                            if can_remove_lang {
+                                let _ = root_rh.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        &rem_key,
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if can_remove_lang {
+                                let _ = root_rc.update(cx, |r, cx| {
+                                    r.remove_voice_typing_language(&lang_name, cx);
+                                });
+                            }
+                        })
+                        .child(
+                            svg()
+                                .data(CLOSE_X_SVG)
+                                .w(rem(11.))
+                                .h(rem(11.))
+                                .text_color(rgba(lerp_rgb(
+                                    t_copy.text_faint,
+                                    t_copy.text_secondary,
+                                    rem_hov,
+                                ))),
+                        ),
+                ),
+        );
+    }
+
+    if !available_langs.is_empty() {
+        lang_row = lang_row.child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("settings-vt-lang-add-btn")
+                        .h(rem(22.))
+                        .px(rem(7.))
+                        .rounded(rem(5.5))
+                        .bg(rgba(lerp_rgb(t.bg_canvas, t.bg_hover, lang_add_hov)))
+                        .border_1()
+                        .border_color(rgba(t.border_color))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(4.))
+                        .cursor_pointer()
+                        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep trigger click from card-level dismissal
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_lang_h.update(cx, |r, cx| {
+                                r.animate_fade(
+                                    "vt-hov-lang-add",
+                                    if *hovered { 1.0 } else { 0.0 },
+                                    cx,
+                                );
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            let _ = root_lang_toggle.update(cx, |r, cx| {
+                                r.toggle_voice_typing_lang_picker(cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::NORMAL)
+                                .text_size(rem(11.5))
+                                .text_color(rgba(t.text_secondary))
+                                .child("Add language"),
+                        )
+                        .child(
+                            svg()
+                                .data(CHEVRON_DOWN_SVG)
+                                .w(rem(11.5))
+                                .h(rem(11.5))
+                                .text_color(rgba(t.text_muted)),
+                        ),
+                )
+                .when_some(lang_dropdown, |el, dd| el.child(dd)),
+        );
+    }
+
+    let active_mic_label = selected_mic
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("System default")
+        .to_string();
+
+    let mic_dropdown: Option<AnyElement> = if mic_picker_open || mic_dd_op > 0.01 {
+        let mut inner = smooth_scroll_wrapper(
+            SmoothScrollId::SettingsVtMicDropdown,
+            mic_scroll.clone(),
+            root.clone(),
+        )
+        .w_full()
+        .px(rem(4.))
+        .py(rem(4.))
+        .flex()
+        .flex_col()
+        .gap(rem(2.));
+
+        let mut options: Vec<(Option<String>, String)> =
+            vec![(None, "System default".to_string())];
+        for dev in audio_inputs {
+            options.push((Some(dev.clone()), dev.clone()));
+        }
+
+        for (i, (dev_opt, label)) in options.into_iter().enumerate() {
+            let is_selected = selected_mic == dev_opt.as_deref();
+            let opt_key = format!("vt-hov-mic-opt-{i}");
+            let opt_hov = fades.get(&opt_key).copied().unwrap_or(0.0);
+            let k = opt_hov.max(if is_selected { 1.0 } else { 0.0 });
+            let root_oh = root.clone();
+            let root_oc = root.clone();
+            inner = inner.child(
+                div()
+                    .id(format!("vt-mic-opt-{i}"))
+                    .w_full()
+                    .h(rem(24.))
+                    .pl(rem(6.))
+                    .pr(rem(6.))
+                    .rounded(rem(8.))
+                    .bg(rgba(with_alpha(t_copy.bg_hover, k)))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(6.))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_oh.update(cx, |r, cx| {
+                            r.animate_fade(&opt_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    })
+                    .on_clickable(move |_, _, cx| {
+                        let _ = root_oc.update(cx, |r, cx| {
+                            r.set_voice_typing_mic(dev_opt.clone(), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(t_copy.text_primary))
+                            .child(label),
+                    )
+                    .when(is_selected, |el| {
+                        el.child(
+                            svg()
+                                .data(CHECK_SVG)
+                                .w(rem(12.))
+                                .h(rem(12.))
+                                .flex_shrink_0()
+                                .text_color(rgba(t_copy.text_secondary)),
+                        )
+                    }),
+            );
+        }
+
+        let panel = div()
+            .id("settings-vt-mic-dropdown")
+            .track_scroll(mic_scroll)
+            .occlude()
+            .absolute()
+            .top(rem(36.))
+            .right_0()
+            .w(rem(232.))
+            .max_h(rem(200.))
+            .overflow_y_scroll()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside dropdown from closing it
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .rounded(rem(10.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .shadow(vec![t.shadow_lg()])
+            .opacity(mic_dd_op)
+            .child(inner);
+        Some(deferred(panel).with_priority(1090).into_any_element())
+    } else {
+        None
+    };
 
     let primary_preview: AnyElement = if let Some(binding) = shortcuts.primary_start_binding() {
         if let Some(first_chord) = binding.chords.first() {
@@ -2685,11 +3133,12 @@ fn render_voice_typing_main(
         .gap(rem(8.))
         .child(
             div()
-                .pl(rem(10.))
-                .font_family(FONT_UI)
+                .pl(rem(6.))
+                .font_family(FONT_SERIF)
                 .font_weight(FontWeight::NORMAL)
-                .text_size(rem(13.))
-                .text_color(rgba(t.text_muted))
+                .text_size(rem(19.))
+                .line_height(rem(23.))
+                .text_color(rgba(t.text_primary))
                 .child("Voice typing"),
         )
         .child(
@@ -2832,11 +3281,6 @@ fn render_voice_typing_main(
                             t.bg_hover,
                             shortcuts_row_hov,
                         )))
-                        .when(
-                            focused_control
-                                == Some(SettingsModalControl::VoiceTypingShortcutsRow),
-                            |el| el.border_1().border_color(rgba(t.text_muted)),
-                        )
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -2933,6 +3377,370 @@ fn render_voice_typing_main(
                                             t.text_muted,
                                             t.text_primary,
                                             shortcuts_row_hov,
+                                        ))),
+                                ),
+                        ),
+                ),
+        )
+        // General section title
+        .child(
+            div()
+                .pl(rem(10.))
+                .pt(rem(6.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(rem(13.))
+                .text_color(rgba(t.text_muted))
+                .child("General"),
+        )
+        // General card: Languages + Microphone
+        .child(
+            div()
+                .w_full()
+                .rounded(rem(16.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                // Row 1: Languages
+                .child(
+                    div()
+                        .id("settings-row-vt-languages")
+                        .px(rem(14.))
+                        .py(rem(12.))
+                        .rounded_t(rem(15.))
+                        .bg(rgba(t.bg_elevated))
+                        .flex()
+                        .flex_col()
+                        .gap(rem(9.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(rem(10.))
+                                .child(
+                                    div()
+                                        .w(rem(30.))
+                                        .h(rem(30.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(t.bg_canvas))
+                                        .border_1()
+                                        .border_color(rgba(t.border_subtle))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .data(VT_LANGUAGES_SVG)
+                                                .w(rem(16.))
+                                                .h(rem(16.))
+                                                .text_color(rgba(t.text_secondary)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(13.))
+                                                .line_height(rem(15.))
+                                                .text_color(rgba(t.text_primary))
+                                                .child("Languages"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(11.5))
+                                                .line_height(rem(15.))
+                                                .text_color(rgba(t.text_muted))
+                                                .child("Voice typing is more accurate when it knows the languages you speak. It still understands other languages."),
+                                        ),
+                                ),
+                        )
+                        .child(div().pl(rem(40.)).w_full().child(lang_row)),
+                )
+                .child(render_dashed_divider(t.border_color, 14.0, 0.0))
+                // Row 2: Microphone
+                .child(
+                    div()
+                        .id("settings-row-vt-mic")
+                        .px(rem(14.))
+                        .py(rem(12.))
+                        .rounded_b(rem(15.))
+                        .bg(rgba(t.bg_elevated))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(rem(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rem(140.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(10.))
+                                .child(
+                                    div()
+                                        .w(rem(30.))
+                                        .h(rem(30.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(t.bg_canvas))
+                                        .border_1()
+                                        .border_color(rgba(t.border_subtle))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .data(VT_MIC_SVG)
+                                                .w(rem(16.))
+                                                .h(rem(16.))
+                                                .text_color(rgba(t.text_secondary)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(13.))
+                                                .line_height(rem(15.))
+                                                .text_color(rgba(t.text_primary))
+                                                .child("Microphone"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(11.5))
+                                                .line_height(rem(14.))
+                                                .text_color(rgba(t.text_muted))
+                                                .child("Choose a microphone for voice typing. We recommend a built-in or wired microphone."),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("settings-vt-mic-btn")
+                                        .w(rem(188.))
+                                        .h(rem(32.))
+                                        .px(rem(10.))
+                                        .rounded(rem(9.))
+                                        .bg(rgba(lerp_rgb(
+                                            t.bg_canvas,
+                                            t.bg_hover,
+                                            mic_btn_hov,
+                                        )))
+                                        .border_1()
+                                        .border_color(rgba(t.border_color))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(rem(6.))
+                                        .cursor_pointer()
+                                        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep trigger click from card-level dismissal
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_mic_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "vt-hov-mic-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_clickable(move |_, _, cx| {
+                                            let _ = root_mic_toggle.update(cx, |r, cx| {
+                                                r.toggle_voice_typing_mic_picker(cx);
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_size(rem(12.5))
+                                                .text_color(rgba(t.text_primary))
+                                                .child(active_mic_label),
+                                        )
+                                        .child(
+                                            svg()
+                                                .data(CHEVRON_DOWN_SVG)
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .flex_shrink_0()
+                                                .text_color(rgba(t.text_muted)),
+                                        ),
+                                )
+                                .when_some(mic_dropdown, |el, dd| el.child(dd)),
+                        ),
+                ),
+        )
+        // Customization section title (styled in our sans muted section label style)
+        .child(
+            div()
+                .pl(rem(10.))
+                .pt(rem(6.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(rem(13.))
+                .text_color(rgba(t.text_muted))
+                .child("Customization"),
+        )
+        // Customization card: Replace
+        .child(
+            div()
+                .w_full()
+                .rounded(rem(16.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("settings-row-vt-replace")
+                        .px(rem(14.))
+                        .py(rem(12.))
+                        .rounded(rem(15.))
+                        .bg(rgba(lerp_rgb(
+                            t.bg_elevated,
+                            t.bg_hover,
+                            replace_row_hov,
+                        )))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(rem(10.))
+                        .cursor_pointer()
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_rep_h.update(cx, |r, cx| {
+                                r.animate_fade(
+                                    "vt-hov-replace-row",
+                                    if *hovered { 1.0 } else { 0.0 },
+                                    cx,
+                                );
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            let _ = root_rep_c.update(cx, |r, cx| {
+                                r.set_voice_typing_subpage(VoiceTypingSubpage::Replacements, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rem(140.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(10.))
+                                .child(
+                                    div()
+                                        .w(rem(30.))
+                                        .h(rem(30.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(t.bg_canvas))
+                                        .border_1()
+                                        .border_color(rgba(t.border_subtle))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .data(VT_REPLACE_SVG)
+                                                .w(rem(16.))
+                                                .h(rem(16.))
+                                                .text_color(rgba(t.text_secondary)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(13.))
+                                                .line_height(rem(15.))
+                                                .text_color(rgba(t.text_primary))
+                                                .child("Replace"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(11.5))
+                                                .line_height(rem(14.))
+                                                .text_color(rgba(t.text_muted))
+                                                .child("Say a phrase to type saved text."),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(8.))
+                                .when(replacement_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .text_size(rem(12.))
+                                            .text_color(rgba(t.text_muted))
+                                            .child(replacement_count.to_string()),
+                                    )
+                                })
+                                .child(
+                                    svg()
+                                        .data(CHEVRON_RIGHT_SVG)
+                                        .w(rem(15.))
+                                        .h(rem(15.))
+                                        .flex_shrink_0()
+                                        .text_color(rgba(lerp_rgb(
+                                            t.text_muted,
+                                            t.text_primary,
+                                            replace_row_hov,
                                         ))),
                                 ),
                         ),
@@ -3336,11 +4144,6 @@ fn render_voice_typing_shortcuts(
                         .pr(rem(9.))
                         .rounded(rem(8.))
                         .bg(rgba(with_alpha(t.bg_hover, back_hov)))
-                        .when(
-                            focused_control
-                                == Some(SettingsModalControl::VoiceTypingBackButton),
-                            |el| el.border_1().border_color(rgba(t.text_muted)),
-                        )
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3484,6 +4287,430 @@ fn render_voice_typing_shortcuts(
             )
         })
         .child(card)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_voice_typing_replacements(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    replacements: &[VoiceTypingReplacement],
+    rep_trigger: &TextFieldState,
+    rep_value: &TextFieldState,
+    rep_focus: RepField,
+    caret_visible: bool,
+    focused_control: Option<SettingsModalControl>,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let back_hov = fades.get("vt-hov-back").copied().unwrap_or(0.0);
+    let add_hov = fades.get("vt-hov-rep-add").copied().unwrap_or(0.0);
+    let can_add =
+        !rep_trigger.as_str().trim().is_empty() && !rep_value.as_str().trim().is_empty();
+
+    let trig_focused = if focused_control.is_some() {
+        focused_control == Some(SettingsModalControl::VoiceTypingRepTriggerInput)
+    } else {
+        rep_focus == RepField::Trigger
+    };
+    let val_focused = if focused_control.is_some() {
+        focused_control == Some(SettingsModalControl::VoiceTypingRepValueInput)
+    } else {
+        rep_focus == RepField::Value
+    };
+
+    let root_back_h = root.clone();
+    let root_back_c = root.clone();
+    let root_trig_d = root.clone();
+    let root_trig_m = root.clone();
+    let root_val_d = root.clone();
+    let root_val_m = root.clone();
+    let root_add_h = root.clone();
+    let root_add_c = root.clone();
+
+    let mut list_card = div()
+        .flex_1()
+        .min_h(rem(140.))
+        .w_full()
+        .rounded(rem(16.))
+        .bg(rgba(t.bg_elevated))
+        .border_1()
+        .border_color(rgba(t.border_color))
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    if replacements.is_empty() {
+        list_card = list_card.child(
+            div()
+                .p(rem(16.))
+                .rounded(rem(15.))
+                .bg(rgba(t.bg_elevated))
+                .flex()
+                .flex_col()
+                .gap(rem(4.))
+                .child(
+                    div()
+                        .font_family(FONT_UI)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(rem(13.))
+                        .text_color(rgba(t.text_secondary))
+                        .child("No replacements yet"),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_UI)
+                        .text_size(rem(12.))
+                        .line_height(rem(17.))
+                        .text_color(rgba(t.text_muted))
+                        .child(
+                            "Add a trigger phrase and saved text above. Whenever you say that phrase while voice typing, Komma replaces it automatically.",
+                        ),
+                ),
+        );
+    } else {
+        let total = replacements.len();
+        for (i, item) in replacements.iter().enumerate() {
+            if i > 0 {
+                list_card = list_card.child(
+                    div()
+                        .w_full()
+                        .px(rem(14.))
+                        .child(render_dashed_divider(t.border_color, 4.0, 4.0)),
+                );
+            }
+            let rid = item.id;
+            let del_key = format!("vt-hov-rep-del-{rid}");
+            let del_hov = fades.get(&del_key).copied().unwrap_or(0.0);
+            let root_dh = root.clone();
+            let root_dc = root.clone();
+
+            list_card = list_card.child(
+                div()
+                    .id(format!("vt-rep-row-{rid}"))
+                    .w_full()
+                    .px(rem(14.))
+                    .py(rem(9.))
+                    .when(i == 0, |el| el.rounded_t(rem(15.)))
+                    .when(i + 1 == total, |el| el.rounded_b(rem(15.)))
+                    .bg(rgba(t_copy.bg_elevated))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(7.))
+                            .child(
+                                div()
+                                    .px(rem(6.))
+                                    .py(px(1.))
+                                    .rounded(rem(5.))
+                                    .bg(rgba(t_copy.bg_sunken))
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(item.trigger.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .text_size(rem(12.))
+                                    .text_color(rgba(t_copy.text_faint))
+                                    .child("→"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_size(rem(13.))
+                                    .text_color(rgba(t_copy.text_secondary))
+                                    .child(item.replacement.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(format!("vt-rep-del-btn-{rid}"))
+                            .w(rem(24.))
+                            .h(rem(24.))
+                            .rounded(rem(6.))
+                            .bg(rgba(with_alpha(t_copy.bg_hover, del_hov)))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = root_dh.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        &del_key,
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            })
+                            .on_clickable(move |_, _, cx| {
+                                let _ = root_dc.update(cx, |r, cx| {
+                                    r.delete_voice_typing_replacement(rid, cx);
+                                });
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_TRASH)
+                                    .w(rem(14.))
+                                    .h(rem(14.))
+                                    .text_color(rgba(lerp_rgb(
+                                        t_copy.text_muted,
+                                        t_copy.error,
+                                        del_hov,
+                                    ))),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(rem(8.))
+        // Top-left back button
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .id("settings-vt-back")
+                        .h(rem(26.))
+                        .pl(rem(4.))
+                        .pr(rem(9.))
+                        .rounded(rem(8.))
+                        .bg(rgba(with_alpha(t.bg_hover, back_hov)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(3.))
+                        .cursor_pointer()
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_back_h.update(cx, |r, cx| {
+                                r.animate_fade(
+                                    "vt-hov-back",
+                                    if *hovered { 1.0 } else { 0.0 },
+                                    cx,
+                                );
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            let _ = root_back_c.update(cx, |r, cx| {
+                                r.set_voice_typing_subpage(VoiceTypingSubpage::Main, cx);
+                            });
+                        })
+                        .child(
+                            svg()
+                                .data(CHEVRON_LEFT_SVG)
+                                .w(rem(14.))
+                                .h(rem(14.))
+                                .text_color(rgba(lerp_rgb(
+                                    t.text_muted,
+                                    t.text_primary,
+                                    back_hov,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(12.5))
+                                .text_color(rgba(lerp_rgb(
+                                    t.text_secondary,
+                                    t.text_primary,
+                                    back_hov,
+                                )))
+                                .child("Voice typing"),
+                        ),
+                ),
+        )
+        // Page title + subtitle
+        .child(
+            div()
+                .pl(rem(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .font_family(FONT_SERIF)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(rem(19.))
+                        .line_height(rem(23.))
+                        .text_color(rgba(t.text_primary))
+                        .child("Replacements"),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_UI)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(rem(11.))
+                        .line_height(rem(15.))
+                        .text_color(rgba(t.text_muted))
+                        .child("Say a phrase while you voice type, and Komma types your saved text. For example, say \"my email\" to type your email address."),
+                ),
+        )
+        // Paired replacement input with nested up-arrow submit button
+        .child(
+            div()
+                .w_full()
+                .h(rem(32.))
+                .pl(rem(9.))
+                .pr(rem(3.5))
+                .rounded(rem(9.))
+                .bg(rgba(t.bg_sunken))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(6.))
+                .child(
+                    div()
+                        .id("vt-rep-input-trigger")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(render_text_field_content(
+                            "vt-rep-input-trigger-inner",
+                            t,
+                            rep_trigger,
+                            "When you say",
+                            12.5,
+                            trig_focused,
+                            caret_visible,
+                            move |x, clicks, shift, window, cx| {
+                                let _ = root_trig_d.update(cx, |r, cx| {
+                                    r.rep_field_mouse_down(
+                                        RepField::Trigger,
+                                        x,
+                                        clicks,
+                                        shift,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                            move |x, window, cx| {
+                                let _ = root_trig_m.update(cx, |r, cx| {
+                                    r.rep_field_mouse_move(RepField::Trigger, x, window, cx);
+                                });
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(FONT_UI)
+                        .text_size(rem(12.))
+                        .text_color(rgba(t.text_faint))
+                        .child("→"),
+                )
+                .child(
+                    div()
+                        .id("vt-rep-input-value")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(render_text_field_content(
+                            "vt-rep-input-value-inner",
+                            t,
+                            rep_value,
+                            "Komma types",
+                            12.5,
+                            val_focused,
+                            caret_visible,
+                            move |x, clicks, shift, window, cx| {
+                                let _ = root_val_d.update(cx, |r, cx| {
+                                    r.rep_field_mouse_down(
+                                        RepField::Value,
+                                        x,
+                                        clicks,
+                                        shift,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                            move |x, window, cx| {
+                                let _ = root_val_m.update(cx, |r, cx| {
+                                    r.rep_field_mouse_move(RepField::Value, x, window, cx);
+                                });
+                            },
+                        )),
+                )
+                // Nested up-arrow submit button (same as Dictionary)
+                .child(
+                    div()
+                        .id("vt-rep-add-btn")
+                        .w(rem(23.))
+                        .h(rem(23.))
+                        .rounded(rem(5.5))
+                        .bg(rgba(if can_add {
+                            lerp_rgb(t.accent, t.bg_elevated, add_hov * 0.14)
+                        } else {
+                            t.bg_active
+                        }))
+                        .flex_shrink_0()
+                        .when(can_add, |el| el.cursor_pointer())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_add_h.update(cx, |r, cx| {
+                                r.animate_fade(
+                                    "vt-hov-rep-add",
+                                    if *hovered { 1.0 } else { 0.0 },
+                                    cx,
+                                );
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            if can_add {
+                                let _ = root_add_c.update(cx, |r, cx| {
+                                    r.submit_voice_typing_replacement(cx);
+                                });
+                            }
+                        })
+                        .child(
+                            svg()
+                                .data(ARROW_UP_SVG)
+                                .w(rem(13.5))
+                                .h(rem(13.5))
+                                .text_color(rgba(if can_add {
+                                    t.bg_elevated
+                                } else {
+                                    t.text_muted
+                                })),
+                        ),
+                ),
+        )
+        .child(list_card)
         .into_any_element()
 }
 

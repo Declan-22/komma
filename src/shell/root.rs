@@ -50,14 +50,14 @@ use super::pages::{
     CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
 };
 use super::settings_modal::{
-    DictField, RemovingVoiceTypingShortcut, SettingsTab, UI_SCALE_STEPS, VoiceTypingSubpage,
-    clamp_ui_scale, render_settings_modal,
+    DictField, RemovingVoiceTypingShortcut, RepField, SettingsTab, UI_SCALE_STEPS,
+    VoiceTypingSubpage, clamp_ui_scale, render_settings_modal,
 };
 use super::voice_typing_hud::{VoiceTypingHudMode, VoiceTypingHudView};
-use crate::persist::VoiceTypingHistoryEntry;
+use crate::persist::{VoiceTypingHistoryEntry, VoiceTypingReplacement};
 use crate::voice_typing::{
-    ShortcutBinding, VoiceTypingAction, VoiceTypingShortcuts, build_chord_from_gpui,
-    find_reserved_app_conflict, is_modifier_key,
+    ShortcutBinding, VoiceTypingAction, VoiceTypingShortcuts, apply_voice_typing_replacements,
+    build_chord_from_gpui, find_reserved_app_conflict, is_modifier_key,
 };
 use crate::voice_typing_engine::{
     DictationCapture, DictationResult, VoiceTypingAsrWorker, VoiceTypingMeter,
@@ -625,6 +625,8 @@ pub struct RootView {
     settings_appearance_scroll: ScrollHandle,
     settings_dict_panel_scroll: ScrollHandle,
     settings_voice_typing_scroll: ScrollHandle,
+    settings_vt_lang_scroll: ScrollHandle,
+    settings_vt_mic_scroll: ScrollHandle,
     speaker_clips_scroll: ScrollHandle,
     #[allow(dead_code)]
     audio_settings_scroll: ScrollHandle,
@@ -725,6 +727,14 @@ pub struct RootView {
     voice_typing_cancel_gen: u64,
     voice_typing_hud_window: Option<gpui::WindowHandle<VoiceTypingHudView>>,
     voice_typing_history: Vec<VoiceTypingHistoryEntry>,
+    voice_typing_replacements: Vec<VoiceTypingReplacement>,
+    rep_trigger_input: TextFieldState,
+    rep_value_input: TextFieldState,
+    rep_focus_field: RepField,
+    voice_typing_languages: Vec<String>,
+    voice_typing_mic: Option<String>,
+    voice_typing_lang_picker_open: bool,
+    voice_typing_mic_picker_open: bool,
     voice_typing_hook_task: Option<gpui::Task<()>>,
     voice_typing_transcribe_task: Option<gpui::Task<()>>,
     dictionary: Vec<DictionaryEntry>,
@@ -740,6 +750,7 @@ pub struct RootView {
     os_reduced_motion: bool,
     os_reduced_motion_in_flight: bool,
     os_reduced_motion_rerun_queued: bool,
+    window_active: bool,
     tray_menu_window: Option<gpui::WindowHandle<super::tray_menu::TrayMenuView>>,
     tray_command_task: Option<gpui::Task<()>>,
     /// Tracks a freshly created meeting that has not yet been edited; if the user leaves
@@ -852,10 +863,18 @@ impl RootView {
             .map(VoiceTypingShortcuts::decode)
             .unwrap_or_default();
         let voice_typing_history = store.list_voice_typing_history(50);
+        let voice_typing_replacements = store.list_voice_typing_replacements();
+        let voice_typing_languages = crate::voice_typing::decode_voice_typing_languages(
+            store.get("voice_typing.languages").as_deref(),
+        );
+        let voice_typing_mic = store
+            .get("voice_typing.mic")
+            .filter(|s| !s.trim().is_empty());
+        let voice_typing_asr = VoiceTypingAsrWorker::new();
         voice_typing_os::update_hook_shortcuts(&voice_typing_shortcuts);
         voice_typing_os::set_hook_enabled(voice_typing_enabled);
         if voice_typing_enabled {
-            VoiceTypingAsrWorker::preinit_backends();
+            voice_typing_asr.preinit_backends();
         }
         let reduce_motion_mode = store
             .get("ui.reduce_motion")
@@ -954,13 +973,21 @@ impl RootView {
             voice_typing_removing_seq: 0,
             voice_typing_shortcut_error: None,
             voice_typing_meter: Arc::new(VoiceTypingMeter::default()),
-            voice_typing_asr: VoiceTypingAsrWorker::new(),
+            voice_typing_asr,
             voice_typing_capture: None,
             voice_typing_hands_free_active: false,
             voice_typing_transcribing: false,
             voice_typing_cancel_gen: 0,
             voice_typing_hud_window: None,
             voice_typing_history,
+            voice_typing_replacements,
+            rep_trigger_input: TextFieldState::default(),
+            rep_value_input: TextFieldState::default(),
+            rep_focus_field: RepField::Trigger,
+            voice_typing_languages,
+            voice_typing_mic,
+            voice_typing_lang_picker_open: false,
+            voice_typing_mic_picker_open: false,
             voice_typing_hook_task: None,
             voice_typing_transcribe_task: None,
             dictionary,
@@ -976,6 +1003,7 @@ impl RootView {
             os_reduced_motion,
             os_reduced_motion_in_flight: false,
             os_reduced_motion_rerun_queued: false,
+            window_active: true,
             tray_menu_window: None,
             tray_command_task: None,
             untouched_new_meeting_id: None,
@@ -1050,6 +1078,8 @@ impl RootView {
             settings_appearance_scroll: ScrollHandle::new(),
             settings_dict_panel_scroll: ScrollHandle::new(),
             settings_voice_typing_scroll: ScrollHandle::new(),
+            settings_vt_lang_scroll: ScrollHandle::new(),
+            settings_vt_mic_scroll: ScrollHandle::new(),
             speaker_clips_scroll: ScrollHandle::new(),
             audio_settings_scroll: ScrollHandle::new(),
             recording_settings_scroll: ScrollHandle::new(),
@@ -2863,6 +2893,8 @@ impl RootView {
             self.voice_typing_removing.clear();
             self.voice_typing_shortcut_error = None;
             self.voice_typing_subpage = VoiceTypingSubpage::Main;
+            self.voice_typing_lang_picker_open = false;
+            self.voice_typing_mic_picker_open = false;
             self.fades.remove("settings-vt-rec-prog");
             self.fade_targets.remove("settings-vt-rec-prog");
             self.fades.remove("vt-err-prog");
@@ -2874,6 +2906,8 @@ impl RootView {
             self.cancel_scroll_animation(SmoothScrollId::SettingsAppearance);
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictPanel);
             self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVtLangDropdown);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVtMicDropdown);
             self.remove_overlay(OverlayKind::SettingsModal);
             cx.notify();
         }
@@ -2889,6 +2923,8 @@ impl RootView {
         }
         if self.settings_tab == SettingsTab::VoiceTyping && tab != SettingsTab::VoiceTyping {
             self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVtLangDropdown);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVtMicDropdown);
             self.voice_typing_recording = None;
             self.voice_typing_recording_last = None;
             self.voice_typing_recording_keys.clear();
@@ -2896,6 +2932,8 @@ impl RootView {
             self.voice_typing_removing.clear();
             self.voice_typing_shortcut_error = None;
             self.voice_typing_subpage = VoiceTypingSubpage::Main;
+            self.voice_typing_lang_picker_open = false;
+            self.voice_typing_mic_picker_open = false;
             self.fades.remove("settings-vt-rec-prog");
             self.fade_targets.remove("settings-vt-rec-prog");
             self.fades.remove("vt-err-prog");
@@ -2911,6 +2949,9 @@ impl RootView {
             self.reset_caret_blink();
         } else if tab == SettingsTab::VoiceTyping {
             self.clear_fades_with_prefix("vt-hov-");
+            self.voice_typing_lang_picker_open = false;
+            self.voice_typing_mic_picker_open = false;
+            self.refresh_audio_devices(cx);
             self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
         } else {
             self.overlays.set_focus_index(OverlayKind::SettingsModal, 0);
@@ -2931,7 +2972,7 @@ impl RootView {
                 .set("voice_typing.enabled", if enabled { "1" } else { "0" });
             voice_typing_os::set_hook_enabled(enabled);
             if enabled {
-                VoiceTypingAsrWorker::preinit_backends();
+                self.voice_typing_asr.preinit_backends();
             } else {
                 self.cancel_voice_typing_dictation(cx);
                 self.voice_typing_asr.unload();
@@ -2962,7 +3003,169 @@ impl RootView {
         self.settings_voice_typing_scroll
             .set_offset(point(px(0.), px(0.)));
         self.voice_typing_subpage = subpage;
-        self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
+        self.voice_typing_lang_picker_open = false;
+        self.voice_typing_mic_picker_open = false;
+        if subpage == VoiceTypingSubpage::Replacements {
+            self.rep_focus_field = RepField::Trigger;
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 4);
+            self.reset_caret_blink();
+        } else {
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_voice_typing_lang_picker(&mut self, cx: &mut Context<Self>) {
+        self.voice_typing_lang_picker_open = !self.voice_typing_lang_picker_open;
+        self.fades.entry("vt-lang-dd-op".to_string()).or_insert(0.0);
+        self.animate_fade(
+            "vt-lang-dd-op",
+            if self.voice_typing_lang_picker_open {
+                1.0
+            } else {
+                0.0
+            },
+            cx,
+        );
+        if self.voice_typing_lang_picker_open && self.voice_typing_mic_picker_open {
+            self.voice_typing_mic_picker_open = false;
+            self.animate_fade("vt-mic-dd-op", 0.0, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn add_voice_typing_language(&mut self, lang: String, cx: &mut Context<Self>) {
+        let trimmed = lang.trim().to_string();
+        if !trimmed.is_empty() && !self.voice_typing_languages.iter().any(|l| l == &trimmed) {
+            self.voice_typing_languages.push(trimmed);
+            let encoded =
+                crate::voice_typing::encode_voice_typing_languages(&self.voice_typing_languages);
+            self.store.set("voice_typing.languages", &encoded);
+        }
+        self.voice_typing_lang_picker_open = false;
+        self.animate_fade("vt-lang-dd-op", 0.0, cx);
+        cx.notify();
+    }
+
+    pub fn remove_voice_typing_language(&mut self, lang: &str, cx: &mut Context<Self>) {
+        if self.voice_typing_languages.len() <= 1 {
+            return;
+        }
+        self.voice_typing_languages.retain(|l| l != lang);
+        if self.voice_typing_languages.is_empty() {
+            self.voice_typing_languages.push("English".to_string());
+        }
+        let encoded =
+            crate::voice_typing::encode_voice_typing_languages(&self.voice_typing_languages);
+        self.store.set("voice_typing.languages", &encoded);
+        cx.notify();
+    }
+
+    pub fn toggle_voice_typing_mic_picker(&mut self, cx: &mut Context<Self>) {
+        self.voice_typing_mic_picker_open = !self.voice_typing_mic_picker_open;
+        self.fades.entry("vt-mic-dd-op".to_string()).or_insert(0.0);
+        self.animate_fade(
+            "vt-mic-dd-op",
+            if self.voice_typing_mic_picker_open {
+                1.0
+            } else {
+                0.0
+            },
+            cx,
+        );
+        if self.voice_typing_mic_picker_open {
+            if self.voice_typing_lang_picker_open {
+                self.voice_typing_lang_picker_open = false;
+                self.animate_fade("vt-lang-dd-op", 0.0, cx);
+            }
+            self.refresh_audio_devices(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_voice_typing_mic(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.store
+            .set("voice_typing.mic", name.as_deref().unwrap_or(""));
+        self.voice_typing_mic = name;
+        self.voice_typing_mic_picker_open = false;
+        self.animate_fade("vt-mic-dd-op", 0.0, cx);
+        cx.notify();
+    }
+
+    pub fn close_voice_typing_pickers(&mut self, cx: &mut Context<Self>) {
+        if self.voice_typing_lang_picker_open || self.voice_typing_mic_picker_open {
+            self.voice_typing_lang_picker_open = false;
+            self.voice_typing_mic_picker_open = false;
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVtLangDropdown);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsVtMicDropdown);
+            self.animate_fade("vt-lang-dd-op", 0.0, cx);
+            self.animate_fade("vt-mic-dd-op", 0.0, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn rep_field_mouse_down(
+        &mut self,
+        field: RepField,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rep_focus_field = field;
+        self.overlays.set_keyboard_focus_visible(false);
+        let idx = match field {
+            RepField::Trigger => 4,
+            RepField::Value => 5,
+        };
+        self.overlays.set_focus_index(OverlayKind::SettingsModal, idx);
+        let state = match field {
+            RepField::Trigger => &mut self.rep_trigger_input,
+            RepField::Value => &mut self.rep_value_input,
+        };
+        state.handle_mouse_down(window, abs_x, 12.5, clicks, shift);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn rep_field_mouse_move(
+        &mut self,
+        field: RepField,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = match field {
+            RepField::Trigger => &mut self.rep_trigger_input,
+            RepField::Value => &mut self.rep_value_input,
+        };
+        if state.handle_mouse_move(window, abs_x, 12.5) {
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn submit_voice_typing_replacement(&mut self, cx: &mut Context<Self>) {
+        let trigger = self.rep_trigger_input.as_str().trim().to_string();
+        let value = self.rep_value_input.as_str().trim().to_string();
+        if trigger.is_empty() || value.is_empty() {
+            return;
+        }
+        let entry = self.store.add_voice_typing_replacement(&trigger, &value);
+        self.voice_typing_replacements.insert(0, entry);
+        self.rep_trigger_input.clear();
+        self.rep_value_input.clear();
+        self.rep_focus_field = RepField::Trigger;
+        self.overlays.set_focus_index(OverlayKind::SettingsModal, 4);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn delete_voice_typing_replacement(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.store.delete_voice_typing_replacement(id);
+        self.voice_typing_replacements.retain(|r| r.id != id);
+        self.clear_fades_with_prefix("vt-hov-rep-del-");
         cx.notify();
     }
 
@@ -3236,11 +3439,16 @@ impl RootView {
             }
             VoiceTypingHotkeyEvent::PasteLast => {
                 if let Some(last) = self.voice_typing_history.first().cloned() {
-                    voice_typing_os::copy_and_paste_text(last.text.clone());
-                    self.show_voice_typing_hud(
-                        VoiceTypingHudMode::Copied { text: last.text },
-                        cx,
-                    );
+                    if self.is_any_text_input_focused() {
+                        voice_typing_os::copy_and_paste_text(last.text);
+                        self.show_voice_typing_hud(VoiceTypingHudMode::Pasted, cx);
+                    } else {
+                        voice_typing_os::copy_text_only(last.text.clone());
+                        self.show_voice_typing_hud(
+                            VoiceTypingHudMode::Copied { text: last.text },
+                            cx,
+                        );
+                    }
                 }
             }
             VoiceTypingHotkeyEvent::OpenHistory => {
@@ -3263,7 +3471,9 @@ impl RootView {
         // 1. Start mic capture IMMEDIATELY (<5ms) so zero words are ever clipped.
         self.voice_typing_meter.reset();
         let capture = match DictationCapture::start(
-            self.selected_input_device.as_deref(),
+            self.voice_typing_mic
+                .as_deref()
+                .or(self.selected_input_device.as_deref()),
             Arc::clone(&self.voice_typing_meter),
         ) {
             Ok(c) => c,
@@ -3273,14 +3483,17 @@ impl RootView {
             }
         };
 
-        // 2. Simultaneously warm up Parakeet on the background worker thread while user speaks!
-        self.voice_typing_asr.warm_up(model_path);
-
         self.voice_typing_capture = Some(capture);
         self.voice_typing_hands_free_active = hands_free;
         self.voice_typing_transcribing = false;
         voice_typing_os::set_dictation_active(true);
+
+        // 2. Open/show the HUD window BEFORE kicking off Vulkan model load so D3D11
+        //    SwapChain creation and Vulkan backend initialization never race on the GPU driver.
         self.show_voice_typing_hud(VoiceTypingHudMode::Listening, cx);
+
+        // 3. Warm up Parakeet on the background worker thread while the user speaks.
+        self.voice_typing_asr.warm_up(model_path);
     }
 
     fn finish_voice_typing_dictation(&mut self, cx: &mut Context<Self>) {
@@ -3319,12 +3532,21 @@ impl RootView {
                 voice_typing_os::set_dictation_active(false);
 
                 match result {
-                    DictationResult::Text(text) => {
+                    DictationResult::Text(raw_text) => {
+                        let text = apply_voice_typing_replacements(
+                            &raw_text,
+                            &root.voice_typing_replacements,
+                        );
                         let entry = root.store.add_voice_typing_history(&text);
                         root.voice_typing_history.insert(0, entry);
                         root.voice_typing_history.truncate(50);
-                        voice_typing_os::copy_and_paste_text(text.clone());
-                        root.show_voice_typing_hud(VoiceTypingHudMode::Copied { text }, cx);
+                        if root.is_any_text_input_focused() {
+                            voice_typing_os::copy_and_paste_text(text);
+                            root.show_voice_typing_hud(VoiceTypingHudMode::Pasted, cx);
+                        } else {
+                            voice_typing_os::copy_text_only(text.clone());
+                            root.show_voice_typing_hud(VoiceTypingHudMode::Copied { text }, cx);
+                        }
                     }
                     DictationResult::Empty => {
                         root.close_voice_typing_hud(cx);
@@ -3335,6 +3557,23 @@ impl RootView {
                 }
             });
         }));
+    }
+
+    fn is_any_text_input_focused(&self) -> bool {
+        match voice_typing_os::foreground_focus_state() {
+            voice_typing_os::ForegroundFocusState::ExternalTextInput => true,
+            voice_typing_os::ForegroundFocusState::ExternalNonInput => false,
+            voice_typing_os::ForegroundFocusState::SelfApp => {
+                self.create_modal.is_some()
+                    || self.transcript_search_open
+                    || self.editing_speaker_id.is_some()
+                    || (self.settings_modal_open
+                        && (self.settings_tab == SettingsTab::Dictionary
+                            || (self.settings_tab == SettingsTab::VoiceTyping
+                                && self.voice_typing_subpage == VoiceTypingSubpage::Replacements)))
+                    || (self.overlays.is_empty() && self.active_meeting_id.is_some())
+            }
+        }
     }
 
     fn cancel_voice_typing_dictation(&mut self, cx: &mut Context<Self>) {
@@ -5090,7 +5329,20 @@ impl RootView {
         }
     }
 
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active != active {
+            self.window_active = active;
+            if active {
+                self.reset_caret_blink();
+            }
+            cx.notify();
+        }
+    }
+
     pub fn caret_visible(&self) -> bool {
+        if !self.window_active {
+            return false;
+        }
         if self.reduced_motion_enabled() {
             return true;
         }
@@ -5141,7 +5393,9 @@ impl RootView {
             return !modal.closing && matches!(modal.target, SpeakerMergeTarget::NewSpeaker);
         }
         if self.settings_modal_open {
-            return self.settings_tab == SettingsTab::Dictionary;
+            return self.settings_tab == SettingsTab::Dictionary
+                || (self.settings_tab == SettingsTab::VoiceTyping
+                    && self.voice_typing_subpage == VoiceTypingSubpage::Replacements);
         }
         if self.delete_modal.is_some() {
             return false;
@@ -9627,7 +9881,16 @@ impl RootView {
             }
             if key == "escape"
                 && self.settings_tab == SettingsTab::VoiceTyping
-                && self.voice_typing_subpage == VoiceTypingSubpage::KeyboardShortcuts
+                && (self.voice_typing_lang_picker_open || self.voice_typing_mic_picker_open)
+            {
+                self.voice_typing_lang_picker_open = false;
+                self.voice_typing_mic_picker_open = false;
+                cx.notify();
+                return;
+            }
+            if key == "escape"
+                && self.settings_tab == SettingsTab::VoiceTyping
+                && self.voice_typing_subpage != VoiceTypingSubpage::Main
             {
                 self.set_voice_typing_subpage(VoiceTypingSubpage::Main, cx);
                 return;
@@ -10059,6 +10322,12 @@ impl RootView {
                         SettingsModalControl::DictAliasesInput => {
                             self.dict_focus_field = DictField::Aliases;
                         }
+                        SettingsModalControl::VoiceTypingRepTriggerInput => {
+                            self.rep_focus_field = RepField::Trigger;
+                        }
+                        SettingsModalControl::VoiceTypingRepValueInput => {
+                            self.rep_focus_field = RepField::Value;
+                        }
                         _ => {}
                     }
                     self.reset_caret_blink();
@@ -10114,9 +10383,62 @@ impl RootView {
                             );
                         }
                     }
+                    SettingsModalControl::VoiceTypingReplaceRow => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_voice_typing_subpage(VoiceTypingSubpage::Replacements, cx);
+                        }
+                    }
                     SettingsModalControl::VoiceTypingBackButton => {
                         if matches!(key, "enter" | "space") {
                             self.set_voice_typing_subpage(VoiceTypingSubpage::Main, cx);
+                        }
+                    }
+                    SettingsModalControl::VoiceTypingRepAddButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.submit_voice_typing_replacement(cx);
+                        }
+                    }
+                    SettingsModalControl::VoiceTypingRepTriggerInput
+                    | SettingsModalControl::VoiceTypingRepValueInput => {
+                        if key == "enter" {
+                            if active_ctrl == SettingsModalControl::VoiceTypingRepTriggerInput
+                                && self.rep_value_input.as_str().trim().is_empty()
+                            {
+                                self.rep_focus_field = RepField::Value;
+                                self.overlays.set_focus_index(OverlayKind::SettingsModal, 5);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            } else {
+                                self.submit_voice_typing_replacement(cx);
+                            }
+                            return;
+                        }
+                        let mut to_copy: Option<String> = None;
+                        let clip_read = || {
+                            cx.read_from_clipboard()
+                                .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
+                        };
+                        let target = if active_ctrl
+                            == SettingsModalControl::VoiceTypingRepTriggerInput
+                        {
+                            &mut self.rep_trigger_input
+                        } else {
+                            &mut self.rep_value_input
+                        };
+                        let handled = target.handle_key(
+                            key,
+                            key_char,
+                            &mods,
+                            240,
+                            clip_read,
+                            |s| to_copy = Some(s),
+                        );
+                        if let Some(s) = to_copy {
+                            cx.write_to_clipboard(ClipboardItem::new_string(s));
+                        }
+                        if handled {
+                            self.reset_caret_blink();
+                            cx.notify();
                         }
                     }
                     SettingsModalControl::ThemeLight => {
@@ -14622,10 +14944,21 @@ impl Render for RootView {
                     &self.voice_typing_recording_keys,
                     &self.voice_typing_removing,
                     self.voice_typing_shortcut_error.as_deref(),
+                    &self.voice_typing_replacements,
+                    &self.rep_trigger_input,
+                    &self.rep_value_input,
+                    self.rep_focus_field,
+                    &self.voice_typing_languages,
+                    self.voice_typing_mic.as_deref(),
+                    &self.audio_inputs,
+                    self.voice_typing_lang_picker_open,
+                    self.voice_typing_mic_picker_open,
                     &self.settings_appearance_scroll,
                     &self.settings_dict_panel_scroll,
                     &self.settings_dict_scroll,
                     &self.settings_voice_typing_scroll,
+                    &self.settings_vt_lang_scroll,
+                    &self.settings_vt_mic_scroll,
                     &self.dict_term_input,
                     &self.dict_hint_input,
                     &self.dict_aliases_input,

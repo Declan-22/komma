@@ -193,6 +193,28 @@ pub fn copy_text_only(text: String) {
         .ok();
 }
 
+/// Whether the foreground window currently has an active editable text input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundFocusState {
+    /// Foreground window belongs to Komma itself (caller checks RootView focus).
+    SelfApp,
+    /// Another app has an active text input / terminal focused.
+    ExternalTextInput,
+    /// Another app (or desktop/taskbar) is focused with no active text input.
+    ExternalNonInput,
+}
+
+pub fn foreground_focus_state() -> ForegroundFocusState {
+    #[cfg(target_os = "windows")]
+    {
+        win::foreground_focus_state_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ForegroundFocusState::ExternalNonInput
+    }
+}
+
 /// Returns the work area `(x, y, width, height)` in logical pixels of the monitor
 /// containing the current cursor (or primary monitor), above the Windows taskbar.
 pub fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
@@ -604,6 +626,21 @@ mod win {
     const VK_V: u16 = 0x56;
 
     #[repr(C)]
+    struct GUITHREADINFO {
+        cb_size: DWORD,
+        flags: DWORD,
+        hwnd_active: HWND,
+        hwnd_focus: HWND,
+        hwnd_capture: HWND,
+        hwnd_menu_owner: HWND,
+        hwnd_move_size: HWND,
+        hwnd_caret: HWND,
+        rc_caret: RECT,
+    }
+
+    const GUI_CARETBLINKING: DWORD = 0x0000_0001;
+
+    #[repr(C)]
     struct KBDLLHOOKSTRUCT {
         vk_code: DWORD,
         scan_code: DWORD,
@@ -729,6 +766,10 @@ mod win {
         fn GetDpiForSystem() -> UINT;
         fn GetDpiForWindow(hwnd: HWND) -> UINT;
         fn IsWindow(hwnd: HWND) -> BOOL;
+        fn GetForegroundWindow() -> HWND;
+        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
+        fn GetGUIThreadInfo(id_thread: DWORD, pgui: *mut GUITHREADINFO) -> BOOL;
+        fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
         fn SetWindowPos(
@@ -765,12 +806,75 @@ mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> DWORD;
+        fn GetCurrentProcessId() -> DWORD;
         fn GetModuleHandleA(lp_module_name: *const i8) -> HMODULE;
         fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const i8) -> *const c_void;
         fn GlobalAlloc(u_flags: UINT, dw_bytes: usize) -> HGLOBAL;
         fn GlobalLock(h_mem: HGLOBAL) -> *mut c_void;
         fn GlobalUnlock(h_mem: HGLOBAL) -> BOOL;
     }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: DWORD) -> i32;
+        fn CoCreateInstance(
+            rclsid: *const GUID,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: DWORD,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "oleaut32")]
+    unsafe extern "system" {
+        fn VariantClear(pvarg: *mut VARIANT) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct VARIANT {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        data: [u8; 16],
+    }
+
+    const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+    const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+    const VT_I4: u16 = 3;
+    const VT_BOOL: u16 = 11;
+
+    const UIA_CONTROL_TYPE_PROPERTY_ID: i32 = 30003;
+    const UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID: i32 = 30043;
+    const UIA_VALUE_IS_READ_ONLY_PROPERTY_ID: i32 = 30046;
+    const UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID: i32 = 30119;
+    const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
+    const UIA_COMBO_BOX_CONTROL_TYPE_ID: i32 = 50003;
+
+    // CLSID_CUIAutomation {FF48DBA4-60EF-4201-AA87-54103EEF594E}
+    const CLSID_CUI_AUTOMATION: GUID = GUID {
+        data1: 0xFF48_DBA4,
+        data2: 0x60EF,
+        data3: 0x4201,
+        data4: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E],
+    };
+    // IID_IUIAutomation {30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}
+    const IID_IUI_AUTOMATION: GUID = GUID {
+        data1: 0x30CB_E57D,
+        data2: 0xD9D0,
+        data3: 0x452A,
+        data4: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE],
+    };
 
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_STARTED: OnceLock<()> = OnceLock::new();
@@ -1166,6 +1270,182 @@ mod win {
                 inputs.as_ptr(),
                 std::mem::size_of::<INPUT>() as i32,
             );
+        }
+    }
+
+    fn is_text_input_class(class_name: &str) -> bool {
+        matches!(
+            class_name,
+            "Edit"
+                | "RichEdit"
+                | "RichEdit20W"
+                | "RichEdit20A"
+                | "RICHEDIT50W"
+                | "RichEditD2DPT"
+                | "Scintilla"
+                | "ConsoleWindowClass"
+                | "CASCADIA_HOSTING_WINDOW_CLASS"
+                | "Windows.UI.Input.InputSite.WindowClass"
+        ) || class_name.contains("TextBox")
+            || class_name.contains("RichEdit")
+    }
+
+    unsafe fn com_release(obj: *mut c_void) {
+        if obj.is_null() {
+            return;
+        }
+        let vtbl = unsafe { *(obj as *const *const *const c_void) };
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(*vtbl.add(2)) };
+        unsafe {
+            release(obj);
+        }
+    }
+
+    unsafe fn uia_get_prop_i32(elem: *mut c_void, prop_id: i32) -> Option<i32> {
+        let vtbl = unsafe { *(elem as *const *const *const c_void) };
+        // IUIAutomationElement::GetCurrentPropertyValue is vtable index 10.
+        let get_prop: unsafe extern "system" fn(*mut c_void, i32, *mut VARIANT) -> i32 =
+            unsafe { std::mem::transmute(*vtbl.add(10)) };
+        let mut var: VARIANT = unsafe { std::mem::zeroed() };
+        let hr = unsafe { get_prop(elem, prop_id, &mut var) };
+        if hr < 0 {
+            return None;
+        }
+        let out = if var.vt == VT_I4 {
+            Some(i32::from_ne_bytes([
+                var.data[0],
+                var.data[1],
+                var.data[2],
+                var.data[3],
+            ]))
+        } else {
+            None
+        };
+        unsafe {
+            VariantClear(&mut var);
+        }
+        out
+    }
+
+    unsafe fn uia_get_prop_bool(elem: *mut c_void, prop_id: i32) -> Option<bool> {
+        let vtbl = unsafe { *(elem as *const *const *const c_void) };
+        let get_prop: unsafe extern "system" fn(*mut c_void, i32, *mut VARIANT) -> i32 =
+            unsafe { std::mem::transmute(*vtbl.add(10)) };
+        let mut var: VARIANT = unsafe { std::mem::zeroed() };
+        let hr = unsafe { get_prop(elem, prop_id, &mut var) };
+        if hr < 0 {
+            return None;
+        }
+        let out = if var.vt == VT_BOOL {
+            let v = i16::from_ne_bytes([var.data[0], var.data[1]]);
+            Some(v != 0)
+        } else {
+            None
+        };
+        unsafe {
+            VariantClear(&mut var);
+        }
+        out
+    }
+
+    /// Query Windows UI Automation for whether the currently focused element in any
+    /// app (Chrome, Electron, VS Code, Discord, Notepad, Office, etc.) is an editable text input.
+    fn uia_focused_element_is_editable() -> Option<bool> {
+        unsafe {
+            let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+            let mut uia: *mut c_void = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_CUI_AUTOMATION,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IUI_AUTOMATION,
+                &mut uia,
+            );
+            if hr < 0 || uia.is_null() {
+                return None;
+            }
+
+            let vtbl = *(uia as *const *const *const c_void);
+            // IUIAutomation::GetFocusedElement is vtable index 8.
+            let get_focused: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vtbl.add(8));
+            let mut elem: *mut c_void = null_mut();
+            let hr = get_focused(uia, &mut elem);
+            if hr < 0 || elem.is_null() {
+                com_release(uia);
+                return None;
+            }
+
+            let ctrl_type = uia_get_prop_i32(elem, UIA_CONTROL_TYPE_PROPERTY_ID);
+            let has_text_edit =
+                uia_get_prop_bool(elem, UIA_IS_TEXT_EDIT_PATTERN_AVAILABLE_PROPERTY_ID)
+                    .unwrap_or(false);
+            let has_value =
+                uia_get_prop_bool(elem, UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID)
+                    .unwrap_or(false);
+            let is_read_only =
+                uia_get_prop_bool(elem, UIA_VALUE_IS_READ_ONLY_PROPERTY_ID).unwrap_or(false);
+
+            com_release(elem);
+            com_release(uia);
+
+            let editable = has_text_edit
+                || (matches!(
+                    ctrl_type,
+                    Some(UIA_EDIT_CONTROL_TYPE_ID | UIA_COMBO_BOX_CONTROL_TYPE_ID)
+                ) && !is_read_only)
+                || (has_value && !is_read_only);
+            Some(editable)
+        }
+    }
+
+    pub fn foreground_focus_state_win32() -> super::ForegroundFocusState {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return super::ForegroundFocusState::ExternalNonInput;
+            }
+            let mut fg_pid: DWORD = 0;
+            let fg_tid = GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid == GetCurrentProcessId() {
+                return super::ForegroundFocusState::SelfApp;
+            }
+
+            // 1. Fast Win32 caret & terminal class check
+            let mut gui: GUITHREADINFO = std::mem::zeroed();
+            gui.cb_size = std::mem::size_of::<GUITHREADINFO>() as DWORD;
+            if GetGUIThreadInfo(fg_tid, &mut gui) != 0 {
+                let has_caret = !gui.hwnd_caret.is_null()
+                    || (gui.flags & GUI_CARETBLINKING) != 0
+                    || (gui.rc_caret.right > gui.rc_caret.left)
+                    || (gui.rc_caret.bottom > gui.rc_caret.top);
+                if has_caret {
+                    return super::ForegroundFocusState::ExternalTextInput;
+                }
+
+                let target_hwnd = if !gui.hwnd_focus.is_null() {
+                    gui.hwnd_focus
+                } else {
+                    fg
+                };
+                let mut buf = [0u16; 128];
+                let len = GetClassNameW(target_hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if len > 0 {
+                    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                    if is_text_input_class(&class_name) {
+                        return super::ForegroundFocusState::ExternalTextInput;
+                    }
+                }
+            }
+
+            // 2. Windows UI Automation check (covers Chrome, Edge, Electron, Discord, VS Code,
+            //    Antigravity, Slack, Notion, WinUI 3, etc. that render custom carets)
+            if uia_focused_element_is_editable() == Some(true) {
+                return super::ForegroundFocusState::ExternalTextInput;
+            }
+
+            super::ForegroundFocusState::ExternalNonInput
         }
     }
 

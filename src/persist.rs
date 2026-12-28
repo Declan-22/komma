@@ -134,6 +134,13 @@ pub struct VoiceTypingHistoryEntry {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceTypingReplacement {
+    pub id: i64,
+    pub trigger: String,
+    pub replacement: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TabTarget {
     Home,
@@ -446,6 +453,11 @@ impl Store {
                  id         INTEGER PRIMARY KEY AUTOINCREMENT,
                  text       TEXT NOT NULL,
                  created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS voice_typing_replacements (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 trigger     TEXT NOT NULL,
+                 replacement TEXT NOT NULL
              );"
         ))
         .expect("init komma db");
@@ -1515,6 +1527,52 @@ impl Store {
             text: trimmed.to_string(),
             created_at,
         }
+    }
+
+    // ---------- Voice Typing Replacements ----------
+
+    pub fn list_voice_typing_replacements(&self) -> Vec<VoiceTypingReplacement> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, trigger, replacement FROM voice_typing_replacements ORDER BY id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(VoiceTypingReplacement {
+                id: r.get(0)?,
+                trigger: r.get(1)?,
+                replacement: r.get(2)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn add_voice_typing_replacement(
+        &self,
+        trigger: &str,
+        replacement: &str,
+    ) -> VoiceTypingReplacement {
+        let trigger = trigger.trim();
+        let replacement = replacement.trim();
+        let _ = self.conn.execute(
+            "INSERT INTO voice_typing_replacements (trigger, replacement) VALUES (?1, ?2)",
+            rusqlite::params![trigger, replacement],
+        );
+        let id = self.conn.last_insert_rowid();
+        VoiceTypingReplacement {
+            id,
+            trigger: trigger.to_string(),
+            replacement: replacement.to_string(),
+        }
+    }
+
+    pub fn delete_voice_typing_replacement(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM voice_typing_replacements WHERE id = ?1", [id]);
     }
 }
 

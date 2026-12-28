@@ -118,8 +118,14 @@ impl DictationCapture {
         let a_bg = Arc::clone(&active);
         let m_bg = Arc::clone(&meter);
         let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
+        let mut mono_scratch = Vec::<f32>::with_capacity(4096);
 
-        let err_fn = |err| eprintln!("[komma::vt::mic] stream error: {err}");
+        let err_fn = |err| {
+            let msg = format!("{err}");
+            if !msg.contains("buffer underrun or overrun") {
+                eprintln!("[komma::vt::mic] stream error: {msg}");
+            }
+        };
 
         let stream = match sample_format {
             SampleFormat::F32 => device
@@ -129,7 +135,15 @@ impl DictationCapture {
                         if !a_bg.load(Ordering::Relaxed) {
                             return;
                         }
-                        ingest_pcm(data, channels, |x| x, &mut resampler, &s_bg, &m_bg);
+                        ingest_pcm(
+                            data,
+                            channels,
+                            |x| x,
+                            &mut mono_scratch,
+                            &mut resampler,
+                            &s_bg,
+                            &m_bg,
+                        );
                     },
                     err_fn,
                     None,
@@ -146,6 +160,7 @@ impl DictationCapture {
                             data,
                             channels,
                             |x| x as f32 / i16::MAX as f32,
+                            &mut mono_scratch,
                             &mut resampler,
                             &s_bg,
                             &m_bg,
@@ -166,6 +181,7 @@ impl DictationCapture {
                             data,
                             channels,
                             |x| (x as f32 - 32768.0) / 32768.0,
+                            &mut mono_scratch,
                             &mut resampler,
                             &s_bg,
                             &m_bg,
@@ -186,6 +202,7 @@ impl DictationCapture {
                             data,
                             channels,
                             |x| x as f32 / i32::MAX as f32,
+                            &mut mono_scratch,
                             &mut resampler,
                             &s_bg,
                             &m_bg,
@@ -275,6 +292,7 @@ fn ingest_pcm<T: Copy>(
     data: &[T],
     channels: usize,
     to_f32: impl Fn(T) -> f32,
+    mono: &mut Vec<f32>,
     resampler: &mut LinearResampler,
     out_buf: &Arc<Mutex<Vec<f32>>>,
     meter: &Arc<VoiceTypingMeter>,
@@ -284,7 +302,10 @@ fn ingest_pcm<T: Copy>(
     if frames == 0 {
         return;
     }
-    let mut mono = Vec::with_capacity(frames);
+    mono.clear();
+    if mono.capacity() < frames {
+        mono.reserve(frames - mono.capacity());
+    }
     let mut sum_sq = 0.0_f32;
     for frame in data.chunks_exact(ch) {
         let mut s = 0.0_f32;
@@ -298,10 +319,10 @@ fn ingest_pcm<T: Copy>(
     let rms = (sum_sq / frames as f32).sqrt();
     meter.push_rms(rms);
 
-    if let Ok(mut guard) = out_buf.lock() {
+    if let Ok(mut guard) = out_buf.try_lock() {
         // Cap a single dictation at 120 seconds to bound memory.
         if guard.len() < TARGET_SAMPLE_RATE as usize * 120 {
-            resampler.push_mono(&mono, &mut guard);
+            resampler.push_mono(mono, &mut guard);
         }
     }
 }
@@ -315,6 +336,7 @@ pub enum DictationResult {
 }
 
 enum WorkerCmd {
+    PreinitBackends,
     WarmUp {
         model_path: PathBuf,
     },
@@ -337,17 +359,14 @@ impl VoiceTypingAsrWorker {
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
         let _ = std::thread::Builder::new()
             .name("komma-vt-asr".into())
+            .stack_size(16 * 1024 * 1024)
             .spawn(move || worker_loop(rx));
         Self { tx }
     }
 
-    /// Pre-initialize Vulkan/CPU backends once on a background thread (0 MB VRAM).
-    pub fn preinit_backends() {
-        let _ = std::thread::Builder::new()
-            .name("komma-vt-backend-init".into())
-            .spawn(|| {
-                crate::transcribe::init_asr_backends();
-            });
+    /// Pre-initialize Vulkan/CPU backends once on the worker thread itself (0 MB VRAM).
+    pub fn preinit_backends(&self) {
+        let _ = self.tx.send(WorkerCmd::PreinitBackends);
     }
 
     /// Kick off model loading in parallel while the user is speaking.
@@ -382,7 +401,7 @@ struct LoadedAsr {
     path: PathBuf,
     // Drop session before model so native ggml resources tear down cleanly.
     session: Session,
-    _model: Model,
+    _model: Box<Model>,
 }
 
 fn load_model_and_session(model_path: &PathBuf) -> Result<LoadedAsr, String> {
@@ -401,11 +420,26 @@ fn load_model_and_session(model_path: &PathBuf) -> Result<LoadedAsr, String> {
     } else {
         ModelOptions::default()
     };
-    let model =
-        Model::load_with(model_path, &opts).map_err(|e| format!("Failed to load ASR model: {e}"))?;
+    eprintln!(
+        "[komma::vt::asr] loading {} (backend={:?}, no_mmap={})",
+        model_path.display(),
+        opts.backend,
+        opts.no_mmap
+    );
+    let model = Box::new(
+        Model::load_with(model_path, &opts)
+            .map_err(|e| format!("Failed to load ASR model: {e}"))?,
+    );
+    eprintln!(
+        "[komma::vt::asr] loaded arch={} variant={} backend={}",
+        model.arch(),
+        model.variant(),
+        model.backend()
+    );
     let session = model
         .session()
         .map_err(|e| format!("Failed to create ASR session: {e}"))?;
+    eprintln!("[komma::vt::asr] session ready");
     Ok(LoadedAsr {
         path: model_path.clone(),
         _model: model,
@@ -438,6 +472,9 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCmd>) {
         };
 
         match cmd {
+            WorkerCmd::PreinitBackends => {
+                crate::transcribe::init_asr_backends();
+            }
             WorkerCmd::Unload => {
                 if loaded.take().is_some() {
                     crate::transcribe::trim_working_set();
@@ -487,8 +524,10 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCmd>) {
                     continue;
                 };
 
+                eprintln!("[komma::vt::asr] running decode ({} samples)", trimmed.len());
                 match asr.session.run(trimmed, &run_opts) {
                     Ok(res) => {
+                        eprintln!("[komma::vt::asr] decode ok");
                         let cleaned = dictionary.apply(res.text.trim());
                         let final_text = cleaned.trim().to_string();
                         if final_text.is_empty() {

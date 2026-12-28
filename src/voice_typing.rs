@@ -378,6 +378,109 @@ pub fn build_chord_from_gpui(mods: gpui::Modifiers, key: Option<&str>) -> Vec<St
     keys
 }
 
+/// Apply saved Voice Typing phrase replacements (case-insensitive, word-boundary safe,
+/// longest trigger phrase first so multi-word triggers take priority).
+pub fn apply_voice_typing_replacements(
+    text: &str,
+    replacements: &[crate::persist::VoiceTypingReplacement],
+) -> String {
+    if text.is_empty() || replacements.is_empty() {
+        return text.to_string();
+    }
+    let mut rules: Vec<(&str, &str)> = replacements
+        .iter()
+        .map(|r| (r.trigger.trim(), r.replacement.as_str()))
+        .filter(|(t, _)| !t.is_empty())
+        .collect();
+    if rules.is_empty() {
+        return text.to_string();
+    }
+    rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut current = text.to_string();
+    for (trigger, replacement) in rules {
+        let trig_lower = trigger.to_ascii_lowercase();
+        let cur_lower = current.to_ascii_lowercase();
+        if !cur_lower.contains(&trig_lower) {
+            continue;
+        }
+        let mut out = String::with_capacity(current.len());
+        let mut pos = 0usize;
+        let bytes = current.as_bytes();
+        while let Some(rel) = cur_lower[pos..].find(&trig_lower) {
+            let start = pos + rel;
+            let end = start + trigger.len();
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                out.push_str(&current[pos..start]);
+                out.push_str(replacement);
+                pos = end;
+            } else {
+                out.push_str(&current[pos..start + 1]);
+                pos = start + 1;
+            }
+        }
+        out.push_str(&current[pos..]);
+        current = out;
+    }
+    current
+}
+
+/// Languages supported by Komma's multilingual Parakeet v3 voice typing model.
+pub const VOICE_TYPING_LANGUAGES: &[&str] = &[
+    "English",
+    "Bulgarian",
+    "Croatian",
+    "Czech",
+    "Danish",
+    "Dutch",
+    "Estonian",
+    "Finnish",
+    "French",
+    "German",
+    "Greek",
+    "Hungarian",
+    "Italian",
+    "Latvian",
+    "Lithuanian",
+    "Maltese",
+    "Polish",
+    "Portuguese",
+    "Romanian",
+    "Russian",
+    "Slovak",
+    "Slovenian",
+    "Spanish",
+    "Swedish",
+    "Ukrainian",
+];
+
+pub fn decode_voice_typing_languages(raw: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = raw {
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|l| l == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("English".to_string());
+    }
+    out
+}
+
+pub fn encode_voice_typing_languages(langs: &[String]) -> String {
+    langs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -299,7 +299,11 @@ pub enum SettingsModalControl {
     // Voice typing tab controls
     VoiceTypingEnableToggle,
     VoiceTypingShortcutsRow,
+    VoiceTypingReplaceRow,
     VoiceTypingBackButton,
+    VoiceTypingRepTriggerInput,
+    VoiceTypingRepValueInput,
+    VoiceTypingRepAddButton,
 }
 
 pub fn settings_modal_focus_ring(
@@ -341,9 +345,16 @@ pub fn settings_modal_focus_ring(
             VoiceTypingSubpage::Main => {
                 ring.push(SettingsModalControl::VoiceTypingEnableToggle);
                 ring.push(SettingsModalControl::VoiceTypingShortcutsRow);
+                ring.push(SettingsModalControl::VoiceTypingReplaceRow);
             }
             VoiceTypingSubpage::KeyboardShortcuts => {
                 ring.push(SettingsModalControl::VoiceTypingBackButton);
+            }
+            VoiceTypingSubpage::Replacements => {
+                ring.push(SettingsModalControl::VoiceTypingBackButton);
+                ring.push(SettingsModalControl::VoiceTypingRepTriggerInput);
+                ring.push(SettingsModalControl::VoiceTypingRepValueInput);
+                ring.push(SettingsModalControl::VoiceTypingRepAddButton);
             }
         },
     }

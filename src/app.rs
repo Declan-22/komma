@@ -46,7 +46,9 @@ pub fn run() {
                 let view = cx.new(move |cx| RootView::new(cx, store));
                 view.update(cx, |_root, cx| {
                     cx.observe_window_activation(window, |root, window, cx| {
-                        if window.is_window_active() {
+                        let active = window.is_window_active();
+                        root.set_window_active(active, cx);
+                        if active {
                             root.refresh_model_readiness(cx);
                             root.refresh_os_reduced_motion(cx);
                         }
