@@ -26,6 +26,7 @@ ort = "2.0.0-rc.10"
 # LLM enhancement runs in the isolated `komma-llm` workspace binary so `transcribe-cpp` and
 # `llama-cpp-2` never share a process or collide on `ggml` symbols.
 [target.'cfg(target_os = "windows")'.dependencies]
+gpui_windows = { git = "https://github.com/zed-industries/zed.git", rev = "91bf967e279fba3b326c096aeb66053cb2373547" }
 transcribe-cpp = { version = "0.6", features = ["vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

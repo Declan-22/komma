@@ -337,6 +337,7 @@ impl DirectXRenderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        let is_transparent = !matches!(background_appearance, WindowBackgroundAppearance::Opaque);
         self.pre_draw(&match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
@@ -388,7 +389,11 @@ impl DirectXRenderer {
                 )
             })?;
         }
-        self.present()
+        self.present()?;
+        if is_transparent {
+            crate::transparent_hit_test::on_transparent_present(self.hwnd);
+        }
+        Ok(())
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {

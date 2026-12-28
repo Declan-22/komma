@@ -194,6 +194,19 @@ fn hud_box(
         )
 }
 
+fn hit_test_sync_canvas(bounds: HudContainerBounds) -> AnyElement {
+    canvas(
+        move |_, _, _| {
+            let rects = bounds.visible_region_rects();
+            crate::voice_typing_os::update_hud_hit_test_regions(&rects);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
+}
+
 fn extract_win32_hwnd(window: &Window) -> Option<usize> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
@@ -296,7 +309,7 @@ impl VoiceTypingHudView {
                                 cx.background_executor()
                                     .timer(Duration::from_millis(16))
                                     .await;
-                                let keep_going = this
+                                let (keep_going, should_reveal) = this
                                     .update_in(cx, |hud: &mut Self, window, cx| {
                                         let now = Instant::now();
                                         let dt = now.saturating_duration_since(hud.last_tick_at);
@@ -310,24 +323,23 @@ impl VoiceTypingHudView {
                                                 r.clear_voice_typing_hud_handle();
                                             });
                                             window.remove_window();
-                                            return false;
+                                            return (false, false);
                                         }
 
-                                        if !hud.revealed {
+                                        let should_reveal = if !hud.revealed {
                                             hud.revealed = true;
-                                            crate::voice_typing_os::reveal_hud_window_no_activate();
-                                        }
-
-                                        let regions =
-                                            hud.container_bounds.visible_region_rects();
-                                        crate::voice_typing_os::update_hud_hit_test_regions(
-                                            &regions,
-                                        );
+                                            true
+                                        } else {
+                                            false
+                                        };
 
                                         cx.notify();
-                                        true
+                                        (true, should_reveal)
                                     })
-                                    .unwrap_or(false);
+                                    .unwrap_or((false, false));
+                                if should_reveal {
+                                    crate::voice_typing_os::reveal_hud_window_no_activate();
+                                }
                                 if !keep_going {
                                     break;
                                 }
@@ -956,7 +968,8 @@ impl Render for VoiceTypingHudView {
                 .flex_col()
                 .items_center()
                 .justify_end()
-                .pb(px(10.));
+                .pb(px(10.))
+                .child(hit_test_sync_canvas(self.container_bounds.clone()));
         }
         let track_primary = !(self.closing && root_op <= 0.01);
 
@@ -1027,6 +1040,7 @@ impl Render for VoiceTypingHudView {
             .justify_end()
             .pb(px(10.))
             .child(content)
+            .child(hit_test_sync_canvas(self.container_bounds.clone()))
     }
 }
 
@@ -1409,6 +1423,85 @@ mod tests {
                 .expect("headless window");
             let _ = win.update(cx, |_, window, _| window.remove_window());
 
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn prepaint_synchronously_updates_hit_test_regions_across_opacity_and_panel_transitions() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                            0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        cx.new(|_| {
+                            let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+                                text: "Hello world".into(),
+                            });
+                            hud.opacity = 0.0;
+                            hud.preview_dismissed = true;
+                            hud.displayed_upper = UpperPanel::None;
+                            hud.upper_op = 0.0;
+                            hud
+                        })
+                    },
+                )
+                .expect("headless window");
+
+            // Frame 1 (opacity 0.0): prepaint must synchronously sync an empty hit-test list.
+            let _ = crate::voice_typing_os::take_test_hit_test_regions();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            let synced_zero = crate::voice_typing_os::take_test_hit_test_regions()
+                .expect("prepaint should sync hit-test regions on zero-opacity frame");
+            assert!(synced_zero.is_empty());
+
+            // Frame 2 (visible bottom pill only): prepaint synchronously publishes 1 rect.
+            win.update(cx, |hud, _, _| {
+                hud.opacity = 1.0;
+            })
+            .unwrap();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            let synced_bottom = crate::voice_typing_os::take_test_hit_test_regions()
+                .expect("prepaint should sync bottom pill hit-test region");
+            assert_eq!(synced_bottom.len(), 1);
+            assert!(synced_bottom[0].width > 0.0 && synced_bottom[0].height > 0.0);
+
+            // Frame 3 (transition to History card): expanded bounds are synced on the very first frame.
+            win.update(cx, |hud, _, _| {
+                hud.mode = VoiceTypingHudMode::History;
+                hud.displayed_upper = UpperPanel::History;
+                hud.upper_op = 1.0;
+            })
+            .unwrap();
+            cx.update_window(win.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+            let synced_history = crate::voice_typing_os::take_test_hit_test_regions()
+                .expect("prepaint should sync expanded history card + bottom pill on first frame");
+            assert_eq!(synced_history.len(), 2);
+            assert!(
+                synced_history
+                    .iter()
+                    .all(|r| r.width > 0.0 && r.height > 0.0)
+            );
+
+            let _ = win.update(cx, |_, window, _| window.remove_window());
             cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());
             })
