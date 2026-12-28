@@ -5,6 +5,8 @@
 //!    so editing or checking them from Home or the Calendar popup stays 100% in sync with the note.
 //! 2. As standalone events in SQLite (`standalone_events`), created via `+ New` on Home.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, Timelike};
 
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, StandaloneEventRecord};
@@ -603,7 +605,7 @@ pub enum EventSource {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeEventItem {
     pub source: EventSource,
     pub title: String,
@@ -615,6 +617,311 @@ pub struct HomeEventItem {
     pub container_name: Option<String>,
     /// Stored `color` u32 from the owning Folder (preferred) or Space (resolved via `Theme::tag_color`).
     pub container_color: Option<u32>,
+}
+
+/// Maximum inclusive day span expanded into per-day buckets in [`ScheduledDateIndex`].
+/// Longer multi-day spans are routed into `overflow` and checked via `occurs_on(date)`.
+pub const DATE_INDEX_MAX_SPAN_DAYS: i64 = 366;
+
+/// Secondary date index over a sorted `Vec<HomeEventItem>` (`home_scheduled_cache`).
+///
+/// Lookups for a specific day inspect only that day's bucket plus the small `overflow`
+/// list for very long multi-day spans (> 366 days), preserving exact chronological order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScheduledDateIndex {
+    pub by_date: HashMap<NaiveDate, Vec<usize>>,
+    pub overflow: Vec<usize>,
+}
+
+impl ScheduledDateIndex {
+    pub fn from_items(items: &[HomeEventItem]) -> Self {
+        let mut index = Self::default();
+        for (idx, item) in items.iter().enumerate() {
+            index.insert_index(idx, item);
+        }
+        index
+    }
+
+    fn insert_index(&mut self, idx: usize, item: &HomeEventItem) {
+        let Some(sched) = item.schedule.as_ref() else {
+            return;
+        };
+        let start = sched.start_date;
+        let end = sched.effective_end_date();
+        let span_days = (end - start).num_days();
+        if span_days >= 0 && span_days < DATE_INDEX_MAX_SPAN_DAYS {
+            let mut d = start;
+            loop {
+                self.by_date.entry(d).or_default().push(idx);
+                if d >= end {
+                    break;
+                }
+                let Some(next) = d.succ_opt() else {
+                    break;
+                };
+                d = next;
+            }
+        } else {
+            self.overflow.push(idx);
+        }
+    }
+
+    fn insert_index_sorted(&mut self, idx: usize, item: &HomeEventItem) {
+        let Some(sched) = item.schedule.as_ref() else {
+            return;
+        };
+        let start = sched.start_date;
+        let end = sched.effective_end_date();
+        let span_days = (end - start).num_days();
+        if span_days >= 0 && span_days < DATE_INDEX_MAX_SPAN_DAYS {
+            let mut d = start;
+            loop {
+                let bucket = self.by_date.entry(d).or_default();
+                if let Err(pos) = bucket.binary_search(&idx) {
+                    bucket.insert(pos, idx);
+                }
+                if d >= end {
+                    break;
+                }
+                let Some(next) = d.succ_opt() else {
+                    break;
+                };
+                d = next;
+            }
+        } else if let Err(pos) = self.overflow.binary_search(&idx) {
+            self.overflow.insert(pos, idx);
+        }
+    }
+
+    fn remove_index(&mut self, idx: usize, item: &HomeEventItem) {
+        let Some(sched) = item.schedule.as_ref() else {
+            return;
+        };
+        let start = sched.start_date;
+        let end = sched.effective_end_date();
+        let span_days = (end - start).num_days();
+        if span_days >= 0 && span_days < DATE_INDEX_MAX_SPAN_DAYS {
+            let mut d = start;
+            loop {
+                let mut remove_bucket = false;
+                if let Some(bucket) = self.by_date.get_mut(&d) {
+                    if let Ok(pos) = bucket.binary_search(&idx) {
+                        bucket.remove(pos);
+                    }
+                    remove_bucket = bucket.is_empty();
+                }
+                if remove_bucket {
+                    self.by_date.remove(&d);
+                }
+                if d >= end {
+                    break;
+                }
+                let Some(next) = d.succ_opt() else {
+                    break;
+                };
+                d = next;
+            }
+        } else if let Ok(pos) = self.overflow.binary_search(&idx) {
+            self.overflow.remove(pos);
+        }
+    }
+
+    /// Return indices into `items` for all peer events occurring on `date`,
+    /// excluding `exclude_source` when provided, in ascending index order.
+    pub fn peer_indices_on_date(
+        &self,
+        items: &[HomeEventItem],
+        date: NaiveDate,
+        exclude_source: Option<&EventSource>,
+    ) -> Vec<usize> {
+        let bucket = self.by_date.get(&date).map(Vec::as_slice).unwrap_or(&[]);
+        if self.overflow.is_empty() {
+            return bucket
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    items
+                        .get(idx)
+                        .is_some_and(|item| exclude_source != Some(&item.source))
+                })
+                .collect();
+        }
+
+        let mut out = Vec::with_capacity(bucket.len());
+        let mut bi = 0;
+        let mut oi = 0;
+        while bi < bucket.len() && oi < self.overflow.len() {
+            let b_idx = bucket[bi];
+            let o_idx = self.overflow[oi];
+            if b_idx < o_idx {
+                if items
+                    .get(b_idx)
+                    .is_some_and(|item| exclude_source != Some(&item.source))
+                {
+                    out.push(b_idx);
+                }
+                bi += 1;
+            } else {
+                if let Some(item) = items.get(o_idx) {
+                    if exclude_source != Some(&item.source)
+                        && item.schedule.as_ref().is_some_and(|s| s.occurs_on(date))
+                    {
+                        out.push(o_idx);
+                    }
+                }
+                oi += 1;
+            }
+        }
+        while bi < bucket.len() {
+            let b_idx = bucket[bi];
+            if items
+                .get(b_idx)
+                .is_some_and(|item| exclude_source != Some(&item.source))
+            {
+                out.push(b_idx);
+            }
+            bi += 1;
+        }
+        while oi < self.overflow.len() {
+            let o_idx = self.overflow[oi];
+            if let Some(item) = items.get(o_idx) {
+                if exclude_source != Some(&item.source)
+                    && item.schedule.as_ref().is_some_and(|s| s.occurs_on(date))
+                {
+                    out.push(o_idx);
+                }
+            }
+            oi += 1;
+        }
+        out
+    }
+
+    /// Return references to all peer events occurring on `date`,
+    /// excluding `exclude_source` when provided, in ascending index order.
+    pub fn peers_on_date<'a>(
+        &self,
+        items: &'a [HomeEventItem],
+        date: NaiveDate,
+        exclude_source: Option<&EventSource>,
+    ) -> Vec<&'a HomeEventItem> {
+        self.peer_indices_on_date(items, date, exclude_source)
+            .into_iter()
+            .filter_map(|idx| items.get(idx))
+            .collect()
+    }
+}
+
+/// Extract a scheduled [`HomeEventItem`] from a single standalone SQLite event record.
+pub fn extract_scheduled_item_for_standalone(ev: &StandaloneEventRecord) -> Option<HomeEventItem> {
+    if ev.checkable {
+        return None;
+    }
+    let schedule = EventSchedule::parse(&ev.schedule_tag)?;
+    Some(HomeEventItem {
+        source: EventSource::Standalone(ev.id),
+        title: ev.title.clone(),
+        schedule: Some(schedule),
+        checkable: false,
+        checked: ev.checked,
+        meeting_title: None,
+        container_name: Some("Reminders".to_string()),
+        container_color: None,
+    })
+}
+
+fn extract_scheduled_items_for_meeting_with_maps(
+    m: &MeetingRecord,
+    folder_map: &HashMap<i64, (&str, u32)>,
+    space_map: &HashMap<i64, (&str, u32)>,
+    out: &mut Vec<HomeEventItem>,
+) {
+    let mut m_title: Option<String> = None;
+    let mut container: Option<(Option<String>, Option<u32>)> = None;
+    let mut seen_in_meeting: Option<std::collections::HashSet<(String, String)>> = None;
+
+    for (is_enhanced, src) in [
+        (false, m.raw_notes.as_str()),
+        (true, m.enhanced_notes.as_str()),
+    ] {
+        if src.trim().is_empty() {
+            continue;
+        }
+        for (block_idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed
+                .strip_prefix("@event ")
+                .or_else(|| trimmed.strip_prefix("- @event "))
+            else {
+                continue;
+            };
+            let (ev_checked, title, schedule, _trailing) = parse_event_line(rest);
+            let clean_title = strip_markdown_bold(&title);
+            if clean_title.trim().is_empty() {
+                continue;
+            }
+            let Some(sched) = schedule else {
+                continue;
+            };
+            let key = (clean_title.to_ascii_lowercase(), sched.to_tag_string());
+            let seen = seen_in_meeting.get_or_insert_with(std::collections::HashSet::new);
+            if !seen.insert(key) {
+                continue;
+            }
+            let resolved_title = m_title.get_or_insert_with(|| {
+                if m.title.trim().is_empty() {
+                    "Untitled note".to_string()
+                } else {
+                    m.title.clone()
+                }
+            });
+            let (container_name, container_color) = container.get_or_insert_with(|| {
+                if let Some(&(name, color)) =
+                    m.folder_id.and_then(|fid| folder_map.get(&fid))
+                {
+                    (Some(name.to_string()), Some(color))
+                } else if let Some(&(name, color)) = space_map.get(&m.space_id) {
+                    (Some(name.to_string()), Some(color))
+                } else {
+                    (None, None)
+                }
+            });
+            out.push(HomeEventItem {
+                source: EventSource::NoteBlock {
+                    meeting_id: m.id,
+                    is_enhanced,
+                    block_idx,
+                },
+                title: clean_title,
+                schedule: Some(sched),
+                checkable: ev_checked.is_some(),
+                checked: ev_checked.unwrap_or(false),
+                meeting_title: Some(resolved_title.clone()),
+                container_name: container_name.clone(),
+                container_color: *container_color,
+            });
+        }
+    }
+}
+
+/// Extract all scheduled [`HomeEventItem`]s from a single meeting (`raw_notes` and `enhanced_notes`).
+pub fn extract_scheduled_items_for_meeting(
+    m: &MeetingRecord,
+    spaces: &[SpaceRecord],
+    folders: &[FolderRecord],
+) -> Vec<HomeEventItem> {
+    let mut folder_map = HashMap::new();
+    if let Some(fid) = m.folder_id {
+        if let Some(f) = folders.iter().find(|f| f.id == fid) {
+            folder_map.insert(f.id, (f.name.as_str(), f.color));
+        }
+    }
+    let mut space_map = HashMap::new();
+    if let Some(s) = spaces.iter().find(|s| s.id == m.space_id) {
+        space_map.insert(s.id, (s.name.as_str(), s.color));
+    }
+    let mut out = Vec::new();
+    extract_scheduled_items_for_meeting_with_maps(m, &folder_map, &space_map, &mut out);
+    out
 }
 
 /// Scan all meetings (`raw_notes` and `enhanced_notes`) plus standalone SQLite events,
@@ -631,120 +938,132 @@ pub fn collect_scheduled_home_items(
     let mut scheduled = Vec::new();
 
     for ev in standalone {
-        if ev.checkable {
-            continue;
+        if let Some(item) = extract_scheduled_item_for_standalone(ev) {
+            scheduled.push(item);
         }
-        let Some(schedule) = EventSchedule::parse(&ev.schedule_tag) else {
-            continue;
-        };
-        scheduled.push(HomeEventItem {
-            source: EventSource::Standalone(ev.id),
-            title: ev.title.clone(),
-            schedule: Some(schedule),
-            checkable: false,
-            checked: ev.checked,
-            meeting_title: None,
-            container_name: Some("Reminders".to_string()),
-            container_color: None,
-        });
     }
 
-    let folder_map: std::collections::HashMap<i64, (&str, u32)> = folders
+    let folder_map: HashMap<i64, (&str, u32)> = folders
         .iter()
         .map(|f| (f.id, (f.name.as_str(), f.color)))
         .collect();
-    let space_map: std::collections::HashMap<i64, (&str, u32)> = spaces
+    let space_map: HashMap<i64, (&str, u32)> = spaces
         .iter()
         .map(|s| (s.id, (s.name.as_str(), s.color)))
         .collect();
 
     for m in meetings {
-        let mut m_title: Option<String> = None;
-        let mut container: Option<(Option<String>, Option<u32>)> = None;
-        let mut seen_in_meeting: Option<std::collections::HashSet<(String, String)>> = None;
-
-        for (is_enhanced, src) in [
-            (false, m.raw_notes.as_str()),
-            (true, m.enhanced_notes.as_str()),
-        ] {
-            if src.trim().is_empty() {
-                continue;
-            }
-            for (block_idx, line) in src.lines().enumerate() {
-                let trimmed = line.trim_start();
-                let Some(rest) = trimmed
-                    .strip_prefix("@event ")
-                    .or_else(|| trimmed.strip_prefix("- @event "))
-                else {
-                    continue;
-                };
-                let (ev_checked, title, schedule, _trailing) = parse_event_line(rest);
-                let clean_title = strip_markdown_bold(&title);
-                if clean_title.trim().is_empty() {
-                    continue;
-                }
-                let Some(sched) = schedule else {
-                    continue;
-                };
-                let key = (clean_title.to_ascii_lowercase(), sched.to_tag_string());
-                let seen = seen_in_meeting.get_or_insert_with(std::collections::HashSet::new);
-                if !seen.insert(key) {
-                    continue;
-                }
-                let resolved_title = m_title.get_or_insert_with(|| {
-                    if m.title.trim().is_empty() {
-                        "Untitled note".to_string()
-                    } else {
-                        m.title.clone()
-                    }
-                });
-                let (container_name, container_color) = container.get_or_insert_with(|| {
-                    if let Some(&(name, color)) =
-                        m.folder_id.and_then(|fid| folder_map.get(&fid))
-                    {
-                        (Some(name.to_string()), Some(color))
-                    } else if let Some(&(name, color)) = space_map.get(&m.space_id) {
-                        (Some(name.to_string()), Some(color))
-                    } else {
-                        (None, None)
-                    }
-                });
-                scheduled.push(HomeEventItem {
-                    source: EventSource::NoteBlock {
-                        meeting_id: m.id,
-                        is_enhanced,
-                        block_idx,
-                    },
-                    title: clean_title,
-                    schedule: Some(sched),
-                    checkable: ev_checked.is_some(),
-                    checked: ev_checked.unwrap_or(false),
-                    meeting_title: Some(resolved_title.clone()),
-                    container_name: container_name.clone(),
-                    container_color: *container_color,
-                });
-            }
-        }
+        extract_scheduled_items_for_meeting_with_maps(m, &folder_map, &space_map, &mut scheduled);
     }
 
     sort_scheduled_items(&mut scheduled);
     scheduled
 }
 
+fn scheduled_item_sort_cmp(a: &HomeEventItem, b: &HomeEventItem) -> std::cmp::Ordering {
+    let ka = a
+        .schedule
+        .as_ref()
+        .map(|s| s.sort_key())
+        .unwrap_or((NaiveDate::MAX, u32::MAX));
+    let kb = b
+        .schedule
+        .as_ref()
+        .map(|s| s.sort_key())
+        .unwrap_or((NaiveDate::MAX, u32::MAX));
+    ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+}
+
 fn sort_scheduled_items(scheduled: &mut [HomeEventItem]) {
-    scheduled.sort_by(|a, b| {
-        let ka = a
-            .schedule
-            .as_ref()
-            .map(|s| s.sort_key())
-            .unwrap_or((NaiveDate::MAX, u32::MAX));
-        let kb = b
-            .schedule
-            .as_ref()
-            .map(|s| s.sort_key())
-            .unwrap_or((NaiveDate::MAX, u32::MAX));
-        ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
-    });
+    scheduled.sort_by(scheduled_item_sort_cmp);
+}
+
+fn replace_matching_scheduled_items(
+    cache: &mut Vec<HomeEventItem>,
+    index: &mut ScheduledDateIndex,
+    matches: impl Fn(&HomeEventItem) -> bool,
+    mut replacement: Vec<HomeEventItem>,
+) {
+    let matching_indices: Vec<usize> = cache
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| matches(item).then_some(i))
+        .collect();
+
+    // Fast path: 1-for-1 replacement whose sort position does not cross neighbors.
+    if matching_indices.len() == 1 && replacement.len() == 1 {
+        let idx = matching_indices[0];
+        let new_item = &replacement[0];
+        let fits_prev = idx == 0
+            || scheduled_item_sort_cmp(&cache[idx - 1], new_item) != std::cmp::Ordering::Greater;
+        let fits_next = idx + 1 >= cache.len()
+            || scheduled_item_sort_cmp(new_item, &cache[idx + 1]) != std::cmp::Ordering::Greater;
+        if fits_prev && fits_next {
+            let new_item = replacement.pop().unwrap();
+            let old_item = std::mem::replace(&mut cache[idx], new_item);
+            if old_item.schedule != cache[idx].schedule {
+                index.remove_index(idx, &old_item);
+                index.insert_index_sorted(idx, &cache[idx]);
+            }
+            return;
+        }
+    }
+
+    if matching_indices.is_empty() && replacement.is_empty() {
+        return;
+    }
+
+    let first_removed = matching_indices.first().copied();
+    cache.retain(|item| !matches(item));
+    if !replacement.is_empty() {
+        if let Some(pos) = first_removed {
+            let insert_at = pos.min(cache.len());
+            cache.splice(insert_at..insert_at, replacement);
+        } else {
+            cache.extend(replacement);
+        }
+    }
+    sort_scheduled_items(cache);
+    *index = ScheduledDateIndex::from_items(cache);
+}
+
+/// Incrementally update `cache` and `index` for a single modified meeting without
+/// rescanning any other meetings or standalone events.
+pub fn upsert_scheduled_items_for_meeting(
+    cache: &mut Vec<HomeEventItem>,
+    index: &mut ScheduledDateIndex,
+    meeting: &MeetingRecord,
+    spaces: &[SpaceRecord],
+    folders: &[FolderRecord],
+) {
+    let mid = meeting.id;
+    let extracted = extract_scheduled_items_for_meeting(meeting, spaces, folders);
+    replace_matching_scheduled_items(
+        cache,
+        index,
+        |item| matches!(item.source, EventSource::NoteBlock { meeting_id, .. } if meeting_id == mid),
+        extracted,
+    );
+}
+
+/// Incrementally update `cache` and `index` for a single modified or newly created
+/// standalone event without rescanning any meetings or other standalone events.
+pub fn upsert_scheduled_item_for_standalone(
+    cache: &mut Vec<HomeEventItem>,
+    index: &mut ScheduledDateIndex,
+    standalone_id: i64,
+    ev: Option<&StandaloneEventRecord>,
+) {
+    let extracted: Vec<HomeEventItem> = ev
+        .and_then(extract_scheduled_item_for_standalone)
+        .into_iter()
+        .collect();
+    replace_matching_scheduled_items(
+        cache,
+        index,
+        |item| item.source == EventSource::Standalone(standalone_id),
+        extracted,
+    );
 }
 
 /// Scan all meetings (preferring `enhanced_notes` when non-empty, otherwise `raw_notes`)
@@ -2463,5 +2782,193 @@ mod tests {
             let _ = parse_at_date_suggestions("yesterday", boundary);
             let _ = parse_at_date_suggestions("next week", boundary);
         }
+    }
+
+    fn make_test_meeting(
+        id: i64,
+        title: &str,
+        raw_notes: &str,
+        enhanced_notes: &str,
+        space_id: i64,
+        folder_id: Option<i64>,
+    ) -> MeetingRecord {
+        MeetingRecord {
+            id,
+            space_id,
+            folder_id,
+            title: title.to_string(),
+            created_at: 0,
+            participants: String::new(),
+            participant_count: 0,
+            raw_notes: raw_notes.to_string(),
+            enhanced_notes: enhanced_notes.to_string(),
+            template_id: "default".to_string(),
+            restricted_speaker_ids: Vec::new(),
+            expected_speakers: None,
+            speaker_names: Vec::new(),
+            first_transcript_text: String::new(),
+        }
+    }
+
+    fn make_test_standalone(
+        id: i64,
+        title: &str,
+        schedule_tag: &str,
+        checkable: bool,
+        checked: bool,
+    ) -> StandaloneEventRecord {
+        StandaloneEventRecord {
+            id,
+            title: title.to_string(),
+            schedule_tag: schedule_tag.to_string(),
+            checkable,
+            checked,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn scheduled_date_index_queries_single_multi_and_overflow_spans_in_order() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 6, 11).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 6, 12).unwrap();
+        let overflow_start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let overflow_end = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(); // > 366 days
+
+        let spaces = vec![SpaceRecord {
+            id: 1,
+            name: "Work".to_string(),
+            icon: String::new(),
+            color: 0x112233,
+            description: String::new(),
+            default_template: String::new(),
+        }];
+        let folders: Vec<FolderRecord> = Vec::new();
+        let standalone = vec![
+            make_test_standalone(1, "Multi-Year Sabbatical", "2025-01-01..2027-01-01", false, false),
+            make_test_standalone(2, "Morning Standup", "2026-06-10 09:00-09:30", false, false),
+            make_test_standalone(3, "Conference", "2026-06-10..2026-06-12", false, false),
+        ];
+        let meetings = vec![make_test_meeting(
+            10,
+            "Sync",
+            "@event [2026-06-10 14:00-15:00] Design Review",
+            "",
+            1,
+            None,
+        )];
+
+        let items = collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+        let index = ScheduledDateIndex::from_items(&items);
+
+        // Long span (> 366 days) goes to overflow, not per-day buckets.
+        assert_eq!(index.overflow.len(), 1);
+        assert_eq!(items[index.overflow[0]].title, "Multi-Year Sabbatical");
+        assert!(!index.by_date.contains_key(&overflow_start));
+        assert!(!index.by_date.contains_key(&overflow_end));
+
+        // Parity with linear scan on every queried day, with and without source exclusion.
+        for day in [d1, d2, d3, NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(), NaiveDate::from_ymd_opt(2028, 1, 1).unwrap()] {
+            for excl in [None, Some(EventSource::Standalone(2)), Some(EventSource::Standalone(1))] {
+                let expected: Vec<&HomeEventItem> = items
+                    .iter()
+                    .filter(|it| {
+                        excl.as_ref() != Some(&it.source)
+                            && it.schedule.as_ref().is_some_and(|s| s.occurs_on(day))
+                    })
+                    .collect();
+                let actual = index.peers_on_date(&items, day, excl.as_ref());
+                assert_eq!(actual, expected, "mismatch on {day} excl={excl:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_meeting_and_standalone_updates_match_full_collection() {
+        let spaces = vec![SpaceRecord {
+            id: 1,
+            name: "Work".to_string(),
+            icon: String::new(),
+            color: 0x336699,
+            description: String::new(),
+            default_template: String::new(),
+        }];
+        let folders = vec![FolderRecord {
+            id: 10,
+            space_id: 1,
+            name: "Projects".to_string(),
+            icon: String::new(),
+            color: 0x996633,
+            description: String::new(),
+            default_template: String::new(),
+        }];
+        let mut standalone = vec![
+            make_test_standalone(1, "Dentist", "2026-06-10 10:00-11:00", false, false),
+            make_test_standalone(2, "Flight", "2026-06-15 08:00-12:00", false, false),
+        ];
+        let mut meetings = vec![
+            make_test_meeting(
+                100,
+                "Sprint",
+                "@event [2026-06-10 09:00-09:30] Standup\n@event [2026-06-11 13:00] Retro",
+                "",
+                1,
+                Some(10),
+            ),
+            make_test_meeting(
+                200,
+                "Other",
+                "@event [2026-06-10 16:00] Wrap-up",
+                "",
+                1,
+                None,
+            ),
+        ];
+
+        let mut cache = collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+        let mut index = ScheduledDateIndex::from_items(&cache);
+
+        let assert_parity = |cache: &[HomeEventItem],
+                             index: &ScheduledDateIndex,
+                             meetings: &[MeetingRecord],
+                             standalone: &[StandaloneEventRecord]| {
+            let full = collect_scheduled_home_items(meetings, standalone, &spaces, &folders);
+            assert_eq!(cache, full.as_slice());
+            let full_idx = ScheduledDateIndex::from_items(&full);
+            assert_eq!(index, &full_idx);
+        };
+
+        // 1) In-place time edit on a single standalone event (same sort slot)
+        standalone[0].schedule_tag = "2026-06-10 10:15-11:15".to_string();
+        upsert_scheduled_item_for_standalone(&mut cache, &mut index, 1, Some(&standalone[0]));
+        assert_parity(&cache, &index, &meetings, &standalone);
+
+        // 2) Move standalone event across dates (sort position shifts)
+        standalone[0].schedule_tag = "2026-06-20 10:15-11:15".to_string();
+        upsert_scheduled_item_for_standalone(&mut cache, &mut index, 1, Some(&standalone[0]));
+        assert_parity(&cache, &index, &meetings, &standalone);
+
+        // 3) Add a new standalone event incrementally
+        standalone.push(make_test_standalone(
+            3,
+            "Lunch",
+            "2026-06-10 12:00-13:00",
+            false,
+            false,
+        ));
+        upsert_scheduled_item_for_standalone(&mut cache, &mut index, 3, standalone.last());
+        assert_parity(&cache, &index, &meetings, &standalone);
+
+        // 4) Edit meeting raw_notes (move one event, remove another, add duplicate in enhanced_notes)
+        meetings[0].raw_notes = "@event [2026-06-12 09:30-10:00] Standup Updated".to_string();
+        meetings[0].enhanced_notes =
+            "@event [2026-06-12 09:30-10:00] Standup Updated".to_string();
+        upsert_scheduled_items_for_meeting(&mut cache, &mut index, &meetings[0], &spaces, &folders);
+        assert_parity(&cache, &index, &meetings, &standalone);
+
+        // 5) Clear schedule on a meeting event (item removed from cache & date index)
+        meetings[1].raw_notes = "No longer an event".to_string();
+        upsert_scheduled_items_for_meeting(&mut cache, &mut index, &meetings[1], &spaces, &folders);
+        assert_parity(&cache, &index, &meetings, &standalone);
     }
 }

@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -87,8 +88,9 @@ use crate::diarize::{
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
-    EventSchedule, EventSource, HomeEventItem, collect_scheduled_home_items,
-    update_note_markdown_block,
+    EventSchedule, EventSource, HomeEventItem, ScheduledDateIndex, collect_scheduled_home_items,
+    update_note_markdown_block, upsert_scheduled_item_for_standalone,
+    upsert_scheduled_items_for_meeting,
 };
 use crate::icons::{
     FILLED_ICONS, ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY,
@@ -113,6 +115,71 @@ use crate::transcribe::{RecordingSession, TranscriptEvent};
 pub const TAB_FALLBACK_WIDTH: f32 = 128.0;
 const MAX_UNDO_HISTORY: usize = 200;
 const SAVE_DEBOUNCE_MS: u64 = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EventSpanGeometryKey {
+    block_idx: usize,
+    text_hash: u64,
+    heading_level: u8,
+    event_span: (usize, usize),
+    wrap_width_bits: u32,
+    ui_scale_bits: u32,
+}
+
+impl EventSpanGeometryKey {
+    fn new(
+        block_idx: usize,
+        text: &str,
+        heading_level: u8,
+        event_span: (usize, usize),
+        wrap_width: f32,
+        ui_scale: f32,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            block_idx,
+            text_hash: hasher.finish(),
+            heading_level,
+            event_span,
+            wrap_width_bits: if wrap_width > 10.0 {
+                wrap_width.to_bits()
+            } else {
+                0
+            },
+            ui_scale_bits: ui_scale.to_bits(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedEventSpanGeometry {
+    key: EventSpanGeometryKey,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    line_h: f32,
+}
+
+impl CachedEventSpanGeometry {
+    fn hit_test(&self, ox: f32, oy: f32, px_x: f32, px_y: f32) -> Option<(f32, f32)> {
+        let rel_x = px_x - ox;
+        let rel_y = px_y - oy;
+        let hit = if (self.y0 - self.y1).abs() < 1.0 {
+            rel_y >= self.y0 && rel_y < self.y0 + self.line_h && rel_x >= self.x0 && rel_x <= self.x1
+        } else {
+            (rel_y >= self.y0 && rel_y < self.y0 + self.line_h && rel_x >= self.x0)
+                || (rel_y >= self.y1 && rel_y < self.y1 + self.line_h && rel_x <= self.x1)
+                || (rel_y >= self.y0 + self.line_h && rel_y < self.y1)
+        };
+        if hit {
+            Some((ox + self.x0, oy + self.y1 + self.line_h + 6.0))
+        } else {
+            None
+        }
+    }
+}
 
 /// Maximum per-tick delta time (50ms) for scroll animations so stalls never cause large jumps.
 const SCROLL_ANIM_MAX_DT: f32 = 0.05;
@@ -576,6 +643,7 @@ pub struct RootView {
     at_menu: Option<AtMenuState>,
     last_at_menu: Option<(AtMenuState, Vec<crate::events::DateSuggestion>)>,
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    event_span_geometry_cache: RefCell<HashMap<usize, CachedEventSpanGeometry>>,
     title_cursor: usize,
     title_anchor: Option<usize>,
     title_selecting: bool,
@@ -699,6 +767,7 @@ pub struct RootView {
     // Offline Events & Home Calendar state
     standalone_events: Vec<StandaloneEventRecord>,
     home_scheduled_cache: Vec<HomeEventItem>,
+    home_scheduled_date_index: ScheduledDateIndex,
     home_events_dirty: bool,
     home_calendar_date: chrono::NaiveDate,
     home_week_prev_start: Option<chrono::NaiveDate>,
@@ -970,6 +1039,7 @@ impl RootView {
             speaker_merge_modal: None,
             standalone_events,
             home_scheduled_cache: Vec::new(),
+            home_scheduled_date_index: ScheduledDateIndex::default(),
             home_events_dirty: true,
             home_calendar_date,
             home_week_prev_start: None,
@@ -1045,6 +1115,7 @@ impl RootView {
             at_menu: None,
             last_at_menu: None,
             block_text_bounds: Rc::new(RefCell::new(HashMap::new())),
+            event_span_geometry_cache: RefCell::new(HashMap::new()),
             title_cursor: 0,
             title_anchor: None,
             title_selecting: false,
@@ -1252,6 +1323,20 @@ impl RootView {
     fn mark_home_events_dirty(&mut self) {
         self.home_events_dirty = true;
         self.meetings_rev = self.meetings_rev.wrapping_add(1);
+    }
+
+    /// Rebuild `home_scheduled_cache` and its `home_scheduled_date_index` from
+    /// scratch and mark the cache clean.
+    fn rebuild_home_scheduled_cache(&mut self) {
+        self.home_scheduled_cache = collect_scheduled_home_items(
+            &self.meetings,
+            &self.standalone_events,
+            &self.spaces,
+            &self.folders,
+        );
+        self.home_scheduled_date_index =
+            ScheduledDateIndex::from_items(&self.home_scheduled_cache);
+        self.home_events_dirty = false;
     }
 
     fn bump_transcript_segments_gen(&mut self) {
@@ -3922,10 +4007,12 @@ impl RootView {
     fn invalidate_note_block_layout(&self) {
         self.block_row_heights.borrow_mut().clear();
         self.block_text_bounds.borrow_mut().clear();
+        self.event_span_geometry_cache.borrow_mut().clear();
     }
 
     fn invalidate_note_block_height(&self, idx: usize) {
         self.block_row_heights.borrow_mut().remove(&idx);
+        self.event_span_geometry_cache.borrow_mut().remove(&idx);
     }
 
     fn scroll_note_block_into_view(&mut self, target_idx: usize, window: &Window) {
@@ -5593,14 +5680,19 @@ impl RootView {
             if click_count == 2 {
                 self.note_doc.select_word_at(idx, col);
                 self.note_selecting = false;
-            } else if click_count == 1
-                && !shift
-                && self.is_pos_in_event_span(idx, click_x, click_y, window).is_some()
-            {
+            } else if let Some(anchor_pos) = if click_count == 1 && !shift {
+                self.is_pos_in_event_span(idx, click_x, click_y, window)
+            } else {
+                None
+            } {
                 // Act like a clickable button: open the event popover WITHOUT placing a text caret inside `@date`.
-                let anchor_pos = self.is_pos_in_event_span(idx, click_x, click_y, window);
                 self.note_selecting = false;
-                self.open_event_modal_for_current_note_block_at(idx, false, anchor_pos, cx);
+                self.open_event_modal_for_current_note_block_at(
+                    idx,
+                    false,
+                    Some(anchor_pos),
+                    cx,
+                );
                 return;
             } else {
                 self.note_doc.set_cursor(idx, col, shift);
@@ -5623,10 +5715,17 @@ impl RootView {
         let b = self.note_doc.blocks.get(idx)?;
         let (es, ee) = b.event_span?;
         let (ox, oy, w, _) = self.block_text_bounds.borrow().get(&idx).copied()?;
-        let rel_x = px_x - ox;
-        let rel_y = px_y - oy;
         let scale = window.rem_size().as_f32() / 16.0;
-        let (base_size, base_line_h, weight) = match b.kind.heading_level() {
+        let heading_level = b.kind.heading_level();
+        let key = EventSpanGeometryKey::new(idx, &b.text, heading_level, (es, ee), w, scale);
+
+        if let Some(cached) = self.event_span_geometry_cache.borrow().get(&idx).copied() {
+            if cached.key == key {
+                return cached.hit_test(ox, oy, px_x, px_y);
+            }
+        }
+
+        let (base_size, base_line_h, weight) = match heading_level {
             1 => (17.5, 26.0, FontWeight::BOLD),
             2 => (15.0, 23.0, FontWeight::SEMIBOLD),
             _ => (14.5, 22.0, FontWeight::NORMAL),
@@ -5663,20 +5762,18 @@ impl RootView {
         let wl = lines.first()?;
         let p0 = wl.position_for_index(s_b, px(line_h))?;
         let p1 = wl.position_for_index(e_b, px(line_h))?;
-        let (x0, y0) = (p0.x.as_f32(), p0.y.as_f32());
-        let (x1, y1) = (p1.x.as_f32(), p1.y.as_f32());
-        let hit = if (y0 - y1).abs() < 1.0 {
-            rel_y >= y0 && rel_y < y0 + line_h && rel_x >= x0 && rel_x <= x1
-        } else {
-            (rel_y >= y0 && rel_y < y0 + line_h && rel_x >= x0)
-                || (rel_y >= y1 && rel_y < y1 + line_h && rel_x <= x1)
-                || (rel_y >= y0 + line_h && rel_y < y1)
+        let cached = CachedEventSpanGeometry {
+            key,
+            x0: p0.x.as_f32(),
+            y0: p0.y.as_f32(),
+            x1: p1.x.as_f32(),
+            y1: p1.y.as_f32(),
+            line_h,
         };
-        if hit {
-            Some((ox + x0, oy + y1 + line_h + 6.0))
-        } else {
-            None
-        }
+        self.event_span_geometry_cache
+            .borrow_mut()
+            .insert(idx, cached);
+        cached.hit_test(ox, oy, px_x, px_y)
     }
 
     pub fn update_event_span_hover(
@@ -6257,13 +6354,7 @@ impl RootView {
         self.toolbar_tooltip_display = None;
         self.toolbar_tooltip_progress = 0.0;
         if self.home_events_dirty {
-            self.home_scheduled_cache = collect_scheduled_home_items(
-                &self.meetings,
-                &self.standalone_events,
-                &self.spaces,
-                &self.folders,
-            );
-            self.home_events_dirty = false;
+            self.rebuild_home_scheduled_cache();
         }
         let has_blk = st.day_block_range().is_some();
         let (s_mins, e_mins) = st
@@ -6459,56 +6550,8 @@ impl RootView {
         let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
         let px_per_min = (TIMELINE_HOUR_H_REM * scale) / 60.0;
         let raw_mins = (mouse_y - m.timeline_origin_y.get()) / px_per_min;
-        let snap15 = |v: f32| -> i32 { ((v / 15.0).round() as i32) * 15 };
-
-        let is_multi = m.end_date.is_some_and(|ed| ed > m.start_date);
-        let cur_start = (m.start_hour * 60 + m.start_min) as i32;
-        let cur_end = if m.has_end_time {
-            ((m.end_hour * 60 + m.end_min) as i32).max(if is_multi { 15 } else { cur_start + 15 })
-        } else {
-            (cur_start + 60).min(24 * 60)
-        };
-
-        let (vis_start, vis_end) = match mode {
-            TimelineDragMode::Move {
-                grab_offset_mins,
-                duration_mins,
-            } => {
-                let dur = duration_mins.clamp(15, 24 * 60);
-                let s = snap15(raw_mins - grab_offset_mins as f32).clamp(0, 24 * 60 - dur);
-                let e = s + dur;
-                m.has_time = true;
-                m.start_hour = (s / 60).clamp(0, 23) as u32;
-                m.start_min = (s % 60).clamp(0, 59) as u32;
-                let ce = e.min(23 * 60 + 59);
-                m.end_hour = (ce / 60).clamp(0, 23) as u32;
-                m.end_min = (ce % 60).clamp(0, 59) as u32;
-                (s, e)
-            }
-            TimelineDragMode::ResizeTop => {
-                let upper = if is_multi {
-                    23 * 60 + 45
-                } else {
-                    (cur_end - 15).max(0)
-                };
-                let s = snap15(raw_mins).clamp(0, upper);
-                m.has_time = true;
-                if !is_multi {
-                    m.has_end_time = true;
-                }
-                m.start_hour = (s / 60).clamp(0, 23) as u32;
-                m.start_min = (s % 60).clamp(0, 59) as u32;
-                (s, if is_multi { 24 * 60 } else { cur_end })
-            }
-            TimelineDragMode::ResizeBottom => {
-                let lower = if is_multi { 15 } else { (cur_start + 15).min(24 * 60) };
-                let e = snap15(raw_mins).clamp(lower, 24 * 60);
-                m.has_end_time = true;
-                let ce = e.min(23 * 60 + 59);
-                m.end_hour = (ce / 60).clamp(0, 23) as u32;
-                m.end_min = (ce % 60).clamp(0, 59) as u32;
-                (if is_multi { 0 } else { cur_start }, e)
-            }
+        let Some((vis_start, vis_end)) = m.apply_timeline_drag(mode, raw_mins) else {
+            return;
         };
 
         m.sync_query_from_schedule();
@@ -6613,12 +6656,18 @@ impl RootView {
     }
 
     /// Persist edits from `modal` without closing the event popover.
-    fn persist_event_modal(&mut self, modal: &mut EventModalState) {
+    ///
+    /// Returns `true` if data was written/created, or `false` when an existing
+    /// `EventSource` had no net change (or a new standalone event had an empty title).
+    fn persist_event_modal(&mut self, modal: &mut EventModalState) -> bool {
         if modal.query_dirty {
             let today = Local::now().date_naive();
             if let Ok(parsed) = crate::events::validate_at_date_query(modal.query.as_str(), today) {
                 modal.apply_schedule(&parsed);
             }
+        }
+        if modal.source.is_some() && !modal.is_dirty() {
+            return false;
         }
         let title = modal.title.as_str().trim().to_string();
         let sched = modal.to_schedule();
@@ -6626,14 +6675,24 @@ impl RootView {
 
         match modal.source {
             None => {
-                if !title.is_empty() {
-                    self.store.create_standalone_event(
-                        &title,
-                        &tag_str,
-                        modal.checkable,
-                        modal.checked,
+                if title.is_empty() {
+                    return false;
+                }
+                let new_id = self.store.create_standalone_event(
+                    &title,
+                    &tag_str,
+                    modal.checkable,
+                    modal.checked,
+                );
+                self.standalone_events = self.store.list_standalone_events();
+                if !self.home_events_dirty {
+                    let ev = self.standalone_events.iter().find(|e| e.id == new_id);
+                    upsert_scheduled_item_for_standalone(
+                        &mut self.home_scheduled_cache,
+                        &mut self.home_scheduled_date_index,
+                        new_id,
+                        ev,
                     );
-                    self.standalone_events = self.store.list_standalone_events();
                 }
             }
             Some(EventSource::Standalone(id)) => {
@@ -6650,6 +6709,15 @@ impl RootView {
                     modal.checked,
                 );
                 self.standalone_events = self.store.list_standalone_events();
+                if !self.home_events_dirty {
+                    let ev = self.standalone_events.iter().find(|e| e.id == id);
+                    upsert_scheduled_item_for_standalone(
+                        &mut self.home_scheduled_cache,
+                        &mut self.home_scheduled_date_index,
+                        id,
+                        ev,
+                    );
+                }
             }
             Some(EventSource::NoteBlock {
                 meeting_id,
@@ -6666,6 +6734,7 @@ impl RootView {
                 } else {
                     None
                 };
+                let mut updated_meeting = false;
                 if !is_enhanced && self.active_meeting_id == Some(meeting_id) {
                     if let Some(b) = self.note_doc.blocks.get_mut(block_idx) {
                         let (before, after) = b.split_event_text();
@@ -6700,6 +6769,7 @@ impl RootView {
                     self.pending_saves.take_all();
                     if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
                         m.raw_notes = updated.clone();
+                        updated_meeting = true;
                     }
                     self.store.update_meeting_raw_notes(meeting_id, &updated);
                     let end_col = self
@@ -6740,10 +6810,25 @@ impl RootView {
                         m.raw_notes = updated.clone();
                         self.store.update_meeting_raw_notes(meeting_id, &updated);
                     }
+                    updated_meeting = true;
+                }
+                if updated_meeting {
+                    self.meetings_rev = self.meetings_rev.wrapping_add(1);
+                    if !self.home_events_dirty {
+                        if let Some(m) = self.meetings.iter().find(|m| m.id == meeting_id) {
+                            upsert_scheduled_items_for_meeting(
+                                &mut self.home_scheduled_cache,
+                                &mut self.home_scheduled_date_index,
+                                m,
+                                &self.spaces,
+                                &self.folders,
+                            );
+                        }
+                    }
                 }
             }
         }
-        self.mark_home_events_dirty();
+        true
     }
 
     /// Click a peer timeblock inside the event popover: persist current edits, open the clicked
@@ -6792,11 +6877,13 @@ impl RootView {
                 switched_meeting = true;
                 self.open_or_focus(TabTarget::Meeting(meeting_id), cx);
                 self.block_text_bounds.borrow_mut().clear();
+                self.event_span_geometry_cache.borrow_mut().clear();
                 self.enhanced_text_bounds.borrow_mut().clear();
             }
             if self.view_mode != target_mode {
                 self.view_mode = target_mode;
                 self.block_text_bounds.borrow_mut().clear();
+                self.event_span_geometry_cache.borrow_mut().clear();
                 self.enhanced_text_bounds.borrow_mut().clear();
                 switched_meeting = true;
             }
@@ -6805,14 +6892,11 @@ impl RootView {
             }
         }
 
-        // Refresh scheduled events cache so the old event appears immediately as a peer
-        self.home_scheduled_cache = collect_scheduled_home_items(
-            &self.meetings,
-            &self.standalone_events,
-            &self.spaces,
-            &self.folders,
-        );
-        self.home_events_dirty = false;
+        // Only rebuild if dirtied externally; persist_event_modal keeps the cache & index
+        // synchronized incrementally for single-event edits and skips no-ops entirely.
+        if self.home_events_dirty {
+            self.rebuild_home_scheduled_cache();
+        }
 
         let mut next = EventModalState::from_item(
             item.source.clone(),
@@ -14620,6 +14704,7 @@ impl Render for RootView {
 
         // Keep event popover fade, suggestions, multi-day toggle, and all-day banner heights smoothly synced
         let ep_modal_fade = self.fade("ep-modal-fade");
+        let mut cached_ep_peer_indices: Option<Vec<usize>> = None;
         if let Some(mut m) = self.event_modal.clone() {
             // If we just switched to a peer event in a note, wait until that block's screen bounds
             // are painted, then smoothly slide the popover to the new event's screen position.
@@ -14693,18 +14778,22 @@ impl Render for RootView {
                 && m.view_date >= m.start_date
                 && m.view_date <= m.end_date.filter(|&ed| ed > m.start_date).unwrap_or(m.start_date);
             let show_active_ad = active_occurs && m.day_block_range().is_none();
-            let peer_ad_count = self
-                .home_scheduled_cache
+            let peer_indices = self.home_scheduled_date_index.peer_indices_on_date(
+                &self.home_scheduled_cache,
+                m.view_date,
+                m.source.as_ref(),
+            );
+            let peer_ad_count = peer_indices
                 .iter()
+                .filter_map(|&idx| self.home_scheduled_cache.get(idx))
                 .filter(|item| {
-                    m.source.as_ref() != Some(&item.source)
-                        && item.schedule.as_ref().is_some_and(|s| {
-                            s.occurs_on(m.view_date)
-                                && peer_day_block_range(s, m.view_date).is_none()
-                        })
+                    item.schedule
+                        .as_ref()
+                        .is_some_and(|s| peer_day_block_range(s, m.view_date).is_none())
                 })
                 .take(2)
                 .count();
+            cached_ep_peer_indices = Some(peer_indices);
             let ad_rows = usize::from(show_active_ad) + peer_ad_count;
             let target_ad_h = if ad_rows == 0 {
                 0.0
@@ -14915,13 +15004,8 @@ impl Render for RootView {
         }
 
         if Self::should_refresh_home_events(on_home, self.home_events_dirty) {
-            self.home_scheduled_cache = collect_scheduled_home_items(
-                &self.meetings,
-                &self.standalone_events,
-                &self.spaces,
-                &self.folders,
-            );
-            self.home_events_dirty = false;
+            self.rebuild_home_scheduled_cache();
+            cached_ep_peer_indices = None;
         }
 
         if on_home {
@@ -15645,11 +15729,24 @@ impl Render for RootView {
                         .filter(|_| ep_modal_fade > 0.005)
                 }),
                 |el, modal| {
+                    let peer_events: Vec<&HomeEventItem> =
+                        if let Some(indices) = cached_ep_peer_indices.as_ref() {
+                            indices
+                                .iter()
+                                .filter_map(|&idx| self.home_scheduled_cache.get(idx))
+                                .collect()
+                        } else {
+                            self.home_scheduled_date_index.peers_on_date(
+                                &self.home_scheduled_cache,
+                                modal.view_date,
+                                modal.source.as_ref(),
+                            )
+                        };
                     el.child(render_event_popover(
                         &t,
                         root.clone(),
                         modal,
-                        &self.home_scheduled_cache,
+                        &peer_events,
                         &self.event_popover_scroll,
                         &self.fades,
                         ep_modal_fade,
@@ -20424,6 +20521,220 @@ mod tests {
             })
             .unwrap();
 
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn event_span_geometry_cache_key_normalization_and_scroll_invariance() {
+        // Wrap width <= 10.0 normalizes to 0 so unmeasured/zero-width states share one key.
+        let k_zero = EventSpanGeometryKey::new(2, "Meet @today", 0, (5, 11), 0.0, 1.0);
+        let k_tiny = EventSpanGeometryKey::new(2, "Meet @today", 0, (5, 11), 10.0, 1.0);
+        let k_wide = EventSpanGeometryKey::new(2, "Meet @today", 0, (5, 11), 420.0, 1.0);
+        assert_eq!(k_zero.wrap_width_bits, 0);
+        assert_eq!(k_zero, k_tiny);
+        assert_ne!(k_zero, k_wide);
+
+        // Changing any dimension invalidates the key.
+        assert_ne!(
+            k_wide,
+            EventSpanGeometryKey::new(3, "Meet @today", 0, (5, 11), 420.0, 1.0)
+        );
+        assert_ne!(
+            k_wide,
+            EventSpanGeometryKey::new(2, "Meet @tomorrow", 0, (5, 11), 420.0, 1.0)
+        );
+        assert_ne!(
+            k_wide,
+            EventSpanGeometryKey::new(2, "Meet @today", 1, (5, 11), 420.0, 1.0)
+        );
+        assert_ne!(
+            k_wide,
+            EventSpanGeometryKey::new(2, "Meet @today", 0, (5, 12), 420.0, 1.0)
+        );
+        assert_ne!(
+            k_wide,
+            EventSpanGeometryKey::new(2, "Meet @today", 0, (5, 11), 420.0, 1.25)
+        );
+
+        // Block-local geometry hit-tests identically across scrolled (ox, oy) origins.
+        let geom = CachedEventSpanGeometry {
+            key: k_wide,
+            x0: 40.0,
+            y0: 0.0,
+            x1: 120.0,
+            y1: 0.0,
+            line_h: 22.0,
+        };
+        assert_eq!(geom.hit_test(100.0, 200.0, 160.0, 210.0), Some((140.0, 228.0)));
+        assert_eq!(geom.hit_test(100.0, 50.0, 160.0, 60.0), Some((140.0, 78.0)));
+        assert_eq!(geom.hit_test(100.0, 50.0, 130.0, 60.0), None);
+    }
+
+    #[test]
+    fn event_popover_dirty_tracking_incremental_cache_and_geometry_invalidation() {
+        gpui_platform::headless().run(|cx| {
+            crate::theme::init(cx, Some(crate::theme::ThemeMode::Light));
+            let db_path = std::env::temp_dir().join(format!(
+                "komma_event_popover_dirty_test_{}.db",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let store = Store::open_at(&db_path);
+            let space_id = store.spaces().first().map(|s| s.id).unwrap_or(1);
+            let m1_id = store.create_meeting(
+                space_id,
+                None,
+                "Sprint Planning",
+                1_700_000_000,
+                "",
+                0,
+                "@event [2026-08-10 10:00-11:00] Kickoff\n",
+                "",
+            );
+            let m2_id = store.create_meeting(
+                space_id,
+                None,
+                "Design Sync",
+                1_700_000_001,
+                "",
+                0,
+                "@event [2026-08-10 14:00-15:00] Critique\n",
+                "",
+            );
+            let s1_id = store.create_standalone_event(
+                "Dentist",
+                "2026-08-10 16:00-17:00",
+                false,
+                false,
+            );
+
+            let view = cx.new(|cx| RootView::new(cx, store));
+            view.update(cx, |root, cx| {
+                // Initial build populates both cache and date index.
+                root.rebuild_home_scheduled_cache();
+                assert!(!root.home_events_dirty);
+                assert_eq!(root.home_scheduled_cache.len(), 3);
+                let day = chrono::NaiveDate::from_ymd_opt(2026, 8, 10).unwrap();
+                assert_eq!(
+                    root.home_scheduled_date_index
+                        .peers_on_date(&root.home_scheduled_cache, day, None)
+                        .len(),
+                    3
+                );
+
+                // 1) No-op dismiss on existing NoteBlock returns false, leaves cache clean,
+                //    and does not rewrite SQLite.
+                let mut clean_modal = EventModalState::from_item(
+                    EventSource::NoteBlock {
+                        meeting_id: m1_id,
+                        is_enhanced: false,
+                        block_idx: 0,
+                    },
+                    "Kickoff".to_string(),
+                    crate::events::EventSchedule::parse("2026-08-10 10:00-11:00"),
+                    false,
+                    false,
+                );
+                assert!(!root.persist_event_modal(&mut clean_modal));
+                assert!(!root.home_events_dirty);
+
+                // 2) Edit-then-revert also returns false and leaves cache clean.
+                clean_modal.start_hour = 12;
+                assert!(clean_modal.is_dirty());
+                clean_modal.start_hour = 10;
+                assert!(!clean_modal.is_dirty());
+                assert!(!root.persist_event_modal(&mut clean_modal));
+                assert!(!root.home_events_dirty);
+
+                // 3) Real NoteBlock edit returns true, updates cache + date index incrementally,
+                //    keeps home_events_dirty == false, and matches full collect_scheduled_home_items.
+                clean_modal.start_hour = 11;
+                clean_modal.end_hour = 12;
+                assert!(root.persist_event_modal(&mut clean_modal));
+                assert!(!root.home_events_dirty);
+                let full_after_note = collect_scheduled_home_items(
+                    &root.meetings,
+                    &root.standalone_events,
+                    &root.spaces,
+                    &root.folders,
+                );
+                assert_eq!(root.home_scheduled_cache, full_after_note);
+                assert_eq!(
+                    root.home_scheduled_date_index,
+                    ScheduledDateIndex::from_items(&full_after_note)
+                );
+
+                // 4) Real Standalone edit updates incrementally with full parity.
+                let mut standalone_modal = EventModalState::from_item(
+                    EventSource::Standalone(s1_id),
+                    "Dentist".to_string(),
+                    crate::events::EventSchedule::parse("2026-08-10 16:00-17:00"),
+                    false,
+                    false,
+                );
+                standalone_modal.start_date =
+                    chrono::NaiveDate::from_ymd_opt(2026, 8, 12).unwrap();
+                assert!(root.persist_event_modal(&mut standalone_modal));
+                assert!(!root.home_events_dirty);
+                let full_after_standalone = collect_scheduled_home_items(
+                    &root.meetings,
+                    &root.standalone_events,
+                    &root.spaces,
+                    &root.folders,
+                );
+                assert_eq!(root.home_scheduled_cache, full_after_standalone);
+                assert_eq!(
+                    root.home_scheduled_date_index,
+                    ScheduledDateIndex::from_items(&full_after_standalone)
+                );
+
+                // 5) New standalone event (source: None) with empty title does nothing;
+                //    non-empty title creates and incrementally inserts.
+                let mut empty_new = EventModalState::new_standalone(day);
+                assert!(!root.persist_event_modal(&mut empty_new));
+                let mut valid_new = EventModalState::new_standalone(day);
+                valid_new.title = TextFieldState::new("Lunch".to_string());
+                assert!(root.persist_event_modal(&mut valid_new));
+                assert!(!root.home_events_dirty);
+                let full_after_create = collect_scheduled_home_items(
+                    &root.meetings,
+                    &root.standalone_events,
+                    &root.spaces,
+                    &root.folders,
+                );
+                assert_eq!(root.home_scheduled_cache, full_after_create);
+                assert_eq!(
+                    root.home_scheduled_date_index,
+                    ScheduledDateIndex::from_items(&full_after_create)
+                );
+
+                // 6) invalidate_note_block_layout clears event_span_geometry_cache.
+                let dummy_key = EventSpanGeometryKey::new(0, "a @today", 0, (2, 8), 300.0, 1.0);
+                root.event_span_geometry_cache.borrow_mut().insert(
+                    0,
+                    CachedEventSpanGeometry {
+                        key: dummy_key,
+                        x0: 10.0,
+                        y0: 0.0,
+                        x1: 50.0,
+                        y1: 0.0,
+                        line_h: 22.0,
+                    },
+                );
+                assert_eq!(root.event_span_geometry_cache.borrow().len(), 1);
+                root.invalidate_note_block_layout();
+                assert!(root.event_span_geometry_cache.borrow().is_empty());
+
+                let _ = cx;
+            });
+
+            let _ = std::fs::remove_file(&db_path);
             cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());
             })

@@ -46,6 +46,14 @@ pub enum TimelineDragMode {
     ResizeBottom,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventModalSnapshot {
+    pub title: String,
+    pub schedule: Option<EventSchedule>,
+    pub checkable: bool,
+    pub checked: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct EventModalState {
     /// `None` when creating a brand-new standalone event from Home `+ New`.
@@ -89,13 +97,15 @@ pub struct EventModalState {
     pub prev_source: Option<EventSource>,
     /// Remaining frames to wait for newly opened note's block bounds before sliding the popover.
     pub pending_reanchor: u8,
+    /// Initial snapshot of persisted fields captured when the modal opened.
+    pub initial_snapshot: EventModalSnapshot,
 }
 
 impl EventModalState {
     pub fn new_standalone(default_date: NaiveDate) -> Self {
         let now = Local::now();
         let next_hour = (now.hour() + 1).min(22);
-        Self {
+        let mut st = Self {
             source: None,
             title: TextFieldState::default(),
             checkable: false,
@@ -126,7 +136,15 @@ impl EventModalState {
             error_msg: None,
             prev_source: None,
             pending_reanchor: 0,
-        }
+            initial_snapshot: EventModalSnapshot {
+                title: String::new(),
+                schedule: None,
+                checkable: false,
+                checked: false,
+            },
+        };
+        st.initial_snapshot = st.persisted_snapshot();
+        st
     }
 
     pub fn from_item(
@@ -166,7 +184,7 @@ impl EventModalState {
             .map(|s| s.format_chip(today))
             .unwrap_or_default();
 
-        Self {
+        let mut st = Self {
             source: Some(source),
             title: TextFieldState::new(title),
             checkable,
@@ -197,7 +215,114 @@ impl EventModalState {
             error_msg: None,
             prev_source: None,
             pending_reanchor: 0,
+            initial_snapshot: EventModalSnapshot {
+                title: String::new(),
+                schedule: None,
+                checkable: false,
+                checked: false,
+            },
+        };
+        st.initial_snapshot = st.persisted_snapshot();
+        st
+    }
+
+    /// Snapshot of all persisted fields normalized the same way as `persist_event_modal`.
+    pub fn persisted_snapshot(&self) -> EventModalSnapshot {
+        EventModalSnapshot {
+            title: self.title.as_str().trim().to_string(),
+            schedule: self.to_schedule(),
+            checkable: self.checkable,
+            checked: self.checked,
         }
+    }
+
+    /// Returns `true` when any persisted field differs from `self.initial_snapshot`.
+    pub fn is_dirty(&self) -> bool {
+        self.persisted_snapshot() != self.initial_snapshot
+    }
+
+    /// Apply a 15-minute snapped timeline drag update for `mode` at `raw_mins`.
+    ///
+    /// Returns `Some((vis_start, vis_end))` only when at least one of
+    /// `(has_time, has_end_time, start_hour, start_min, end_hour, end_min)` changed,
+    /// or `None` when the snapped state is unchanged.
+    pub fn apply_timeline_drag(
+        &mut self,
+        mode: TimelineDragMode,
+        raw_mins: f32,
+    ) -> Option<(i32, i32)> {
+        let before = (
+            self.has_time,
+            self.has_end_time,
+            self.start_hour,
+            self.start_min,
+            self.end_hour,
+            self.end_min,
+        );
+        let snap15 = |v: f32| -> i32 { ((v / 15.0).round() as i32) * 15 };
+
+        let is_multi = self.end_date.is_some_and(|ed| ed > self.start_date);
+        let cur_start = (self.start_hour * 60 + self.start_min) as i32;
+        let cur_end = if self.has_end_time {
+            ((self.end_hour * 60 + self.end_min) as i32).max(if is_multi { 15 } else { cur_start + 15 })
+        } else {
+            (cur_start + 60).min(24 * 60)
+        };
+
+        let (vis_start, vis_end) = match mode {
+            TimelineDragMode::Move {
+                grab_offset_mins,
+                duration_mins,
+            } => {
+                let dur = duration_mins.clamp(15, 24 * 60);
+                let s = snap15(raw_mins - grab_offset_mins as f32).clamp(0, 24 * 60 - dur);
+                let e = s + dur;
+                self.has_time = true;
+                self.start_hour = (s / 60).clamp(0, 23) as u32;
+                self.start_min = (s % 60).clamp(0, 59) as u32;
+                let ce = e.min(23 * 60 + 59);
+                self.end_hour = (ce / 60).clamp(0, 23) as u32;
+                self.end_min = (ce % 60).clamp(0, 59) as u32;
+                (s, e)
+            }
+            TimelineDragMode::ResizeTop => {
+                let upper = if is_multi {
+                    23 * 60 + 45
+                } else {
+                    (cur_end - 15).max(0)
+                };
+                let s = snap15(raw_mins).clamp(0, upper);
+                self.has_time = true;
+                if !is_multi {
+                    self.has_end_time = true;
+                }
+                self.start_hour = (s / 60).clamp(0, 23) as u32;
+                self.start_min = (s % 60).clamp(0, 59) as u32;
+                (s, if is_multi { 24 * 60 } else { cur_end })
+            }
+            TimelineDragMode::ResizeBottom => {
+                let lower = if is_multi { 15 } else { (cur_start + 15).min(24 * 60) };
+                let e = snap15(raw_mins).clamp(lower, 24 * 60);
+                self.has_end_time = true;
+                let ce = e.min(23 * 60 + 59);
+                self.end_hour = (ce / 60).clamp(0, 23) as u32;
+                self.end_min = (ce % 60).clamp(0, 59) as u32;
+                (if is_multi { 0 } else { cur_start }, e)
+            }
+        };
+
+        let after = (
+            self.has_time,
+            self.has_end_time,
+            self.start_hour,
+            self.start_min,
+            self.end_hour,
+            self.end_min,
+        );
+        if after == before {
+            return None;
+        }
+        Some((vis_start, vis_end))
     }
 
     pub fn apply_schedule(&mut self, sched: &EventSchedule) {
@@ -2788,5 +2913,98 @@ mod tests {
 
         assert_eq!(compute_week_event_presence(NaiveDate::MIN, &[]), [false; 7]);
         assert_eq!(compute_week_event_presence(NaiveDate::MAX, &[]), [false; 7]);
+    }
+
+    #[test]
+    fn event_modal_snapshot_tracks_edits_and_reverts() {
+        let day = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let sched = EventSchedule {
+            start_date: day,
+            start_time: NaiveTime::from_hms_opt(10, 0, 0),
+            end_date: None,
+            end_time: NaiveTime::from_hms_opt(11, 0, 0),
+        };
+        let mut modal = EventModalState::from_item(
+            EventSource::Standalone(42),
+            "Design Sync".to_string(),
+            Some(sched.clone()),
+            false,
+            false,
+        );
+
+        // Freshly opened modal is clean.
+        assert!(!modal.is_dirty());
+
+        // Whitespace-only title padding normalizes identically -> still clean.
+        modal.title = TextFieldState::new("  Design Sync  ".to_string());
+        assert!(!modal.is_dirty());
+
+        // Changing title marks dirty; reverting restores clean.
+        modal.title = TextFieldState::new("Updated Sync".to_string());
+        assert!(modal.is_dirty());
+        modal.title = TextFieldState::new("Design Sync".to_string());
+        assert!(!modal.is_dirty());
+
+        // Changing time marks dirty; reverting restores clean.
+        modal.start_hour = 11;
+        assert!(modal.is_dirty());
+        modal.start_hour = 10;
+        assert!(!modal.is_dirty());
+
+        // Changing checkable / checked marks dirty; reverting restores clean.
+        modal.checkable = true;
+        assert!(modal.is_dirty());
+        modal.checkable = false;
+        assert!(!modal.is_dirty());
+
+        modal.checked = true;
+        assert!(modal.is_dirty());
+        modal.checked = false;
+        assert!(!modal.is_dirty());
+
+        // Applying an identical schedule stays clean.
+        modal.apply_schedule(&sched);
+        assert!(!modal.is_dirty());
+    }
+
+    #[test]
+    fn timeline_drag_returns_none_when_snapped_time_is_unchanged() {
+        let day = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let sched = EventSchedule {
+            start_date: day,
+            start_time: NaiveTime::from_hms_opt(10, 0, 0),
+            end_date: None,
+            end_time: NaiveTime::from_hms_opt(11, 0, 0),
+        };
+        let mut modal = EventModalState::from_item(
+            EventSource::Standalone(7),
+            "Block".to_string(),
+            Some(sched),
+            false,
+            false,
+        );
+
+        // Move within the same 15-min snap bucket (10:00 + 3 mins -> snaps back to 10:00).
+        let move_mode = TimelineDragMode::Move {
+            grab_offset_mins: 0,
+            duration_mins: 60,
+        };
+        assert_eq!(modal.apply_timeline_drag(move_mode, 603.0), None);
+        assert_eq!((modal.start_hour, modal.start_min, modal.end_hour, modal.end_min), (10, 0, 11, 0));
+
+        // Move past the 15-min threshold (10:08 -> snaps to 10:15).
+        assert_eq!(modal.apply_timeline_drag(move_mode, 608.0), Some((615, 675)));
+        assert_eq!((modal.start_hour, modal.start_min, modal.end_hour, modal.end_min), (10, 15, 11, 15));
+
+        // Another micro-movement still snapping to 10:15 returns None.
+        assert_eq!(modal.apply_timeline_drag(move_mode, 619.0), None);
+
+        // ResizeTop within same 15-min slot returns None; crossing 15-min boundary returns Some.
+        assert_eq!(modal.apply_timeline_drag(TimelineDragMode::ResizeTop, 617.0), None);
+        assert_eq!(modal.apply_timeline_drag(TimelineDragMode::ResizeTop, 600.0), Some((600, 675)));
+
+        // ResizeBottom within same 15-min slot returns None; crossing 15-min boundary returns Some.
+        assert_eq!(modal.apply_timeline_drag(TimelineDragMode::ResizeBottom, 678.0), None);
+        assert_eq!(modal.apply_timeline_drag(TimelineDragMode::ResizeBottom, 690.0), Some((600, 690)));
     }
 }
