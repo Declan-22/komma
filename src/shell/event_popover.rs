@@ -21,7 +21,7 @@ use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::text_field::render_text_field_content_with_ghost;
 use super::tooltip::render_anchored_tooltip;
-use crate::events::{EventSource, HomeEventItem, format_12h, parse_at_date_suggestions};
+use crate::events::{HomeEventItem, format_12h, parse_at_date_suggestions};
 use crate::theme::{FONT_UI, Theme, lerp_rgb, rem, with_alpha};
 
 pub const TIMELINE_HOUR_H_REM: f32 = 34.0;
@@ -86,7 +86,7 @@ pub fn render_event_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
     state: &EventModalState,
-    scheduled: &[HomeEventItem],
+    peer_events: &[&HomeEventItem],
     timeline_scroll: &ScrollHandle,
     fades: &HashMap<String, f32>,
     modal_fade: f32,
@@ -142,18 +142,7 @@ pub fn render_event_popover(
     let multi_end = state.end_date.filter(|&ed| ed > state.start_date);
     let is_multi_day = multi_end.is_some();
 
-    // Peer events on `view_date`
-    let peer_events: Vec<&HomeEventItem> = scheduled
-        .iter()
-        .filter(|item| {
-            state.source.as_ref() != Some(&item.source)
-                && item
-                    .schedule
-                    .as_ref()
-                    .is_some_and(|s| s.occurs_on(view_date))
-        })
-        .collect();
-
+    // Peer events on `view_date` (pre-filtered via ScheduledDateIndex in RootView::render)
     let all_day_peers: Vec<&HomeEventItem> = peer_events
         .iter()
         .copied()
