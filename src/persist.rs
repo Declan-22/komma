@@ -184,6 +184,30 @@ pub struct TabRecord {
     pub pinned: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalendarFeedRecord {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub color: u32,
+    pub enabled: bool,
+    pub last_synced_at: i64,
+    pub last_error: String,
+    pub space_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalCalendarEventRecord {
+    pub id: i64,
+    pub feed_id: i64,
+    pub uid: String,
+    pub title: String,
+    pub schedule_tag: String,
+    pub location: String,
+    pub description: String,
+    pub linked_meeting_id: Option<i64>,
+}
+
 const STARTUP_VACUUM_PAGES: usize = 200;
 const SHUTDOWN_VACUUM_PAGES: usize = 200;
 
@@ -461,11 +485,35 @@ impl Store {
                  id          INTEGER PRIMARY KEY AUTOINCREMENT,
                  trigger     TEXT NOT NULL,
                  replacement TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS calendar_feeds (
+                 id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name           TEXT NOT NULL,
+                 url            TEXT NOT NULL,
+                 color          INTEGER NOT NULL DEFAULT 0,
+                 enabled        INTEGER NOT NULL DEFAULT 1,
+                 last_synced_at INTEGER NOT NULL DEFAULT 0,
+                 last_error     TEXT NOT NULL DEFAULT '',
+                 space_id       INTEGER REFERENCES spaces(id) ON DELETE SET NULL
+             );
+             CREATE TABLE IF NOT EXISTS external_calendar_events (
+                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                 feed_id           INTEGER NOT NULL REFERENCES calendar_feeds(id) ON DELETE CASCADE,
+                 uid               TEXT NOT NULL,
+                 title             TEXT NOT NULL,
+                 schedule_tag      TEXT NOT NULL DEFAULT '',
+                 location          TEXT NOT NULL DEFAULT '',
+                 description       TEXT NOT NULL DEFAULT '',
+                 linked_meeting_id INTEGER REFERENCES meetings(id) ON DELETE SET NULL
              );"
         ))
         .expect("init komma db");
 
         // Idempotent migrations for existing databases.
+        let _ = conn.execute(
+            "ALTER TABLE calendar_feeds ADD COLUMN space_id INTEGER REFERENCES spaces(id) ON DELETE SET NULL",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE folders ADD COLUMN description TEXT NOT NULL DEFAULT ''",
             [],
@@ -1452,6 +1500,163 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM standalone_events WHERE id = ?1", [id]);
+    }
+
+    // ---------- Opt-in External Calendar Feeds (.ics) ----------
+
+    pub fn list_calendar_feeds(&self) -> Vec<CalendarFeedRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, name, url, color, enabled, last_synced_at, last_error, space_id
+             FROM calendar_feeds
+             ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(CalendarFeedRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                color: r.get::<_, i64>(3)?.max(0) as u32,
+                enabled: r.get::<_, i64>(4)? != 0,
+                last_synced_at: r.get(5)?,
+                last_error: r.get(6)?,
+                space_id: r.get(7)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn create_calendar_feed(&self, name: &str, url: &str, color: u32) -> CalendarFeedRecord {
+        let _ = self.conn.execute(
+            "INSERT INTO calendar_feeds (name, url, color, enabled, last_synced_at, last_error, space_id)
+             VALUES (?1, ?2, ?3, 1, 0, '', NULL)",
+            rusqlite::params![name, url, color as i64],
+        );
+        let id = self.conn.last_insert_rowid();
+        CalendarFeedRecord {
+            id,
+            name: name.to_string(),
+            url: url.to_string(),
+            color,
+            enabled: true,
+            last_synced_at: 0,
+            last_error: String::new(),
+            space_id: None,
+        }
+    }
+
+    pub fn set_calendar_feed_space(&self, id: i64, space_id: i64) {
+        let _ = self.conn.execute(
+            "UPDATE calendar_feeds SET space_id = ?1 WHERE id = ?2",
+            rusqlite::params![space_id, id],
+        );
+    }
+
+    pub fn set_calendar_feed_enabled(&self, id: i64, enabled: bool) {
+        let _ = self.conn.execute(
+            "UPDATE calendar_feeds SET enabled = ?1 WHERE id = ?2",
+            rusqlite::params![if enabled { 1i64 } else { 0i64 }, id],
+        );
+    }
+
+    pub fn update_calendar_feed_sync_status(
+        &self,
+        id: i64,
+        cal_name: Option<&str>,
+        synced_at: i64,
+        error: &str,
+    ) {
+        if let Some(name) = cal_name.filter(|n| !n.trim().is_empty()) {
+            let _ = self.conn.execute(
+                "UPDATE calendar_feeds
+                 SET name = CASE WHEN TRIM(name) = '' OR name = 'Calendar' THEN ?1 ELSE name END,
+                     last_synced_at = ?2,
+                     last_error = ?3
+                 WHERE id = ?4",
+                rusqlite::params![name.trim(), synced_at, error, id],
+            );
+        } else {
+            let _ = self.conn.execute(
+                "UPDATE calendar_feeds SET last_synced_at = ?1, last_error = ?2 WHERE id = ?3",
+                rusqlite::params![synced_at, error, id],
+            );
+        }
+    }
+
+    pub fn delete_calendar_feed(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM calendar_feeds WHERE id = ?1", [id]);
+    }
+
+    pub fn list_external_calendar_events(&self) -> Vec<ExternalCalendarEventRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT e.id, e.feed_id, e.uid, e.title, e.schedule_tag, e.location, e.description, e.linked_meeting_id
+             FROM external_calendar_events e
+             INNER JOIN calendar_feeds f ON f.id = e.feed_id
+             WHERE f.enabled != 0
+             ORDER BY e.id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(ExternalCalendarEventRecord {
+                id: r.get(0)?,
+                feed_id: r.get(1)?,
+                uid: r.get(2)?,
+                title: r.get(3)?,
+                schedule_tag: r.get(4)?,
+                location: r.get(5)?,
+                description: r.get(6)?,
+                linked_meeting_id: r.get(7)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Replace cached events for a feed while preserving any `linked_meeting_id` matched by `uid`.
+    pub fn replace_external_events_for_feed(
+        &self,
+        feed_id: i64,
+        events: &[(String, String, String, String, String)], // (uid, title, schedule_tag, location, description)
+    ) {
+        let mut prev_links: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT uid, linked_meeting_id FROM external_calendar_events WHERE feed_id = ?1 AND linked_meeting_id IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([feed_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (u, mid) in rows.filter_map(Result::ok) {
+                    prev_links.insert(u, mid);
+                }
+            }
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM external_calendar_events WHERE feed_id = ?1",
+            [feed_id],
+        );
+        for (uid, title, schedule_tag, location, description) in events {
+            let linked = prev_links.get(uid).copied();
+            let _ = self.conn.execute(
+                "INSERT INTO external_calendar_events (feed_id, uid, title, schedule_tag, location, description, linked_meeting_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![feed_id, uid, title, schedule_tag, location, description, linked],
+            );
+        }
+    }
+
+    pub fn link_external_event_to_meeting(&self, ext_event_id: i64, meeting_id: i64) {
+        let _ = self.conn.execute(
+            "UPDATE external_calendar_events SET linked_meeting_id = ?1 WHERE id = ?2",
+            rusqlite::params![meeting_id, ext_event_id],
+        );
     }
 
     // ---------- Personal Dictionary ----------

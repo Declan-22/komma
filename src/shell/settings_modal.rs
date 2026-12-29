@@ -36,6 +36,14 @@ pub enum SettingsTab {
     Appearance,
     Dictionary,
     VoiceTyping,
+    Calendar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalFeedField {
+    None,
+    Name,
+    Url,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,8 +281,15 @@ pub fn render_settings_modal(
     dict_panel_scroll: &ScrollHandle,
     dict_scroll: &ScrollHandle,
     voice_typing_scroll: &ScrollHandle,
+    calendar_scroll: &ScrollHandle,
     vt_lang_scroll: &ScrollHandle,
     vt_mic_scroll: &ScrollHandle,
+    calendar_feeds: &[crate::persist::CalendarFeedRecord],
+    cal_feed_name: &TextFieldState,
+    cal_feed_url: &TextFieldState,
+    cal_feed_focus: CalFeedField,
+    cal_syncing: bool,
+    cal_status_msg: Option<&str>,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
     dict_aliases: &TextFieldState,
@@ -435,10 +450,28 @@ pub fn render_settings_modal(
     } else {
         None
     };
+    let calendar_panel: Option<AnyElement> = if active_tab == SettingsTab::Calendar {
+        Some(render_calendar_tab(
+            t,
+            root.clone(),
+            calendar_feeds,
+            cal_feed_name,
+            cal_feed_url,
+            cal_feed_focus,
+            cal_syncing,
+            cal_status_msg,
+            caret_visible,
+            calendar_scroll,
+            fades,
+        ))
+    } else {
+        None
+    };
     let active_content_scrollable = match active_tab {
         SettingsTab::Appearance => appearance_scroll.max_offset().y.as_f32() > 1.0,
         SettingsTab::Dictionary => dict_panel_scroll.max_offset().y.as_f32() > 1.0,
         SettingsTab::VoiceTyping => voice_typing_scroll.max_offset().y.as_f32() > 1.0,
+        SettingsTab::Calendar => calendar_scroll.max_offset().y.as_f32() > 1.0,
     };
     let root_card_cancel = root.clone();
 
@@ -497,15 +530,19 @@ pub fn render_settings_modal(
                         let is_app = active_tab == SettingsTab::Appearance;
                         let is_dict = active_tab == SettingsTab::Dictionary;
                         let is_vt = active_tab == SettingsTab::VoiceTyping;
+                        let is_cal = active_tab == SettingsTab::Calendar;
                         let app_hov = fades.get("settings-nav-app").copied().unwrap_or(0.0);
                         let dict_hov = fades.get("settings-nav-dict").copied().unwrap_or(0.0);
                         let vt_hov = fades.get("settings-nav-vt").copied().unwrap_or(0.0);
+                        let cal_hov = fades.get("settings-nav-cal").copied().unwrap_or(0.0);
                         let root_app_h = root.clone();
                         let root_app_c = root.clone();
                         let root_dict_h = root.clone();
                         let root_dict_c = root.clone();
                         let root_vt_h = root.clone();
                         let root_vt_c = root.clone();
+                        let root_cal_h = root.clone();
+                        let root_cal_c = root.clone();
                         div()
                             .when(stacked_nav, |el| {
                                 el.w_full()
@@ -682,6 +719,57 @@ pub fn render_settings_modal(
                                             .child("Voice typing"),
                                     ),
                             )
+                            .child(
+                                div()
+                                    .id("settings-nav-calendar")
+                                    .h(rem(26.))
+                                    .px(rem(6.))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(with_alpha(
+                                        t.bg_active,
+                                        if is_cal { 1.0 } else { cal_hov },
+                                    )))
+                                    .when(
+                                        focused_control
+                                            == Some(SettingsModalControl::NavCalendar),
+                                        |el| el.border_1().border_color(rgba(t.accent)),
+                                    )
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(rem(7.))
+                                    .cursor_pointer()
+                                    .on_hover(move |hovered, _, cx| {
+                                        let _ = root_cal_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "settings-nav-cal",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .on_clickable(move |_, _, cx| {
+                                        let _ = root_cal_c.update(cx, |r, cx| {
+                                            r.set_settings_tab(SettingsTab::Calendar, cx);
+                                        });
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(CALENDAR_TAB_SVG)
+                                            .w(rem(15.))
+                                            .h(rem(15.))
+                                            .flex_shrink_0()
+                                            .text_color(rgba(t.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_size(rem(13.))
+                                            .text_color(rgba(t.text_secondary))
+                                            .child("Calendar"),
+                                    ),
+                            )
                     })
                     // Right content area (vertically scrollable when content exceeds modal bounds,
                     // with top & bottom gradient fade overlays whenever a scrollbar is present)
@@ -697,6 +785,8 @@ pub fn render_settings_modal(
                             .child(if let Some(panel) = dict_panel {
                                 panel
                             } else if let Some(panel) = voice_typing_panel {
+                                panel
+                            } else if let Some(panel) = calendar_panel {
                                 panel
                             } else {
                         div()
@@ -4713,6 +4803,649 @@ fn render_voice_typing_replacements(
                 ),
         )
         .child(list_card)
+        .into_any_element()
+}
+
+const CALENDAR_TAB_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M18 2v2M6 2v2m-3.5 8.243c0-4.357 0-6.536 1.252-7.89C5.004 3 7.02 3 11.05 3h1.9c4.03 0 6.046 0 7.298 1.354C21.5 5.707 21.5 7.886 21.5 12.244v.513c0 4.357 0 6.536-1.252 7.89C18.996 22 16.98 22 12.95 22h-1.9c-4.03 0-6.046 0-7.298-1.354C2.5 19.293 2.5 17.114 2.5 12.756zM3 8h18" />
+	</g>
+</svg>"#;
+
+const CAL_EXPORT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 14.5v-10m0 0l-3.5 3.5M12 4.5l3.5 3.5M4 15.5v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1" />
+</svg>"#;
+
+const CAL_SYNC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6">
+		<path d="M20.5 5.5h-11C5.787 5.5 3 8.185 3 12m.5 6.5h11c3.713 0 6.5-2.685 6.5-6.5" />
+		<path d="M18.5 3S21 4.841 21 5.5S18.5 8 18.5 8m-13 8S3 17.841 3 18.5S5.5 21 5.5 21" />
+	</g>
+</svg>"#;
+
+#[allow(clippy::too_many_arguments)]
+fn render_calendar_tab(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    feeds: &[crate::persist::CalendarFeedRecord],
+    feed_name: &TextFieldState,
+    feed_url: &TextFieldState,
+    feed_focus: CalFeedField,
+    cal_syncing: bool,
+    cal_status_msg: Option<&str>,
+    caret_visible: bool,
+    calendar_scroll: &ScrollHandle,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let export_hov = fades.get("settings-cal-export").copied().unwrap_or(0.0);
+    let sync_all_hov = fades.get("settings-cal-sync-all").copied().unwrap_or(0.0);
+    let add_hov = fades.get("settings-cal-add").copied().unwrap_or(0.0);
+    let can_add = !feed_url.as_str().trim().is_empty();
+
+    let root_exp_h = root.clone();
+    let root_exp_c = root.clone();
+    let root_sync_h = root.clone();
+    let root_sync_c = root.clone();
+    let root_add_h = root.clone();
+    let root_add_c = root.clone();
+
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let mut feed_rows: Vec<AnyElement> = Vec::new();
+    for (idx, feed) in feeds.iter().enumerate() {
+        let fid = feed.id;
+        let enabled = feed.enabled;
+        let col = t_copy.tag_color(feed.color).fg;
+        let del_key = format!("settings-cal-del-{fid}");
+        let sync_key = format!("settings-cal-sync-{fid}");
+        let del_hov = fades.get(&del_key).copied().unwrap_or(0.0);
+        let sync_hov = fades.get(&sync_key).copied().unwrap_or(0.0);
+        let r_tog = root.clone();
+        let r_sh = root.clone();
+        let r_sc = root.clone();
+        let r_dh = root.clone();
+        let r_dc = root.clone();
+        let del_key_h = del_key.clone();
+        let sync_key_h = sync_key.clone();
+
+        let status_line = if !feed.last_error.is_empty() {
+            feed.last_error.clone()
+        } else if feed.last_synced_at > 0 {
+            let secs = (now_ts - feed.last_synced_at).max(0);
+            if secs < 60 {
+                "Synced just now".to_string()
+            } else if secs < 3600 {
+                format!("Synced {}m ago", secs / 60)
+            } else {
+                format!("Synced {}h ago", secs / 3600)
+            }
+        } else {
+            "Not synced yet".to_string()
+        };
+        let is_err = !feed.last_error.is_empty();
+
+        feed_rows.push(
+            div()
+                .id(format!("settings-cal-feed-{fid}"))
+                .w_full()
+                .when(idx > 0, |d| {
+                    d.border_t_1().border_color(rgba(t_copy.border_subtle))
+                })
+                .px(rem(14.))
+                .py(rem(10.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(10.))
+                .child(
+                    div()
+                        .w(rem(9.))
+                        .h(rem(9.))
+                        .rounded(rem(3.))
+                        .flex_shrink_0()
+                        .bg(rgba(if enabled { col } else { t_copy.text_faint })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(13.))
+                                .line_height(rem(15.))
+                                .text_color(rgba(if enabled {
+                                    t_copy.text_primary
+                                } else {
+                                    t_copy.text_muted
+                                }))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(feed.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(rem(11.5))
+                                .line_height(rem(14.))
+                                .text_color(rgba(if is_err {
+                                    t_copy.error
+                                } else {
+                                    t_copy.text_muted
+                                }))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(status_line),
+                        ),
+                )
+                .child(
+                    // Enable/disable mini switch
+                    div()
+                        .id(format!("settings-cal-tog-{fid}"))
+                        .w(rem(28.))
+                        .h(rem(16.))
+                        .rounded_full()
+                        .bg(rgba(if enabled {
+                            t_copy.accent
+                        } else {
+                            t_copy.bg_active
+                        }))
+                        .p(px(2.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .when(enabled, |d| d.justify_end())
+                        .when(!enabled, |d| d.justify_start())
+                        .on_clickable(move |_, _, cx| {
+                            let _ = r_tog.update(cx, |r, cx| {
+                                r.toggle_calendar_feed_enabled(fid, !enabled, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(rem(12.))
+                                .h(rem(12.))
+                                .rounded_full()
+                                .bg(rgba(0xffffffff)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(format!("settings-cal-sync-btn-{fid}"))
+                        .w(rem(24.))
+                        .h(rem(24.))
+                        .rounded(rem(6.))
+                        .bg(rgba(with_alpha(t_copy.bg_hover, sync_hov)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = r_sh.update(cx, |r, cx| {
+                                r.animate_fade(&sync_key_h, if *hovered { 1.0 } else { 0.0 }, cx);
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            let _ = r_sc.update(cx, |r, cx| {
+                                r.sync_calendar_feed_by_id(fid, cx);
+                            });
+                        })
+                        .child(
+                            svg()
+                                .data(CAL_SYNC_SVG)
+                                .w(rem(13.))
+                                .h(rem(13.))
+                                .text_color(rgba(lerp_rgb(
+                                    t_copy.text_muted,
+                                    t_copy.text_primary,
+                                    sync_hov,
+                                ))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(format!("settings-cal-del-btn-{fid}"))
+                        .w(rem(24.))
+                        .h(rem(24.))
+                        .rounded(rem(6.))
+                        .bg(rgba(with_alpha(t_copy.bg_hover, del_hov)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = r_dh.update(cx, |r, cx| {
+                                r.animate_fade(&del_key_h, if *hovered { 1.0 } else { 0.0 }, cx);
+                            });
+                        })
+                        .on_clickable(move |_, _, cx| {
+                            let _ = r_dc.update(cx, |r, cx| {
+                                r.open_delete_calendar_feed_modal(fid, cx);
+                            });
+                        })
+                        .child(
+                            svg()
+                                .data(ICON_TRASH)
+                                .w(rem(14.))
+                                .h(rem(14.))
+                                .text_color(rgba(lerp_rgb(
+                                    t_copy.text_muted,
+                                    t_copy.error,
+                                    del_hov,
+                                ))),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id("settings-calendar-scroll")
+        .track_scroll(calendar_scroll)
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(
+            smooth_scroll_wrapper(
+                SmoothScrollId::SettingsCalendar,
+                calendar_scroll.clone(),
+                root.clone(),
+            )
+            .w_full()
+            .p(rem(14.))
+            .flex()
+            .flex_col()
+            .gap(rem(12.))
+            // Serif header
+            .child(
+                div()
+                    .font_family(FONT_SERIF)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_size(rem(20.))
+                    .line_height(rem(24.))
+                    .text_color(rgba(t_copy.text_primary))
+                    .child("Calendar"),
+            )
+            // Export card (matching standard Settings modal item styling)
+            .child(
+                div()
+                    .w_full()
+                    .rounded(rem(16.))
+                    .bg(rgba(t_copy.bg_elevated))
+                    .border_1()
+                    .border_color(rgba(t_copy.border_color))
+                    .overflow_hidden()
+                    .px(rem(14.))
+                    .py(rem(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(10.))
+                            .child(
+                                div()
+                                    .w(rem(30.))
+                                    .h(rem(30.))
+                                    .rounded(rem(8.))
+                                    .bg(rgba(t_copy.bg_canvas))
+                                    .border_1()
+                                    .border_color(rgba(t_copy.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg()
+                                            .data(CAL_EXPORT_SVG)
+                                            .w(rem(16.))
+                                            .h(rem(16.))
+                                            .text_color(rgba(t_copy.text_secondary)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(rem(13.))
+                                            .line_height(rem(15.))
+                                            .text_color(rgba(t_copy.text_primary))
+                                            .child("Export events"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .text_size(rem(11.5))
+                                            .line_height(rem(14.))
+                                            .text_color(rgba(t_copy.text_muted))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(
+                                                cal_status_msg
+                                                    .unwrap_or("Save scheduled events as an .ics file")
+                                                    .to_string(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-cal-export-btn")
+                            .h(rem(26.))
+                            .px(rem(9.))
+                            .rounded(rem(7.))
+                            .bg(rgba(lerp_rgb(
+                                t_copy.bg_canvas,
+                                t_copy.bg_hover,
+                                export_hov,
+                            )))
+                            .border_1()
+                            .border_color(rgba(t_copy.border_color))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = root_exp_h.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "settings-cal-export",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            })
+                            .on_clickable(move |_, _, cx| {
+                                let _ = root_exp_c.update(cx, |r, cx| {
+                                    r.export_all_events_ics(cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.))
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child("Export .ics"),
+                            ),
+                    ),
+            )
+            // Subscriptions section label (matching Voice typing General / Customization style)
+            .child(
+                div()
+                    .w_full()
+                    .pl(rem(10.))
+                    .pt(rem(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .font_weight(FontWeight::NORMAL)
+                            .text_size(rem(13.))
+                            .text_color(rgba(t_copy.text_muted))
+                            .child("Subscriptions"),
+                    )
+                    .when(!feeds.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("settings-cal-sync-all-btn")
+                                .h(rem(22.))
+                                .px(rem(7.))
+                                .rounded(rem(6.))
+                                .bg(rgba(with_alpha(t_copy.bg_hover, sync_all_hov)))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(4.))
+                                .on_hover(move |hovered, _, cx| {
+                                    let _ = root_sync_h.update(cx, |r, cx| {
+                                        r.animate_fade(
+                                            "settings-cal-sync-all",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .on_clickable(move |_, _, cx| {
+                                    let _ = root_sync_c.update(cx, |r, cx| {
+                                        r.sync_all_calendar_feeds(cx);
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .data(CAL_SYNC_SVG)
+                                        .w(rem(11.5))
+                                        .h(rem(11.5))
+                                        .text_color(rgba(lerp_rgb(
+                                            t_copy.text_muted,
+                                            t_copy.text_primary,
+                                            sync_all_hov,
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .text_size(rem(11.5))
+                                        .text_color(rgba(lerp_rgb(
+                                            t_copy.text_muted,
+                                            t_copy.text_primary,
+                                            sync_all_hov,
+                                        )))
+                                        .child(if cal_syncing { "Syncing..." } else { "Sync all" }),
+                                ),
+                        )
+                    }),
+            )
+            // Paired Name + iCal URL input bar (matching Dictionary / Replacements)
+            .child(
+                div()
+                    .w_full()
+                    .h(rem(33.))
+                    .px(rem(6.))
+                    .rounded(rem(9.))
+                    .bg(rgba(t_copy.bg_elevated))
+                    .border_1()
+                    .border_color(rgba(t_copy.border_color))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(6.))
+                    .child(
+                        div()
+                            .w(rem(112.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(render_text_field_content(
+                                "settings-cal-name-field",
+                                &t_copy,
+                                feed_name,
+                                "Name",
+                                12.5,
+                                feed_focus == CalFeedField::Name,
+                                caret_visible,
+                                {
+                                    let root = root.clone();
+                                    move |x, clicks, shift, window, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.cal_feed_field_mouse_down(
+                                                CalFeedField::Name,
+                                                x,
+                                                clicks,
+                                                shift,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                                {
+                                    let root = root.clone();
+                                    move |x, window, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.cal_feed_field_mouse_move(
+                                                CalFeedField::Name,
+                                                x,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(rem(16.))
+                            .bg(rgba(t_copy.border_subtle))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(render_text_field_content(
+                                "settings-cal-url-field",
+                                &t_copy,
+                                feed_url,
+                                "Secret iCal (.ics) URL",
+                                12.5,
+                                feed_focus == CalFeedField::Url,
+                                caret_visible,
+                                {
+                                    let root = root.clone();
+                                    move |x, clicks, shift, window, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.cal_feed_field_mouse_down(
+                                                CalFeedField::Url,
+                                                x,
+                                                clicks,
+                                                shift,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                                {
+                                    let root = root.clone();
+                                    move |x, window, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.cal_feed_field_mouse_move(
+                                                CalFeedField::Url,
+                                                x,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-cal-add-btn")
+                            .w(rem(23.))
+                            .h(rem(23.))
+                            .rounded(rem(6.))
+                            .flex_shrink_0()
+                            .bg(rgba(if can_add {
+                                lerp_rgb(t_copy.accent, t_copy.bg_elevated, add_hov * 0.14)
+                            } else {
+                                t_copy.bg_active
+                            }))
+                            .when(can_add, |d| d.cursor_pointer())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = root_add_h.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "settings-cal-add",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            })
+                            .on_clickable(move |_, _, cx| {
+                                if can_add {
+                                    let _ = root_add_c.update(cx, |r, cx| {
+                                        r.add_calendar_feed_from_input(cx);
+                                    });
+                                }
+                            })
+                            .child(
+                                svg()
+                                    .data(ARROW_UP_SVG)
+                                    .w(rem(13.5))
+                                    .h(rem(13.5))
+                                    .text_color(rgba(if can_add {
+                                        0xffffffff
+                                    } else {
+                                        t_copy.text_muted
+                                    })),
+                            ),
+                    ),
+            )
+            // Feed list card
+            .child(
+                div()
+                    .w_full()
+                    .rounded(rem(16.))
+                    .bg(rgba(t_copy.bg_elevated))
+                    .border_1()
+                    .border_color(rgba(t_copy.border_color))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when(feed_rows.is_empty(), |d| {
+                        d.px(rem(14.)).py(rem(14.)).child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(rem(12.))
+                                .text_color(rgba(t_copy.text_muted))
+                                .child("No calendars subscribed"),
+                        )
+                    })
+                    .children(feed_rows),
+            ),
+        )
         .into_any_element()
 }
 

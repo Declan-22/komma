@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod calendar_sync;
 mod diarize;
 mod dictionary;
 mod enhance;

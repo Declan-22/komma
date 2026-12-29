@@ -1329,6 +1329,20 @@ fn render_home_event_row(
                         cx,
                     );
                 }
+                EventSource::External {
+                    event_id,
+                    feed_id,
+                    linked_meeting_id,
+                } => {
+                    r.open_or_create_note_for_external_event(
+                        *event_id,
+                        *feed_id,
+                        *linked_meeting_id,
+                        title_c.clone(),
+                        sched_c.clone(),
+                        cx,
+                    );
+                }
             });
         })
         // Left indicator: folder/space color chip aligned with the event name line
@@ -1629,6 +1643,20 @@ fn render_day_timeline(
                                 sched_c.clone(),
                                 chk,
                                 chkd,
+                                cx,
+                            );
+                        }
+                        EventSource::External {
+                            event_id,
+                            feed_id,
+                            linked_meeting_id,
+                        } => {
+                            r.open_or_create_note_for_external_event(
+                                *event_id,
+                                *feed_id,
+                                *linked_meeting_id,
+                                title_c.clone(),
+                                sched_c.clone(),
                                 cx,
                             );
                         }

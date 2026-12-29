@@ -52,11 +52,15 @@ use super::pages::{
     CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
 };
 use super::settings_modal::{
-    DictField, RemovingVoiceTypingShortcut, RepField, SettingsTab, UI_SCALE_STEPS,
+    CalFeedField, DictField, RemovingVoiceTypingShortcut, RepField, SettingsTab, UI_SCALE_STEPS,
     VoiceTypingSubpage, clamp_ui_scale, render_settings_modal,
 };
 use super::voice_typing_hud::{VoiceTypingHudMode, VoiceTypingHudView};
-use crate::persist::{VoiceTypingHistoryEntry, VoiceTypingReplacement};
+use crate::calendar_sync;
+use crate::persist::{
+    CalendarFeedRecord, ExternalCalendarEventRecord, VoiceTypingHistoryEntry,
+    VoiceTypingReplacement,
+};
 use crate::voice_typing::{
     ShortcutBinding, VoiceTypingAction, VoiceTypingShortcuts, apply_voice_typing_replacements,
     build_chord_from_gpui, find_reserved_app_conflict, is_modifier_key,
@@ -88,8 +92,8 @@ use crate::diarize::{
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
-    EventSchedule, EventSource, HomeEventItem, ScheduledDateIndex, collect_scheduled_home_items,
-    update_note_markdown_block, upsert_scheduled_item_for_standalone,
+    EventSchedule, EventSource, HomeEventItem, ScheduledDateIndex, append_external_calendar_items,
+    collect_scheduled_home_items, update_note_markdown_block, upsert_scheduled_item_for_standalone,
     upsert_scheduled_items_for_meeting,
 };
 use crate::icons::{
@@ -733,6 +737,7 @@ pub struct RootView {
     settings_appearance_scroll: ScrollHandle,
     settings_dict_panel_scroll: ScrollHandle,
     settings_voice_typing_scroll: ScrollHandle,
+    settings_calendar_scroll: ScrollHandle,
     settings_vt_lang_scroll: ScrollHandle,
     settings_vt_mic_scroll: ScrollHandle,
     speaker_clips_scroll: ScrollHandle,
@@ -841,6 +846,13 @@ pub struct RootView {
     rep_trigger_input: TextFieldState,
     rep_value_input: TextFieldState,
     rep_focus_field: RepField,
+    calendar_feeds: Vec<CalendarFeedRecord>,
+    external_calendar_events: Vec<ExternalCalendarEventRecord>,
+    cal_feed_name_input: TextFieldState,
+    cal_feed_url_input: TextFieldState,
+    cal_feed_focus: CalFeedField,
+    cal_syncing: bool,
+    cal_status_msg: Option<String>,
     voice_typing_languages: Vec<String>,
     voice_typing_mic: Option<String>,
     voice_typing_lang_picker_open: bool,
@@ -1027,6 +1039,8 @@ impl RootView {
             .is_some_and(|v| v == "raw");
         let dictionary = store.dictionary_entries();
         let compiled_dictionary = crate::dictionary::CompiledDictionary::new(&dictionary);
+        let calendar_feeds = store.list_calendar_feeds();
+        let external_calendar_events = store.list_external_calendar_events();
 
         let mut view = Self {
             focus: cx.focus_handle(),
@@ -1116,6 +1130,13 @@ impl RootView {
             rep_trigger_input: TextFieldState::default(),
             rep_value_input: TextFieldState::default(),
             rep_focus_field: RepField::Trigger,
+            calendar_feeds,
+            external_calendar_events,
+            cal_feed_name_input: TextFieldState::default(),
+            cal_feed_url_input: TextFieldState::default(),
+            cal_feed_focus: CalFeedField::None,
+            cal_syncing: false,
+            cal_status_msg: None,
             voice_typing_languages,
             voice_typing_mic,
             voice_typing_lang_picker_open: false,
@@ -1215,6 +1236,7 @@ impl RootView {
             settings_appearance_scroll: ScrollHandle::new(),
             settings_dict_panel_scroll: ScrollHandle::new(),
             settings_voice_typing_scroll: ScrollHandle::new(),
+            settings_calendar_scroll: ScrollHandle::new(),
             settings_vt_lang_scroll: ScrollHandle::new(),
             settings_vt_mic_scroll: ScrollHandle::new(),
             speaker_clips_scroll: ScrollHandle::new(),
@@ -1381,12 +1403,19 @@ impl RootView {
     /// Rebuild `home_scheduled_cache` and its `home_scheduled_date_index` from
     /// scratch and mark the cache clean.
     fn rebuild_home_scheduled_cache(&mut self) {
-        self.home_scheduled_cache = collect_scheduled_home_items(
+        let mut items = collect_scheduled_home_items(
             &self.meetings,
             &self.standalone_events,
             &self.spaces,
             &self.folders,
         );
+        append_external_calendar_items(
+            &self.calendar_feeds,
+            &self.external_calendar_events,
+            &self.meetings,
+            &mut items,
+        );
+        self.home_scheduled_cache = items;
         self.home_scheduled_date_index =
             ScheduledDateIndex::from_items(&self.home_scheduled_cache);
         self.home_events_dirty = false;
@@ -3080,8 +3109,9 @@ impl RootView {
             self.settings_modal_open = true;
             let initial_focus = match self.settings_tab {
                 SettingsTab::Appearance => 0,
-                SettingsTab::Dictionary => 3, // DictTermInput
+                SettingsTab::Dictionary => 4, // DictTermInput
                 SettingsTab::VoiceTyping => 2, // NavVoiceTyping
+                SettingsTab::Calendar => 3, // NavCalendar
             };
             self.push_overlay(OverlayKind::SettingsModal, initial_focus);
             cx.notify();
@@ -3111,6 +3141,7 @@ impl RootView {
             self.cancel_scroll_animation(SmoothScrollId::SettingsAppearance);
             self.cancel_scroll_animation(SmoothScrollId::SettingsDictPanel);
             self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsCalendar);
             self.cancel_scroll_animation(SmoothScrollId::SettingsVtLangDropdown);
             self.cancel_scroll_animation(SmoothScrollId::SettingsVtMicDropdown);
             self.remove_overlay(OverlayKind::SettingsModal);
@@ -3128,6 +3159,7 @@ impl RootView {
         }
         if self.settings_tab == SettingsTab::VoiceTyping && tab != SettingsTab::VoiceTyping {
             self.cancel_scroll_animation(SmoothScrollId::SettingsVoiceTyping);
+            self.cancel_scroll_animation(SmoothScrollId::SettingsCalendar);
             self.cancel_scroll_animation(SmoothScrollId::SettingsVtLangDropdown);
             self.cancel_scroll_animation(SmoothScrollId::SettingsVtMicDropdown);
             self.voice_typing_recording = None;
@@ -3147,9 +3179,17 @@ impl RootView {
             self.clear_fades_with_prefix("vt-rem-");
             self.clear_fades_with_prefix("vt-bind-in-");
         }
+        if self.settings_tab == SettingsTab::Calendar && tab != SettingsTab::Calendar {
+            self.cancel_scroll_animation(SmoothScrollId::SettingsCalendar);
+            self.cal_feed_focus = CalFeedField::None;
+        }
         self.settings_tab = tab;
         if tab == SettingsTab::Dictionary {
             self.dict_focus_field = DictField::Term;
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 4);
+            self.reset_caret_blink();
+        } else if tab == SettingsTab::Calendar {
+            self.cal_feed_focus = CalFeedField::Url;
             self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
             self.reset_caret_blink();
         } else if tab == SettingsTab::VoiceTyping {
@@ -3882,6 +3922,8 @@ impl RootView {
             || self.editing_speaker_id.is_some()
             || (self.settings_modal_open
                 && (self.settings_tab == SettingsTab::Dictionary
+                    || (self.settings_tab == SettingsTab::Calendar
+                        && self.cal_feed_focus != CalFeedField::None)
                     || (self.settings_tab == SettingsTab::VoiceTyping
                         && self.voice_typing_subpage == VoiceTypingSubpage::Replacements)))
             || (self.overlays.is_empty() && self.active_meeting_id.is_some())
@@ -6223,6 +6265,8 @@ impl RootView {
         }
         if self.settings_modal_open {
             return self.settings_tab == SettingsTab::Dictionary
+                || (self.settings_tab == SettingsTab::Calendar
+                    && self.cal_feed_focus != CalFeedField::None)
                 || (self.settings_tab == SettingsTab::VoiceTyping
                     && self.voice_typing_subpage == VoiceTypingSubpage::Replacements);
         }
@@ -6778,7 +6822,7 @@ impl RootView {
     ) {
         let container_color = match source {
             EventSource::NoteBlock { meeting_id, .. } => self.container_color_for_meeting(meeting_id),
-            EventSource::Standalone(_) => None,
+            EventSource::Standalone(_) | EventSource::External { .. } => None,
         };
         let mut st = EventModalState::from_item(source, title, schedule, checkable, checked);
         st.container_color = container_color;
@@ -6994,6 +7038,10 @@ impl RootView {
                         ev,
                     );
                 }
+            }
+            Some(EventSource::External { .. }) => {
+                // External calendar events are read-only pull feeds.
+                return false;
             }
             Some(EventSource::NoteBlock {
                 meeting_id,
@@ -7273,6 +7321,7 @@ impl RootView {
                     self.standalone_events = self.store.list_standalone_events();
                 }
             }
+            EventSource::External { .. } => {}
             EventSource::NoteBlock {
                 meeting_id,
                 is_enhanced,
@@ -7324,6 +7373,358 @@ impl RootView {
         }
         self.mark_home_events_dirty();
         cx.notify();
+    }
+
+    // ---------- Local-first Calendar Export & Opt-in .ics Feed Sync ----------
+
+    pub fn open_calendar_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        self.settings_tab = SettingsTab::Calendar;
+        self.cal_feed_focus = CalFeedField::Url;
+        if !self.settings_modal_open {
+            self.settings_modal_open = true;
+            self.push_overlay(OverlayKind::SettingsModal, 3);
+        } else {
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
+        }
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn open_new_event_modal_on_date(
+        &mut self,
+        date: chrono::NaiveDate,
+        cx: &mut Context<Self>,
+    ) {
+        let st = EventModalState::new_standalone(date);
+        self.init_event_popover_state(st, cx);
+    }
+
+    pub fn export_active_event_ics(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.event_modal.as_ref() else {
+            return;
+        };
+        let Some(sched) = modal.to_schedule() else {
+            return;
+        };
+        let title = modal.title.as_str().trim();
+        let title = if title.is_empty() {
+            "Komma Event"
+        } else {
+            title
+        };
+        let ics = calendar_sync::export_event_to_ics(title, &sched, Some("Exported from Komma"));
+        match calendar_sync::write_ics_file(title, &ics) {
+            Ok(path) => {
+                let path_str = path.to_string_lossy().to_string();
+                let _ = calendar_sync::open_with_os(&path_str);
+                self.cal_status_msg = Some(format!("Exported to {}", path.display()));
+            }
+            Err(e) => {
+                self.cal_status_msg = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_active_event_in_google_calendar(&mut self, _cx: &mut Context<Self>) {
+        let Some(modal) = self.event_modal.as_ref() else {
+            return;
+        };
+        let Some(sched) = modal.to_schedule() else {
+            return;
+        };
+        let title = modal.title.as_str().trim();
+        let title = if title.is_empty() {
+            "Komma Event"
+        } else {
+            title
+        };
+        let url = calendar_sync::google_calendar_url(title, &sched, Some("From Komma"));
+        let _ = calendar_sync::open_with_os(&url);
+    }
+
+    pub fn export_all_events_ics(&mut self, cx: &mut Context<Self>) {
+        if self.home_events_dirty {
+            self.rebuild_home_scheduled_cache();
+        }
+        let native_items: Vec<HomeEventItem> = self
+            .home_scheduled_cache
+            .iter()
+            .filter(|i| !matches!(i.source, EventSource::External { .. }))
+            .cloned()
+            .collect();
+        let ics = calendar_sync::export_events_to_ics(&native_items, "Komma Events");
+        let fname = format!("komma-events-{}", Local::now().format("%Y%m%d"));
+        match calendar_sync::write_ics_file(&fname, &ics) {
+            Ok(path) => {
+                let path_str = path.to_string_lossy().to_string();
+                let _ = calendar_sync::open_with_os(&path_str);
+                self.cal_status_msg = Some(format!(
+                    "Exported {} events to {}",
+                    native_items.len(),
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                self.cal_status_msg = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cal_feed_field_mouse_down(
+        &mut self,
+        field: CalFeedField,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cal_feed_focus = field;
+        let state = match field {
+            CalFeedField::Name => &mut self.cal_feed_name_input,
+            CalFeedField::Url | CalFeedField::None => &mut self.cal_feed_url_input,
+        };
+        state.handle_mouse_down(window, abs_x, 12.5, clicks, shift);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn cal_feed_field_mouse_move(
+        &mut self,
+        field: CalFeedField,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = match field {
+            CalFeedField::Name => &mut self.cal_feed_name_input,
+            CalFeedField::Url | CalFeedField::None => &mut self.cal_feed_url_input,
+        };
+        if state.handle_mouse_move(window, abs_x, 12.5) {
+            cx.notify();
+        }
+    }
+
+    pub fn add_calendar_feed_from_input(&mut self, cx: &mut Context<Self>) {
+        let url = self.cal_feed_url_input.as_str().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let raw_name = self.cal_feed_name_input.as_str().trim().to_string();
+        let name = if raw_name.is_empty() {
+            "Calendar".to_string()
+        } else {
+            raw_name
+        };
+        let color = (self.calendar_feeds.len() as u32) % (crate::theme::TAG_COLOR_COUNT as u32);
+        let feed = self.store.create_calendar_feed(&name, &url, color);
+        let fid = feed.id;
+        self.calendar_feeds.push(feed);
+        self.cal_feed_name_input.clear();
+        self.cal_feed_url_input.clear();
+        self.cal_feed_focus = CalFeedField::Url;
+        self.reset_caret_blink();
+        cx.notify();
+        self.sync_calendar_feed_by_id(fid, cx);
+    }
+
+    pub fn toggle_calendar_feed_enabled(
+        &mut self,
+        id: i64,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.set_calendar_feed_enabled(id, enabled);
+        if let Some(f) = self.calendar_feeds.iter_mut().find(|f| f.id == id) {
+            f.enabled = enabled;
+        }
+        self.external_calendar_events = self.store.list_external_calendar_events();
+        self.mark_home_events_dirty();
+        cx.notify();
+    }
+
+    pub fn delete_calendar_feed(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.store.delete_calendar_feed(id);
+        self.calendar_feeds.retain(|f| f.id != id);
+        self.external_calendar_events = self.store.list_external_calendar_events();
+        self.mark_home_events_dirty();
+        cx.notify();
+    }
+
+    pub fn sync_calendar_feed_by_id(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(feed) = self.calendar_feeds.iter().find(|f| f.id == id).cloned() else {
+            return;
+        };
+        self.spawn_calendar_feeds_sync(vec![feed], cx);
+    }
+
+    pub fn sync_all_calendar_feeds(&mut self, cx: &mut Context<Self>) {
+        let enabled_feeds: Vec<CalendarFeedRecord> = self
+            .calendar_feeds
+            .iter()
+            .filter(|f| f.enabled)
+            .cloned()
+            .collect();
+        if enabled_feeds.is_empty() {
+            return;
+        }
+        self.spawn_calendar_feeds_sync(enabled_feeds, cx);
+    }
+
+    fn spawn_calendar_feeds_sync(
+        &mut self,
+        feeds: Vec<CalendarFeedRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        if feeds.is_empty() {
+            return;
+        }
+        self.cal_syncing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results: Vec<(i64, Result<calendar_sync::FetchedIcsFeed, String>)> = cx
+                .background_executor()
+                .spawn(async move {
+                    feeds
+                        .into_iter()
+                        .map(|f| {
+                            let res = calendar_sync::fetch_ics_feed(&f.url);
+                            (f.id, res)
+                        })
+                        .collect()
+                })
+                .await;
+
+            let _ = this.update(cx, |root, cx| {
+                let now_ts = chrono::Utc::now().timestamp();
+                for (fid, res) in results {
+                    match res {
+                        Ok(fetched) => {
+                            let tuples: Vec<(String, String, String, String, String)> = fetched
+                                .events
+                                .into_iter()
+                                .map(|ev| {
+                                    (
+                                        ev.uid,
+                                        ev.title,
+                                        ev.schedule.to_tag_string(),
+                                        ev.location,
+                                        ev.description,
+                                    )
+                                })
+                                .collect();
+                            root.store.replace_external_events_for_feed(fid, &tuples);
+                            root.store.update_calendar_feed_sync_status(
+                                fid,
+                                fetched.cal_name.as_deref(),
+                                now_ts,
+                                "",
+                            );
+                            // Ensure this calendar has its own Space on first successful sync
+                            let existing_feed = root.store.list_calendar_feeds().into_iter().find(|f| f.id == fid);
+                            if let Some(feed) = existing_feed {
+                                let has_valid_space = feed
+                                    .space_id
+                                    .is_some_and(|sid| root.spaces.iter().any(|s| s.id == sid));
+                                if !has_valid_space {
+                                    let sp_name = if feed.name.trim().is_empty() {
+                                        "Calendar".to_string()
+                                    } else {
+                                        feed.name.trim().to_string()
+                                    };
+                                    let sid = root.store.create_space(
+                                        &sp_name,
+                                        "calendar",
+                                        feed.color,
+                                        "",
+                                        "",
+                                    );
+                                    root.store.set_calendar_feed_space(fid, sid);
+                                    root.spaces = root.store.spaces();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            root.store
+                                .update_calendar_feed_sync_status(fid, None, now_ts, &err);
+                        }
+                    }
+                }
+                root.calendar_feeds = root.store.list_calendar_feeds();
+                root.external_calendar_events = root.store.list_external_calendar_events();
+                root.cal_syncing = false;
+                root.mark_home_events_dirty();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_or_create_note_for_external_event(
+        &mut self,
+        event_id: i64,
+        feed_id: i64,
+        linked_meeting_id: Option<i64>,
+        title: String,
+        schedule: Option<EventSchedule>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mid) = linked_meeting_id {
+            if self.meetings.iter().any(|m| m.id == mid) {
+                self.open_or_focus(TabTarget::Meeting(mid), cx);
+                return;
+            }
+        }
+        // Place the note inside this calendar's Space (creating it lazily if needed)
+        let space_id = if let Some(feed) = self.calendar_feeds.iter().find(|f| f.id == feed_id).cloned() {
+            if let Some(sid) = feed.space_id.filter(|sid| self.spaces.iter().any(|s| s.id == *sid)) {
+                sid
+            } else {
+                let sp_name = if feed.name.trim().is_empty() {
+                    "Calendar".to_string()
+                } else {
+                    feed.name.trim().to_string()
+                };
+                let sid = self.store.create_space(&sp_name, "calendar", feed.color, "", "");
+                self.store.set_calendar_feed_space(feed_id, sid);
+                self.spaces = self.store.spaces();
+                self.calendar_feeds = self.store.list_calendar_feeds();
+                sid
+            }
+        } else if let Some(sid) = self.spaces.first().map(|s| s.id) {
+            sid
+        } else {
+            return;
+        };
+        let clean_title = if title.trim().is_empty() {
+            "Untitled".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let raw_notes = if let Some(sched) = schedule.as_ref() {
+            format!("@event [{}] {}\n", sched.to_tag_string(), clean_title)
+        } else {
+            String::new()
+        };
+        let now_ts = chrono::Utc::now().timestamp();
+        let mid = self.store.create_meeting(
+            space_id,
+            None,
+            &clean_title,
+            now_ts,
+            "",
+            0,
+            &raw_notes,
+            "",
+        );
+        self.meetings = self.store.meetings();
+        self.store.link_external_event_to_meeting(event_id, mid);
+        self.external_calendar_events = self.store.list_external_calendar_events();
+        self.mark_home_events_dirty();
+        self.open_or_focus(TabTarget::Meeting(mid), cx);
     }
 
     pub fn toggle_transcript(&mut self, cx: &mut Context<Self>) {
@@ -7659,6 +8060,19 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn open_delete_calendar_feed_modal(&mut self, id: i64, cx: &mut Context<Self>) {
+        let name = self
+            .calendar_feeds
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+        self.delete_modal = Some(DeleteConfirmModalState::new_calendar_feed(id, name));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
     fn start_delete_modal_fade(&mut self, cx: &mut Context<Self>) {
         if self.reduced_motion_enabled() {
             if let Some(modal) = self.delete_modal.as_mut() {
@@ -7747,6 +8161,7 @@ impl RootView {
                 }
             }
             DeleteTarget::DictionaryEntry(id) => self.delete_dictionary_entry(id, cx),
+            DeleteTarget::CalendarFeed(id) => self.delete_calendar_feed(id, cx),
         }
         self.close_delete_modal(cx);
     }
@@ -11430,6 +11845,57 @@ impl RootView {
                 let cur_idx = top.focus_index % ring.len();
                 let active_ctrl = ring[cur_idx];
 
+                if self.settings_tab == SettingsTab::Calendar
+                    && self.cal_feed_focus != CalFeedField::None
+                {
+                    if key == "tab" {
+                        self.cal_feed_focus = match self.cal_feed_focus {
+                            CalFeedField::Name => CalFeedField::Url,
+                            CalFeedField::Url | CalFeedField::None => CalFeedField::Name,
+                        };
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                    if key == "enter" {
+                        if self.cal_feed_focus == CalFeedField::Name
+                            && self.cal_feed_url_input.as_str().trim().is_empty()
+                        {
+                            self.cal_feed_focus = CalFeedField::Url;
+                            self.reset_caret_blink();
+                            cx.notify();
+                        } else {
+                            self.add_calendar_feed_from_input(cx);
+                        }
+                        return;
+                    }
+                    let mut to_copy: Option<String> = None;
+                    let clip_read = || {
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], "")))
+                    };
+                    let target = match self.cal_feed_focus {
+                        CalFeedField::Name => &mut self.cal_feed_name_input,
+                        CalFeedField::Url | CalFeedField::None => &mut self.cal_feed_url_input,
+                    };
+                    let handled = target.handle_key(
+                        key,
+                        key_char,
+                        &mods,
+                        1024,
+                        clip_read,
+                        |s| to_copy = Some(s),
+                    );
+                    if let Some(s) = to_copy {
+                        cx.write_to_clipboard(ClipboardItem::new_string(s));
+                    }
+                    if handled {
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                }
+
                 if key == "tab" {
                     let next = OverlayManager::cycle_index(cur_idx, ring.len(), mods.shift);
                     self.overlays
@@ -11487,8 +11953,22 @@ impl RootView {
                             self.overlays.set_focus_index(OverlayKind::SettingsModal, 1);
                             cx.notify();
                         }
+                        "down" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
+                            cx.notify();
+                        }
                         "enter" | "space" => {
                             self.set_settings_tab(SettingsTab::VoiceTyping, cx);
+                        }
+                        _ => {}
+                    },
+                    SettingsModalControl::NavCalendar => match key {
+                        "up" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_settings_tab(SettingsTab::Calendar, cx);
                         }
                         _ => {}
                     },
@@ -16169,8 +16649,15 @@ impl Render for RootView {
                     &self.settings_dict_panel_scroll,
                     &self.settings_dict_scroll,
                     &self.settings_voice_typing_scroll,
+                    &self.settings_calendar_scroll,
                     &self.settings_vt_lang_scroll,
                     &self.settings_vt_mic_scroll,
+                    &self.calendar_feeds,
+                    &self.cal_feed_name_input,
+                    &self.cal_feed_url_input,
+                    self.cal_feed_focus,
+                    self.cal_syncing,
+                    self.cal_status_msg.as_deref(),
                     &self.dict_term_input,
                     &self.dict_hint_input,
                     &self.dict_aliases_input,

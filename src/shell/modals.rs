@@ -56,6 +56,7 @@ pub enum DeleteTarget {
     SpeakerSample(std::path::PathBuf),
     StandaloneEvent(i64),
     DictionaryEntry(i64),
+    CalendarFeed(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +213,22 @@ impl DeleteConfirmModalState {
         }
     }
 
+    pub fn new_calendar_feed(feed_id: i64, name: String) -> Self {
+        Self {
+            target: DeleteTarget::CalendarFeed(feed_id),
+            title: if name.trim().is_empty() {
+                "Calendar".to_string()
+            } else {
+                name
+            },
+            impact_summary: Some(
+                "Synced events from this calendar will be removed from Upcoming, while any notes you created will be kept.".to_string(),
+            ),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
     pub fn heading(&self) -> &'static str {
         match &self.target {
             DeleteTarget::Meeting(_) => "Delete note",
@@ -228,6 +245,7 @@ impl DeleteConfirmModalState {
             DeleteTarget::SpeakerSample(_) => "Delete voice clip",
             DeleteTarget::StandaloneEvent(_) => "Delete event",
             DeleteTarget::DictionaryEntry(_) => "Delete dictionary entry",
+            DeleteTarget::CalendarFeed(_) => "Remove calendar",
         }
     }
 
@@ -303,6 +321,16 @@ impl DeleteConfirmModalState {
                 ),
                 None => format!(
                     "Are you sure you want to delete “{}”? This term will be permanently removed from your personal dictionary.",
+                    self.title
+                ),
+            },
+            DeleteTarget::CalendarFeed(_) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to remove “{}”? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to remove “{}”? Synced events from this calendar will be removed from Upcoming.",
                     self.title
                 ),
             },
@@ -2159,7 +2187,7 @@ pub fn render_speaker_merge_modal(
     let apply_fade = fades.get("sm-modal-apply").copied().unwrap_or(0.0);
     let new_sp_fade = fades.get("sm-target-new").copied().unwrap_or(0.0);
     let unk_fade = fades.get("sm-target-unk").copied().unwrap_or(0.0);
-    let smooth = |x: f32| {
+    let _smooth = |x: f32| {
         let c = x.clamp(0.0, 1.0);
         c * c * (3.0 - 2.0 * c)
     };

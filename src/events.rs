@@ -9,7 +9,10 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, Timelike};
 
-use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, StandaloneEventRecord};
+use crate::persist::{
+    CalendarFeedRecord, ExternalCalendarEventRecord, FolderRecord, MeetingRecord, SpaceRecord,
+    StandaloneEventRecord,
+};
 
 const MIN_EVENT_YEAR: i32 = 1;
 const MAX_EVENT_YEAR: i32 = 9999;
@@ -603,6 +606,11 @@ pub enum EventSource {
         is_enhanced: bool,
         block_idx: usize,
     },
+    External {
+        event_id: i64,
+        feed_id: i64,
+        linked_meeting_id: Option<i64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -958,6 +966,53 @@ pub fn collect_scheduled_home_items(
 
     sort_scheduled_items(&mut scheduled);
     scheduled
+}
+
+/// Append cached opt-in external `.ics` calendar events into `scheduled` and re-sort.
+/// Any external event already promoted into a live Komma note (`linked_meeting_id` present in
+/// `meetings`) is skipped here so Upcoming shows the real note-backed `@event` once with zero duplicates.
+pub fn append_external_calendar_items(
+    feeds: &[CalendarFeedRecord],
+    external_events: &[ExternalCalendarEventRecord],
+    meetings: &[MeetingRecord],
+    scheduled: &mut Vec<HomeEventItem>,
+) {
+    if external_events.is_empty() {
+        return;
+    }
+    let feed_map: HashMap<i64, (&str, u32)> = feeds
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| (f.id, (f.name.as_str(), f.color)))
+        .collect();
+    for ev in external_events {
+        if let Some(mid) = ev.linked_meeting_id {
+            if meetings.iter().any(|m| m.id == mid) {
+                continue;
+            }
+        }
+        let Some(&(feed_name, feed_color)) = feed_map.get(&ev.feed_id) else {
+            continue;
+        };
+        let Some(schedule) = EventSchedule::parse(&ev.schedule_tag) else {
+            continue;
+        };
+        scheduled.push(HomeEventItem {
+            source: EventSource::External {
+                event_id: ev.id,
+                feed_id: ev.feed_id,
+                linked_meeting_id: ev.linked_meeting_id,
+            },
+            title: ev.title.clone(),
+            schedule: Some(schedule),
+            checkable: false,
+            checked: false,
+            meeting_title: None,
+            container_name: Some(feed_name.to_string()),
+            container_color: Some(feed_color),
+        });
+    }
+    sort_scheduled_items(scheduled);
 }
 
 fn scheduled_item_sort_cmp(a: &HomeEventItem, b: &HomeEventItem) -> std::cmp::Ordering {

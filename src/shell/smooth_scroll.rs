@@ -28,6 +28,7 @@ pub enum SmoothScrollId {
     SettingsAppearance,
     SettingsDictPanel,
     SettingsVoiceTyping,
+    SettingsCalendar,
     SettingsVtLangDropdown,
     SettingsVtMicDropdown,
 }
@@ -730,6 +731,7 @@ mod tests {
             SmoothScrollId::SettingsAppearance,
             SmoothScrollId::SettingsDictPanel,
             SmoothScrollId::SettingsVoiceTyping,
+            SmoothScrollId::SettingsCalendar,
         ];
 
         let mut ctrl = SmoothScrollController::new();

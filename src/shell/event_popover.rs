@@ -29,7 +29,7 @@ pub const EP_INPUT_FONT_REM: f32 = 9.5;
 pub const EP_SUGG_ROW_H_REM: f32 = 22.0;
 pub const EP_MDAY_H_REM: f32 = 24.0;
 const POPOVER_W_REM: f32 = 254.0;
-const POPOVER_H_REM: f32 = 296.0;
+const POPOVER_H_REM: f32 = 328.0;
 
 /// Compute the clamped `(left_px, top_px)` screen position for the event popover given its anchor.
 pub fn compute_event_popover_pos(anchor: Option<(f32, f32)>, window: &Window) -> (f32, f32) {
@@ -79,6 +79,21 @@ const DCHEV_L_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e
 const DCHEV_R_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m6 6l6 6l-6 6m7-12l6 6l-6 6" />
+</svg>"#;
+
+const EP_EXPORT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" d="M12 14.5v-10m0 0l-3.5 3.5M12 4.5l3.5 3.5M4 15.5v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1" />
+</svg>"#;
+
+const EP_EXT_LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" d="M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4M14 4h6m0 0v6m0-6L10 14" />
+</svg>"#;
+
+const EP_TRASH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" d="M4 7h16m-10 4v6m4-6v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" />
 </svg>"#;
 
 #[allow(clippy::too_many_arguments)]
@@ -1312,6 +1327,194 @@ pub fn render_event_popover(
                         ),
                 )),
         )
+        // Compact bottom export & actions bar
+        .child({
+            let ics_hov = fades.get("ep-btn-ics").copied().unwrap_or(0.0);
+            let gcal_hov = fades.get("ep-btn-gcal").copied().unwrap_or(0.0);
+            let del_hov = fades.get("ep-btn-del").copied().unwrap_or(0.0);
+            let is_standalone = matches!(
+                state.source,
+                Some(crate::events::EventSource::Standalone(_))
+            );
+            let r_ics_h = root.clone();
+            let r_ics_c = root.clone();
+            let r_gcal_h = root.clone();
+            let r_gcal_c = root.clone();
+            let r_del_h = root.clone();
+            let r_del_c = root.clone();
+            div()
+                .w_full()
+                .h(rem(32.))
+                .flex_shrink_0()
+                .pl(rem(8.))
+                .pr(rem(6.))
+                .border_t_1()
+                .border_color(rgba(t_copy.border_subtle))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(rem(4.))
+                .when(is_standalone, |d| {
+                    d.child(
+                        div()
+                            .id("ep-delete-standalone-btn")
+                            .mr_auto()
+                            .w(rem(22.))
+                            .h(rem(22.))
+                            .rounded(rem(6.))
+                            .bg(rgba(with_alpha(t_copy.bg_hover, del_hov)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = r_del_h.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "ep-btn-del",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            })
+                            .on_clickable(move |_, _, cx| {
+                                let _ = r_del_c.update(cx, |r, cx| {
+                                    r.open_delete_event_modal(cx);
+                                });
+                            })
+                            .child(
+                                svg()
+                                    .data(EP_TRASH_SVG)
+                                    .w(rem(12.))
+                                    .h(rem(12.))
+                                    .text_color(rgba(lerp_rgb(
+                                        t_copy.text_muted,
+                                        t_copy.error,
+                                        del_hov,
+                                    ))),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(4.))
+                        .child(
+                            div()
+                                .id("ep-export-ics-btn")
+                                .h(rem(22.))
+                                .px(rem(7.))
+                                .rounded(rem(6.))
+                                .bg(rgba(lerp_rgb(
+                                    t_copy.subtle_btn_bg(),
+                                    t_copy.subtle_btn_hover(),
+                                    ics_hov,
+                                )))
+                                .border_1()
+                                .border_color(rgba(t_copy.subtle_btn_border()))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(4.))
+                                .on_hover(move |hovered, _, cx| {
+                                    let _ = r_ics_h.update(cx, |r, cx| {
+                                        r.animate_fade(
+                                            "ep-btn-ics",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .on_clickable(move |_, _, cx| {
+                                    let _ = r_ics_c.update(cx, |r, cx| {
+                                        r.export_active_event_ics(cx);
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .data(EP_EXPORT_SVG)
+                                        .w(rem(11.5))
+                                        .h(rem(11.5))
+                                        .text_color(rgba(lerp_rgb(
+                                            t_copy.text_muted,
+                                            t_copy.text_primary,
+                                            ics_hov,
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(rem(10.5))
+                                        .text_color(rgba(lerp_rgb(
+                                            t_copy.text_secondary,
+                                            t_copy.text_primary,
+                                            ics_hov,
+                                        )))
+                                        .child("Export .ics"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ep-export-gcal-btn")
+                                .h(rem(22.))
+                                .px(rem(7.))
+                                .rounded(rem(6.))
+                                .bg(rgba(lerp_rgb(
+                                    t_copy.subtle_btn_bg(),
+                                    t_copy.subtle_btn_hover(),
+                                    gcal_hov,
+                                )))
+                                .border_1()
+                                .border_color(rgba(t_copy.subtle_btn_border()))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(4.))
+                                .on_hover(move |hovered, _, cx| {
+                                    let _ = r_gcal_h.update(cx, |r, cx| {
+                                        r.animate_fade(
+                                            "ep-btn-gcal",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .on_clickable(move |_, _, cx| {
+                                    let _ = r_gcal_c.update(cx, |r, cx| {
+                                        r.open_active_event_in_google_calendar(cx);
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .data(EP_EXT_LINK_SVG)
+                                        .w(rem(11.))
+                                        .h(rem(11.))
+                                        .text_color(rgba(lerp_rgb(
+                                            t_copy.text_muted,
+                                            t_copy.text_primary,
+                                            gcal_hov,
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(rem(10.5))
+                                        .text_color(rgba(lerp_rgb(
+                                            t_copy.text_secondary,
+                                            t_copy.text_primary,
+                                            gcal_hov,
+                                        )))
+                                        .child("Google Cal"),
+                                ),
+                        ),
+                )
+        })
         // Floating semantic suggestions dropdown overlay right below the input box
         // (keeps the day navigator and timeline 100% stationary — zero vertical jitter!)
         .when(sugg_h_anim > 0.5 && !suggestions.is_empty(), |el| {
