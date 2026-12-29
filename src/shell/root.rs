@@ -2583,7 +2583,7 @@ impl RootView {
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.active_tab = idx;
-            self.active_page = None;
+            self.set_active_page(None);
             self.close_menu(cx);
             self.icon_picker_open = false;
             self.sync_active_meeting();
@@ -2744,7 +2744,7 @@ impl RootView {
     pub fn close_tab_by_id(&mut self, tab_id: i64, cx: &mut Context<Self>) {
         if self.cleanup_untouched_meeting(tab_id) {
             if self.tabs.is_empty() {
-                self.active_page = Some(TabTarget::Home);
+                self.set_active_page(Some(TabTarget::Home));
             }
             self.sync_active_meeting();
             cx.notify();
@@ -2766,7 +2766,7 @@ impl RootView {
             self.tabs.remove(idx);
             if self.tabs.is_empty() {
                 self.active_tab = 0;
-                self.active_page = Some(TabTarget::Home);
+                self.set_active_page(Some(TabTarget::Home));
             } else if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
@@ -2780,7 +2780,7 @@ impl RootView {
         self.tabs.retain(|t| t.meeting_id == keep_id || t.pinned);
         if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == keep_id) {
             self.active_tab = pos;
-            self.active_page = None;
+            self.set_active_page(None);
         }
         self.persist_tabs();
         self.sync_active_meeting();
@@ -4413,6 +4413,15 @@ impl RootView {
         cx.notify();
     }
 
+    fn set_active_page(&mut self, next: Option<TabTarget>) {
+        if self.active_page == next {
+            return;
+        }
+        self.active_page = next;
+        self.cancel_scroll_animation(SmoothScrollId::Page);
+        self.page_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
     /// Sidebar navigation: Home / Models / Space / Folder render directly in the main
     /// canvas without adding tabs to the note tab bar. Only Meeting notes live in tabs.
     pub fn open_or_focus(&mut self, target: TabTarget, cx: &mut Context<Self>) {
@@ -4432,7 +4441,7 @@ impl RootView {
         self.clear_page_hover_fades();
         match target {
             TabTarget::Meeting(mid) => {
-                self.active_page = None;
+                self.set_active_page(None);
                 if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == mid) {
                     self.active_tab = pos;
                 } else {
@@ -4460,7 +4469,7 @@ impl RootView {
             }
             page => {
                 self.clear_page_hover_fades();
-                self.active_page = Some(page);
+                self.set_active_page(Some(page));
                 if page == TabTarget::Models {
                     self.refresh_model_readiness(cx);
                 } else if let TabTarget::Speaker(sp_id) = page {
@@ -4725,7 +4734,7 @@ impl RootView {
         if matches!(self.active_page, Some(TabTarget::Space(sid)) if sid == space_id)
             || matches!(self.active_page, Some(TabTarget::Folder(fid)) if !self.folders.iter().any(|f| f.id == fid))
         {
-            self.active_page = Some(TabTarget::Home);
+            self.set_active_page(Some(TabTarget::Home));
         }
         self.sync_active_meeting();
         if self.transcript_expanded {
@@ -4740,7 +4749,7 @@ impl RootView {
         self.meetings = self.store.meetings();
         self.mark_home_events_dirty();
         if matches!(self.active_page, Some(TabTarget::Folder(fid)) if fid == folder_id) {
-            self.active_page = Some(TabTarget::Home);
+            self.set_active_page(Some(TabTarget::Home));
         }
         cx.notify();
     }
@@ -5367,7 +5376,6 @@ impl RootView {
         self.clear_page_hover_fades();
         self.speaker_brief_status = None;
         self.speaker_brief_bullet_times.clear();
-        self.page_scroll.set_offset(point(px(0.), px(0.)));
         self.open_or_focus(TabTarget::Speaker(speaker_id), cx);
     }
 
@@ -10152,7 +10160,7 @@ impl RootView {
         self.speaker_meetings_cache.remove(&speaker_id);
         self.speaker_meetings_rev = self.speaker_meetings_rev.wrapping_add(1);
         if self.active_page == Some(TabTarget::Speaker(speaker_id)) {
-            self.active_page = Some(TabTarget::Speakers);
+            self.set_active_page(Some(TabTarget::Speakers));
         }
         self.speaker_clips_cache.remove(&speaker_id);
         let next_gen = self
@@ -19414,6 +19422,141 @@ mod tests {
                     .enqueue_mock_for_test(SmoothScrollId::Page, 2000.0, -80.0);
                 root.sync_active_meeting();
                 assert!(!root.smooth_scroll.has_active_tracks());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn page_scroll_resets_on_active_page_transitions_and_preserves_same_page() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, _window, cx| {
+                let zero = point(px(0.), px(0.));
+                let scrolled = point(px(0.), px(-240.));
+
+                // 1) open_or_focus page switches reset page_scroll to (0, 0)
+                root.open_or_focus(TabTarget::Models, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Models));
+                root.page_scroll.set_offset(scrolled);
+                assert_eq!(root.page_scroll.offset(), scrolled);
+
+                // Re-focusing the already-active page preserves page_scroll offset
+                root.open_or_focus(TabTarget::Models, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Models));
+                assert_eq!(root.page_scroll.offset(), scrolled);
+
+                // Switching to Speakers resets page_scroll
+                root.open_or_focus(TabTarget::Speakers, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Speakers));
+                assert_eq!(root.page_scroll.offset(), zero);
+
+                // Switching from a scrolled page to a meeting tab resets page_scroll immediately
+                root.page_scroll.set_offset(scrolled);
+                root.open_or_focus(TabTarget::Meeting(meeting_id), cx);
+                assert_eq!(root.active_page, None);
+                assert_eq!(root.page_scroll.offset(), zero);
+
+                // 2) activate_tab and close_other_tabs reset page_scroll when leaving a page
+                root.open_or_focus(TabTarget::Home, cx);
+                root.page_scroll.set_offset(scrolled);
+                root.activate_tab(meeting_id, cx);
+                assert_eq!(root.active_page, None);
+                assert_eq!(root.page_scroll.offset(), zero);
+
+                root.open_or_focus(TabTarget::Models, cx);
+                root.page_scroll.set_offset(scrolled);
+                root.close_other_tabs(meeting_id, cx);
+                assert_eq!(root.active_page, None);
+                assert_eq!(root.page_scroll.offset(), zero);
+
+                // 3) close_tab_by_id fallback to Home resets page_scroll when active_page changes
+                root.page_scroll.set_offset(scrolled);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -90.0);
+                root.close_tab_by_id(meeting_id, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Home));
+                assert_eq!(root.page_scroll.offset(), zero);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Page));
+
+                // Closing the last meeting tab while already on Home preserves Home's scroll offset
+                let temp_mid = root.store.create_meeting(
+                    space_id,
+                    Some(folder_id),
+                    "Temp Meeting",
+                    0,
+                    "",
+                    0,
+                    "",
+                    "",
+                );
+                root.meetings = root.store.meetings();
+                root.tabs.push(NoteTab {
+                    meeting_id: temp_mid,
+                    title: "Temp Meeting".into(),
+                    pinned: false,
+                });
+                root.page_scroll.set_offset(scrolled);
+                root.close_tab_by_id(temp_mid, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Home));
+                assert_eq!(root.page_scroll.offset(), scrolled);
+
+                // 4) delete_folder falls back to Home, cancels SmoothScrollId::Page, and resets page_scroll
+                let extra_folder = root
+                    .store
+                    .create_folder(space_id, "Extra Folder", "folder", 0, "", "");
+                root.folders = root.store.folders();
+                root.open_or_focus(TabTarget::Folder(extra_folder), cx);
+                assert_eq!(root.active_page, Some(TabTarget::Folder(extra_folder)));
+                root.page_scroll.set_offset(scrolled);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -90.0);
+                root.delete_folder(extra_folder, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Home));
+                assert_eq!(root.page_scroll.offset(), zero);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Page));
+
+                // 5) delete_space falls back to Home, cancels SmoothScrollId::Page, and resets page_scroll
+                let extra_space = root
+                    .store
+                    .create_space("Extra Space", "folder", 0, "", "");
+                root.spaces = root.store.spaces();
+                root.open_or_focus(TabTarget::Space(extra_space), cx);
+                assert_eq!(root.active_page, Some(TabTarget::Space(extra_space)));
+                root.page_scroll.set_offset(scrolled);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -90.0);
+                root.delete_space(extra_space, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Home));
+                assert_eq!(root.page_scroll.offset(), zero);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Page));
+
+                // 6) Speaker detail exit (open_or_focus -> Speakers) and delete_speaker_profile reset page_scroll
+                let sp_id = root
+                    .store
+                    .create_speaker_with_icon("Test Speaker", "user", 0, &[], 0);
+                root.speakers = root.store.speakers();
+                root.open_speaker_page(sp_id, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Speaker(sp_id)));
+                root.page_scroll.set_offset(scrolled);
+                root.open_or_focus(TabTarget::Speakers, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Speakers));
+                assert_eq!(root.page_scroll.offset(), zero);
+
+                root.open_speaker_page(sp_id, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Speaker(sp_id)));
+                root.page_scroll.set_offset(scrolled);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -90.0);
+                root.delete_speaker_profile(sp_id, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Speakers));
+                assert_eq!(root.page_scroll.offset(), zero);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Page));
             })
             .unwrap();
             cx.spawn(async move |cx| {
