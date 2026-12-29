@@ -13,7 +13,9 @@ use super::overlay_manager::SettingsModalControl;
 use super::paint_in_layer;
 use super::render_dashed_divider;
 use super::root::RootView;
-use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
+use super::smooth_scroll::{
+    SmoothScrollId, smooth_scroll_wrapper, stop_propagation_while_scrollable,
+};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::icons::ICON_TRASH;
 use crate::persist::{DictionaryEntry, VoiceTypingReplacement};
@@ -2213,7 +2215,7 @@ fn render_dictionary_tab(
                 .border_1()
                 .border_color(rgba(t.border_color))
                 .overflow_y_scroll()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(stop_propagation_while_scrollable(dict_scroll.clone()))
                 .child(
                     smooth_scroll_wrapper(
                         SmoothScrollId::SettingsDictList,
