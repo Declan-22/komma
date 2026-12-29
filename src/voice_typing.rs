@@ -417,8 +417,9 @@ pub fn apply_voice_typing_replacements(
                 out.push_str(replacement);
                 pos = end;
             } else {
-                out.push_str(&current[pos..start + 1]);
-                pos = start + 1;
+                let step = current[start..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&current[pos..start + step]);
+                pos = start + step;
             }
         }
         out.push_str(&current[pos..]);
@@ -517,5 +518,73 @@ mod tests {
         assert_eq!(format_gpui_key_label("space").as_deref(), Some("Space"));
         assert_eq!(format_gpui_key_label("z").as_deref(), Some("Z"));
         assert_eq!(format_gpui_key_label("f12").as_deref(), Some("F12"));
+    }
+
+    #[test]
+    fn apply_replacements_handles_multibyte_utf8_rejected_boundaries() {
+        let accented = vec![crate::persist::VoiceTypingReplacement {
+            id: 1,
+            trigger: "é".to_string(),
+            replacement: "e".to_string(),
+        }];
+        assert_eq!(apply_voice_typing_replacements("aé", &accented), "aé");
+        assert_eq!(apply_voice_typing_replacements("éa", &accented), "éa");
+        assert_eq!(apply_voice_typing_replacements("é", &accented), "e");
+        assert_eq!(apply_voice_typing_replacements("aé é", &accented), "aé e");
+
+        let cyrillic = vec![crate::persist::VoiceTypingReplacement {
+            id: 2,
+            trigger: "привет".to_string(),
+            replacement: "hello".to_string(),
+        }];
+        assert_eq!(
+            apply_voice_typing_replacements("1привет", &cyrillic),
+            "1привет"
+        );
+        assert_eq!(
+            apply_voice_typing_replacements("привет1", &cyrillic),
+            "привет1"
+        );
+        assert_eq!(
+            apply_voice_typing_replacements("1привет привет", &cyrillic),
+            "1привет hello"
+        );
+
+        let three_and_four_byte = vec![
+            crate::persist::VoiceTypingReplacement {
+                id: 3,
+                trigger: "€".to_string(),
+                replacement: "EUR".to_string(),
+            },
+            crate::persist::VoiceTypingReplacement {
+                id: 4,
+                trigger: "🚀".to_string(),
+                replacement: "rocket".to_string(),
+            },
+        ];
+        assert_eq!(
+            apply_voice_typing_replacements("5€ € a🚀 🚀", &three_and_four_byte),
+            "5€ EUR a🚀 rocket"
+        );
+    }
+
+    #[test]
+    fn apply_replacements_preserves_ascii_and_longest_first_behavior() {
+        let replacements = vec![
+            crate::persist::VoiceTypingReplacement {
+                id: 1,
+                trigger: "komma".to_string(),
+                replacement: "Komma".to_string(),
+            },
+            crate::persist::VoiceTypingReplacement {
+                id: 2,
+                trigger: "komma app".to_string(),
+                replacement: "Komma Desktop".to_string(),
+            },
+        ];
+        assert_eq!(
+            apply_voice_typing_replacements("use KOMMA app, not subkomma or komma", &replacements),
+            "use Komma Desktop, not subkomma or Komma"
+        );
     }
 }
