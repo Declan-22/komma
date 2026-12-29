@@ -592,17 +592,42 @@ impl VoiceTypingHudView {
         self.anim_wakeup.wake();
     }
 
-    fn reset_mode_timer_and_hover(&mut self) {
+    fn reset_mode_timer_preserving_bottom_hover(&mut self) {
         self.non_hovered_elapsed = Duration::ZERO;
         self.last_tick_at = Instant::now();
-        self.hovered_bottom = false;
         self.hovered_preview = false;
         self.hovered_history_card = false;
         self.hovered_error = false;
-        self.was_hovering_pill = false;
-        self.hovered_history_btn = false;
+        self.was_hovering_pill = self.hovered_bottom;
         self.hovered_close_btn = false;
         self.hovered_history_id = None;
+    }
+
+    fn reset_mode_timer_and_hover(&mut self) {
+        self.hovered_bottom = false;
+        self.hovered_history_btn = false;
+        self.reset_mode_timer_preserving_bottom_hover();
+    }
+
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.mode, VoiceTypingHudMode::History) {
+            if self.bottom_is_pasted {
+                self.mode = VoiceTypingHudMode::Pasted;
+                self.reset_mode_timer_preserving_bottom_hover();
+            } else if let Some(prev) = self.last_copied_text.clone() {
+                self.mode = VoiceTypingHudMode::Copied { text: prev };
+                self.preview_dismissed = true;
+                self.reset_mode_timer_preserving_bottom_hover();
+            } else {
+                self.start_closing(cx);
+                return;
+            }
+        } else {
+            self.mode = VoiceTypingHudMode::History;
+            self.reset_mode_timer_preserving_bottom_hover();
+        }
+        self.wake_anim_loop();
+        cx.notify();
     }
 
     fn desired_upper(&self) -> UpperPanel {
@@ -1153,23 +1178,7 @@ impl VoiceTypingHudView {
                                     }
                                 }))
                                 .on_clickable(cx.listener(|this, _, _, cx| {
-                                    if matches!(this.mode, VoiceTypingHudMode::History) {
-                                        if this.bottom_is_pasted {
-                                            this.mode = VoiceTypingHudMode::Pasted;
-                                            this.reset_mode_timer_and_hover();
-                                        } else if let Some(prev) = this.last_copied_text.clone() {
-                                            this.mode = VoiceTypingHudMode::Copied { text: prev };
-                                            this.preview_dismissed = true;
-                                            this.reset_mode_timer_and_hover();
-                                        } else {
-                                            this.start_closing(cx);
-                                        }
-                                    } else {
-                                        this.mode = VoiceTypingHudMode::History;
-                                        this.reset_mode_timer_and_hover();
-                                    }
-                                    this.wake_anim_loop();
-                                    cx.notify();
+                                    this.toggle_history(cx);
                                 }))
                                 .child(
                                     svg()
@@ -2736,5 +2745,212 @@ mod tests {
         let resume_outcome = hud.advance_tick(COUNTDOWN_TICK_DELAY, Some((10.0, 10.0)));
         assert!(resume_outcome.keep_going);
         assert_eq!(hud.non_hovered_elapsed, COUNTDOWN_TICK_DELAY);
+    }
+
+    #[test]
+    fn in_place_history_toggle_preserves_bottom_hover_without_os_cursor() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Light));
+            let view = cx.new(|_| {
+                let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+                    text: "Transcript".into(),
+                });
+                hud.container_bounds
+                    .bottom_pill
+                    .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+                hud.container_bounds
+                    .preview_pill
+                    .set(Some(make_bounds(60.0, 190.0, 224.0, 36.0)));
+                hud.non_hovered_elapsed = Duration::from_millis(1500);
+                hud.hovered_bottom = true;
+                hud.hovered_history_btn = true;
+                hud.history_btn_hov = 1.0;
+                hud.was_hovering_pill = true;
+                hud.hovered_preview = true;
+                hud.hovered_close_btn = true;
+                hud.hovered_history_card = true;
+                hud.hovered_history_id = Some(7);
+                hud.hovered_error = true;
+                hud
+            });
+
+            view.update(cx, |hud, cx| {
+                // Toggle Copied -> History while hovering bottom pill / history button.
+                hud.toggle_history(cx);
+                assert!(matches!(hud.mode, VoiceTypingHudMode::History));
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert!(hud.was_hovering_pill);
+                assert!(!hud.hovered_preview);
+                assert!(!hud.hovered_history_card);
+                assert!(!hud.hovered_error);
+                assert!(!hud.hovered_close_btn);
+                assert_eq!(hud.hovered_history_id, None);
+
+                let tick = hud.advance_tick(Duration::from_millis(16), None);
+                assert!(tick.keep_going);
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert_eq!(hud.history_btn_hov, 1.0);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+                // Simulate stale history card hover before toggling History -> Copied.
+                hud.hovered_history_card = true;
+                hud.hovered_history_id = Some(9);
+                hud.toggle_history(cx);
+                assert!(matches!(hud.mode, VoiceTypingHudMode::Copied { .. }));
+                assert!(hud.preview_dismissed);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert!(hud.was_hovering_pill);
+                assert!(!hud.hovered_history_card);
+                assert_eq!(hud.hovered_history_id, None);
+
+                // Auto-hide stays paused and button hover stays active while cursor stays on pill.
+                for _ in 0..250 {
+                    assert!(hud.advance_tick(Duration::from_millis(20), None).keep_going);
+                }
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert_eq!(hud.history_btn_hov, 1.0);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+                assert!(!hud.closing);
+
+                // Leaving the bottom pill clears hover and resumes auto-hide on schedule.
+                hud.hovered_bottom = false;
+                hud.hovered_history_btn = false;
+                assert!(hud.advance_tick(Duration::from_millis(16), None).keep_going);
+                assert!(!hud.was_hovering_pill);
+                assert!(hud.history_btn_hov < 1.0);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+                assert!(hud.advance_tick(Duration::from_millis(3800), None).keep_going);
+                assert!(hud.closing);
+            });
+
+            // Verify `set_mode` clears preserved bottom hover and resumes auto-hide without os_cursor.
+            view.update(cx, |hud, cx| {
+                hud.hovered_bottom = true;
+                hud.hovered_history_btn = true;
+                hud.history_btn_hov = 1.0;
+                hud.was_hovering_pill = true;
+
+                hud.set_mode(VoiceTypingHudMode::Pasted, None, cx);
+                assert!(!hud.hovered_bottom);
+                assert!(!hud.hovered_history_btn);
+                assert!(!hud.was_hovering_pill);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+                assert!(hud.advance_tick(Duration::from_millis(1150), None).keep_going);
+                assert!(hud.history_btn_hov < 1.0);
+                assert!(hud.closing);
+            });
+
+            // Verify toggling off History without a prior bottom state still closes the HUD.
+            let history_only = cx.new(|_| make_test_hud(VoiceTypingHudMode::History));
+            history_only.update(cx, |hud, cx| {
+                assert!(!hud.bottom_is_pasted);
+                assert!(hud.last_copied_text.is_none());
+                hud.toggle_history(cx);
+                assert!(hud.closing);
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn in_place_history_toggle_preserves_bottom_hover_with_os_cursor() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Light));
+            let view = cx.new(|_| {
+                let mut hud = make_test_hud(VoiceTypingHudMode::Pasted);
+                hud.container_bounds
+                    .bottom_pill
+                    .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+                hud.non_hovered_elapsed = Duration::from_millis(600);
+                hud.hovered_bottom = true;
+                hud.hovered_history_btn = true;
+                hud.history_btn_hov = 1.0;
+                hud.was_hovering_pill = true;
+                hud.hovered_history_card = true;
+                hud.hovered_history_id = Some(3);
+                hud
+            });
+
+            let inside_bottom = Some((150.0, 250.0));
+            let outside_hud = Some((10.0, 10.0));
+
+            view.update(cx, |hud, cx| {
+                // Toggle Pasted -> History while cursor is over bottom pill.
+                hud.toggle_history(cx);
+                assert!(matches!(hud.mode, VoiceTypingHudMode::History));
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert!(hud.was_hovering_pill);
+                assert!(!hud.hovered_history_card);
+                assert_eq!(hud.hovered_history_id, None);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+                assert!(
+                    hud.advance_tick(Duration::from_millis(16), inside_bottom)
+                        .keep_going
+                );
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert_eq!(hud.history_btn_hov, 1.0);
+
+                // Toggle History -> Pasted while cursor stays over bottom pill.
+                hud.hovered_history_card = true;
+                hud.hovered_history_id = Some(11);
+                hud.toggle_history(cx);
+                assert!(matches!(hud.mode, VoiceTypingHudMode::Pasted));
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert!(hud.was_hovering_pill);
+                assert!(!hud.hovered_history_card);
+                assert_eq!(hud.hovered_history_id, None);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+                for _ in 0..100 {
+                    assert!(
+                        hud.advance_tick(Duration::from_millis(20), inside_bottom)
+                            .keep_going
+                    );
+                }
+                assert!(hud.hovered_bottom);
+                assert!(hud.hovered_history_btn);
+                assert_eq!(hud.history_btn_hov, 1.0);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+                assert!(!hud.closing);
+
+                // Moving cursor outside the bottom pill clears hover and resumes auto-hide.
+                assert!(
+                    hud.advance_tick(Duration::from_millis(16), outside_hud)
+                        .keep_going
+                );
+                assert!(!hud.hovered_bottom);
+                assert!(!hud.hovered_history_btn);
+                assert!(!hud.was_hovering_pill);
+                assert!(hud.history_btn_hov < 1.0);
+                assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+                assert!(
+                    hud.advance_tick(Duration::from_millis(1150), outside_hud)
+                        .keep_going
+                );
+                assert!(hud.closing);
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }
