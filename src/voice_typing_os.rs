@@ -713,10 +713,10 @@ pub fn configure_hud_window_hidden(hwnd: usize) {
     let _ = hwnd;
 }
 
-/// Complete deferred initial positioning and queue the initial hidden-window `WM_PAINT`
-/// on `cx.foreground_executor()` after `cx.open_window` has released `AppCell`.
-/// Guarded against stale or destroyed `HWND`s; flushes any reveal request that arrived
-/// before initial positioning completed.
+/// Complete deferred initial positioning and queue a forced hidden-window update
+/// (`WM_GPUI_FORCE_UPDATE_WINDOW`) on `cx.foreground_executor()` after `cx.open_window` has
+/// released `AppCell`. Guarded against stale or destroyed `HWND`s; flushes any reveal request
+/// that arrived before initial positioning completed.
 pub fn position_hud_window_initial(
     hwnd: usize,
     logical_x: f32,
@@ -1148,6 +1148,27 @@ impl HudPostPresentRevealState {
         }
     }
 
+    /// Record a swap-chain resize (`IDXGISwapChain::ResizeBuffers`). While the HUD is still
+    /// hidden (`!revealed`), clears `has_presented` so reveal gating waits for a post-resize
+    /// transparent `Present()`. If reveal was already requested, posts a forced update and arms
+    /// the 250 ms fallback timer if not already armed. Already-revealed windows ignore resize
+    /// invalidation.
+    pub fn on_resize_action(&mut self) -> BoundedRevealAction {
+        if self.revealed {
+            return BoundedRevealAction::None;
+        }
+        self.has_presented = false;
+        if self.reveal_requested {
+            let arm_fallback_timer = !self.fallback_timer_armed;
+            if arm_fallback_timer {
+                self.fallback_timer_armed = true;
+            }
+            BoundedRevealAction::ForceUpdate { arm_fallback_timer }
+        } else {
+            BoundedRevealAction::None
+        }
+    }
+
     /// Handle firing of the bounded 250 ms fallback timer. Posts `WM_GPUI_REVEAL_NO_ACTIVATE`
     /// once if the HUD is still unrevealed after repeated paint attempts.
     pub fn on_fallback_timer(&mut self) -> BoundedRevealAction {
@@ -1268,7 +1289,6 @@ mod win {
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
-    const WM_PAINT: UINT = 0x000F;
     const WM_QUIT: u32 = 0x0012;
     const WM_SETCURSOR: UINT = 0x0020;
     const WM_MOUSEMOVE: UINT = 0x0200;
@@ -2590,11 +2610,12 @@ mod win {
                 logical_h,
                 SWP_FRAMECHANGED,
             );
-
-            // 2. Queue a paint on the hidden HWND so GPUI presents the first transparent
-            //    DirectX frame before ShowWindow(SW_SHOWNOACTIVATE) reveals the window.
-            PostMessageW(hwnd, WM_PAINT, 0, 0);
         }
+
+        // 2. Queue a forced GPUI update on the hidden HWND so DirectX presents a fresh
+        //    transparent frame on the resized swap chain before ShowWindow(SW_SHOWNOACTIVATE)
+        //    reveals the window.
+        gpui_windows::request_transparent_window_force_update(hwnd_raw);
         HUD_INITIAL_POSITIONED.store(true, Ordering::Release);
         if HUD_REVEAL_WAITING_FOR_POSITION.swap(false, Ordering::AcqRel) {
             let still_valid = unsafe { IsWindow(hwnd) != 0 };
@@ -3365,6 +3386,103 @@ mod tests {
         assert!(recovered.revealed);
         assert!(!recovered.fallback_timer_armed);
         assert_eq!(recovered.on_fallback_timer(), BoundedRevealAction::None);
+    }
+
+    #[test]
+    fn post_present_reveal_state_invalidates_has_presented_on_unrevealed_resize() {
+        // Case 1: Pre-resize present -> swap-chain resize -> reveal requested -> post-resize present.
+        let mut state = HudPostPresentRevealState::default();
+        assert_eq!(
+            state.on_transparent_present_action(),
+            BoundedRevealAction::None
+        );
+        assert!(state.has_presented);
+        assert!(!state.revealed);
+
+        assert_eq!(state.on_resize_action(), BoundedRevealAction::None);
+        assert!(!state.has_presented);
+        assert!(!state.revealed);
+        assert!(!state.fallback_timer_armed);
+
+        // Reveal requested after resize must force-update and arm fallback timer instead of
+        // revealing the newly allocated blank swap-chain buffer.
+        assert_eq!(
+            state.request_reveal_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: true
+            }
+        );
+        assert!(state.reveal_requested);
+        assert!(!state.revealed);
+        assert!(state.fallback_timer_armed);
+
+        // Post-resize transparent present reveals and cancels the armed fallback timer.
+        assert_eq!(
+            state.on_transparent_present_action(),
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer: true
+            }
+        );
+        assert!(state.has_presented);
+        assert!(state.revealed);
+        assert!(!state.fallback_timer_armed);
+
+        // Case 2: Already-revealed window ignores resize invalidation and preserves `has_presented`.
+        assert_eq!(state.on_resize_action(), BoundedRevealAction::None);
+        assert!(state.has_presented);
+        assert!(state.revealed);
+        assert!(!state.fallback_timer_armed);
+        assert_eq!(
+            state.on_transparent_present_action(),
+            BoundedRevealAction::None
+        );
+
+        // Case 3: Resize while reveal is already requested triggers forced update without
+        // re-arming an already armed fallback timer, or arms it if unarmed.
+        let mut reveal_then_resize = HudPostPresentRevealState::default();
+        assert_eq!(
+            reveal_then_resize.request_reveal_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: true
+            }
+        );
+        assert_eq!(
+            reveal_then_resize.on_resize_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: false
+            }
+        );
+        assert!(!reveal_then_resize.has_presented);
+        assert!(reveal_then_resize.fallback_timer_armed);
+        assert_eq!(
+            reveal_then_resize.on_transparent_present_action(),
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer: true
+            }
+        );
+
+        let mut unarmed_reveal_resize = HudPostPresentRevealState {
+            has_presented: true,
+            reveal_requested: true,
+            revealed: false,
+            fallback_timer_armed: false,
+        };
+        assert_eq!(
+            unarmed_reveal_resize.on_resize_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: true
+            }
+        );
+        assert!(!unarmed_reveal_resize.has_presented);
+        assert!(unarmed_reveal_resize.fallback_timer_armed);
+        assert_eq!(
+            unarmed_reveal_resize.on_fallback_timer(),
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer: false
+            }
+        );
+        assert!(unarmed_reveal_resize.revealed);
+        assert!(!unarmed_reveal_resize.fallback_timer_armed);
     }
 
     #[test]
