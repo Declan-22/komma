@@ -88,11 +88,33 @@ struct TransparentWindowState {
     fallback_timer_armed: bool,
 }
 
+/// Callback invoked on the Win32 UI thread when `WM_GPUI_TRANSPARENT_POINTER_ENTER` is
+/// delivered to a registered transparent overlay window.
+pub type TransparentPointerEnterHandler = fn(usize);
+
 static REGISTERED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static REGISTRY: OnceLock<RwLock<HashMap<usize, TransparentWindowState>>> = OnceLock::new();
+static POINTER_ENTER_HANDLER: OnceLock<RwLock<Option<TransparentPointerEnterHandler>>> =
+    OnceLock::new();
 
 fn registry() -> &'static RwLock<HashMap<usize, TransparentWindowState>> {
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn pointer_enter_handler() -> &'static RwLock<Option<TransparentPointerEnterHandler>> {
+    POINTER_ENTER_HANDLER.get_or_init(|| RwLock::new(None))
+}
+
+/// Register (or clear) the UI-thread callback for `WM_GPUI_TRANSPARENT_POINTER_ENTER`.
+pub fn set_transparent_pointer_enter_handler(handler: Option<TransparentPointerEnterHandler>) {
+    *pointer_enter_handler().write() = handler;
+}
+
+pub(crate) fn on_transparent_pointer_enter(hwnd: HWND) {
+    let handler = *pointer_enter_handler().read();
+    if let Some(cb) = handler {
+        cb(hwnd.0 as usize);
+    }
 }
 
 /// Register a transparent overlay `HWND` for `WM_NCHITTEST` pass-through and post-present reveal.

@@ -902,6 +902,102 @@ pub(crate) fn should_hud_be_click_through_physical(
     should_hud_be_click_through(rects, cursor_logical, closing)
 }
 
+/// Click-through state of the Voice Typing HUD window (`WS_EX_TRANSPARENT`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HudClickThroughState {
+    Unknown,
+    Interactive,
+    Transparent,
+}
+
+/// Action required on the `komma-vt-hook` thread to reconcile `WH_MOUSE_LL` with HUD state.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HudPointerHookAction {
+    None,
+    Install,
+    Unhook,
+}
+
+/// Pure predicate: the HUD-scoped `WH_MOUSE_LL` hook should be installed if and only if
+/// the HUD window is open (`hwnd != 0`), not closing, and in click-through mode
+/// (`WS_EX_TRANSPARENT`).
+#[allow(dead_code)]
+pub(crate) fn should_hud_pointer_hook_be_installed(
+    hwnd: usize,
+    closing: bool,
+    click_through_state: HudClickThroughState,
+) -> bool {
+    hwnd != 0 && !closing && click_through_state == HudClickThroughState::Transparent
+}
+
+/// Pure transition helper deciding whether the `komma-vt-hook` thread needs to install or
+/// unhook `WH_MOUSE_LL`.
+#[allow(dead_code)]
+pub(crate) fn hud_pointer_hook_sync_action(
+    currently_installed: bool,
+    wanted: bool,
+) -> HudPointerHookAction {
+    match (currently_installed, wanted) {
+        (false, true) => HudPointerHookAction::Install,
+        (true, false) => HudPointerHookAction::Unhook,
+        _ => HudPointerHookAction::None,
+    }
+}
+
+/// Pure decision helper: returns `true` when transitioning click-through state into
+/// interactive mode (`WS_EX_TRANSPARENT` cleared) should post synthetic `WM_MOUSEMOVE`
+/// and `WM_SETCURSOR` messages to synchronize GPUI hover highlights and cursor style.
+#[allow(dead_code)]
+pub(crate) fn should_post_synthetic_mouse_sync(
+    prev_state: HudClickThroughState,
+    next_click_through: bool,
+    closing: bool,
+) -> bool {
+    !closing && !next_click_through && prev_state != HudClickThroughState::Interactive
+}
+
+/// Pure decision helper for the `WH_MOUSE_LL` callback: returns `true` when a low-level
+/// pointer move at client-space physical coordinates enters a visible rounded HUD container
+/// while click-through is active and no entry notification is already in flight.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_trigger_hud_pointer_entry(
+    hwnd: usize,
+    closing: bool,
+    click_through_state: HudClickThroughState,
+    entry_pending: bool,
+    rects: &[HudRegionRect],
+    client_phys_x: i32,
+    client_phys_y: i32,
+    dpi: f32,
+) -> bool {
+    if !should_hud_pointer_hook_be_installed(hwnd, closing, click_through_state)
+        || entry_pending
+        || rects.is_empty()
+    {
+        return false;
+    }
+    hud_regions_hit_test_physical(rects, client_phys_x, client_phys_y, dpi)
+}
+
+/// Pack signed physical client-space coordinates into a Win32 `WM_MOUSEMOVE` `LPARAM`
+/// (low 16 bits = `x`, high 16 bits = `y`).
+#[allow(dead_code)]
+pub(crate) fn pack_mouse_lparam(client_phys_x: i32, client_phys_y: i32) -> isize {
+    let x16 = client_phys_x.clamp(i16::MIN as i32, i16::MAX as i32) as u16 as usize;
+    let y16 = client_phys_y.clamp(i16::MIN as i32, i16::MAX as i32) as u16 as usize;
+    ((y16 << 16) | x16) as isize
+}
+
+/// Pack hit-test code (low word) and mouse message ID (high word) into a Win32 `WM_SETCURSOR`
+/// `LPARAM`.
+#[allow(dead_code)]
+pub(crate) fn pack_set_cursor_lparam(hit_test: u16, mouse_msg: u16) -> isize {
+    (((mouse_msg as usize) << 16) | (hit_test as usize)) as isize
+}
+
 /// Pure stale-HWND guard used by every deferred HUD positioning task: requires a non-zero
 /// `expected_hwnd` matching the active `HUD_HWND` and a valid Win32 window (`IsWindow != 0`).
 #[allow(dead_code)]
@@ -1109,10 +1205,28 @@ pub fn update_hud_hit_test_regions(rects: &[HudRegionRect]) {
     let _ = rects;
 }
 
+/// Register a wakeup callback (backed by `HudAnimWakeup::wake`) so pointer entry detected by
+/// the Windows `WH_MOUSE_LL` hook can immediately interrupt idle `_anim_task` sleeps.
+pub fn register_hud_anim_wakeup(wakeup: Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(target_os = "windows")]
+    win::register_hud_anim_wakeup_win32(wakeup);
+    #[cfg(not(target_os = "windows"))]
+    let _ = wakeup;
+}
+
 /// Clear the stored HUD `HWND` and cached hit-test region state when closing the HUD window.
 pub fn clear_hud_window() {
     #[cfg(target_os = "windows")]
     win::clear_hud_window_win32();
+}
+
+/// Clear the stored HUD `HWND` only if it still matches `expected_hwnd` (used on view drop so
+/// tearing down an older HUD cannot clobber a newly opened HUD).
+pub fn clear_hud_window_if_matching(expected_hwnd: usize) {
+    #[cfg(target_os = "windows")]
+    win::clear_hud_window_if_matching_win32(expected_hwnd);
+    #[cfg(not(target_os = "windows"))]
+    let _ = expected_hwnd;
 }
 
 #[cfg(target_os = "windows")]
@@ -1121,15 +1235,18 @@ mod win {
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::{Duration, Instant};
 
     use super::{
-        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HookState, HudRegionRect,
-        UIA_COMBO_BOX_CONTROL_TYPE_ID, UIA_EDIT_CONTROL_TYPE_ID, VK_LMENU, VK_LSHIFT, VK_LWIN,
-        VK_RMENU, VK_RSHIFT, VK_RWIN, is_matching_active_hud_hwnd, logical_window_rect_to_physical,
-        queue, shared_shortcuts, should_hud_be_click_through, uia_props_indicate_editable,
-        work_area_rect_to_logical,
+        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HookState, HudClickThroughState,
+        HudPointerHookAction, HudRegionRect, UIA_COMBO_BOX_CONTROL_TYPE_ID,
+        UIA_EDIT_CONTROL_TYPE_ID, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        hud_pointer_hook_sync_action, is_matching_active_hud_hwnd, logical_window_rect_to_physical,
+        pack_mouse_lparam, pack_set_cursor_lparam, queue, shared_shortcuts,
+        should_hud_be_click_through, should_hud_be_click_through_physical,
+        should_hud_pointer_hook_be_installed, should_post_synthetic_mouse_sync,
+        should_trigger_hud_pointer_entry, uia_props_indicate_editable, work_area_rect_to_logical,
     };
 
     type HHOOK = *mut c_void;
@@ -1147,12 +1264,20 @@ mod win {
     type UINT = u32;
 
     const WH_KEYBOARD_LL: i32 = 13;
+    const WH_MOUSE_LL: i32 = 14;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
     const WM_PAINT: UINT = 0x000F;
     const WM_QUIT: u32 = 0x0012;
+    const WM_SETCURSOR: UINT = 0x0020;
+    const WM_MOUSEMOVE: UINT = 0x0200;
+    const WM_USER: UINT = 0x0400;
+    const WM_APP: UINT = 0x8000;
+    const WM_HUD_POINTER_HOOK_SYNC: UINT = WM_APP + 1;
+    const PM_NOREMOVE: UINT = 0x0000;
+    const HTCLIENT: u16 = 1;
     const LLKHF_INJECTED: u32 = 0x0000_0010;
 
     const CF_UNICODETEXT: UINT = 13;
@@ -1203,6 +1328,15 @@ mod win {
     struct KBDLLHOOKSTRUCT {
         vk_code: DWORD,
         scan_code: DWORD,
+        flags: DWORD,
+        time: DWORD,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct MSLLHOOKSTRUCT {
+        pt: POINT,
+        mouse_data: DWORD,
         flags: DWORD,
         time: DWORD,
         extra_info: usize,
@@ -1304,6 +1438,13 @@ mod win {
             hwnd: HWND,
             w_msg_filter_min: UINT,
             w_msg_filter_max: UINT,
+        ) -> BOOL;
+        fn PeekMessageW(
+            lp_msg: *mut MSG,
+            hwnd: HWND,
+            w_msg_filter_min: UINT,
+            w_msg_filter_max: UINT,
+            w_remove_msg: UINT,
         ) -> BOOL;
         fn PostMessageW(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> BOOL;
         fn PostThreadMessageW(
@@ -1447,15 +1588,34 @@ mod win {
             let _ = std::thread::Builder::new()
                 .name("komma-vt-hook".into())
                 .spawn(|| unsafe {
-                    HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
-                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, null_mut(), 0);
-                    if hook.is_null() {
-                        eprintln!("[komma::vt] failed to install WH_KEYBOARD_LL hook");
-                        return;
-                    }
                     let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
-                    UnhookWindowsHookEx(hook);
+                    // Force-create the thread message queue before publishing HOOK_THREAD_ID so
+                    // PostThreadMessageW never races with initial queue creation.
+                    PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                    HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+
+                    let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, null_mut(), 0);
+                    if kb_hook.is_null() {
+                        eprintln!("[komma::vt] failed to install WH_KEYBOARD_LL hook");
+                    }
+
+                    let mut mouse_hook: HHOOK = null_mut();
+                    // Sync once in case the HUD opened before this thread published its TID.
+                    sync_hud_mouse_hook_on_hook_thread(&mut mouse_hook);
+
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        if msg.message == WM_HUD_POINTER_HOOK_SYNC {
+                            sync_hud_mouse_hook_on_hook_thread(&mut mouse_hook);
+                        }
+                    }
+
+                    if !mouse_hook.is_null() {
+                        UnhookWindowsHookEx(mouse_hook);
+                    }
+                    if !kb_hook.is_null() {
+                        UnhookWindowsHookEx(kb_hook);
+                    }
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
                 });
         });
     }
@@ -1467,6 +1627,91 @@ mod win {
                 PostThreadMessageW(tid, WM_QUIT, 0, 0);
             }
         }
+    }
+
+    unsafe fn sync_hud_mouse_hook_on_hook_thread(mouse_hook: &mut HHOOK) {
+        let wanted = should_hud_pointer_hook_be_installed(
+            HUD_HWND.load(Ordering::Acquire),
+            HUD_CLOSING.load(Ordering::Acquire),
+            hud_click_through_state_from_u8(HUD_CLICK_THROUGH_STATE.load(Ordering::Acquire)),
+        );
+        match hud_pointer_hook_sync_action(!mouse_hook.is_null(), wanted) {
+            HudPointerHookAction::Install => {
+                let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, ll_mouse_proc, null_mut(), 0) };
+                if hook.is_null() {
+                    // Fall back cleanly to the existing _anim_task sync path without blocking HUD rendering.
+                    eprintln!(
+                        "[komma::vt] failed to install WH_MOUSE_LL hook; falling back to HUD tick sync"
+                    );
+                } else {
+                    *mouse_hook = hook;
+                }
+            }
+            HudPointerHookAction::Unhook => {
+                unsafe {
+                    UnhookWindowsHookEx(*mouse_hook);
+                }
+                *mouse_hook = null_mut();
+            }
+            HudPointerHookAction::None => {}
+        }
+    }
+
+    /// Strictly non-blocking HUD-scoped `WH_MOUSE_LL` callback: tests `MSLLHOOKSTRUCT.pt`
+    /// against active rounded hit-test rects using `try_read()`, wakes `_anim_task`, and posts
+    /// `WM_GPUI_TRANSPARENT_POINTER_ENTER` to the HUD `HWND` via `PostMessageW`.
+    unsafe extern "system" fn ll_mouse_proc(
+        n_code: i32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        if n_code < 0 || w_param != WM_MOUSEMOVE as WPARAM {
+            return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+        }
+
+        let hwnd_raw = HUD_HWND.load(Ordering::Acquire);
+        let closing = HUD_CLOSING.load(Ordering::Acquire);
+        let state = hud_click_through_state_from_u8(HUD_CLICK_THROUGH_STATE.load(Ordering::Acquire));
+        let entry_pending = HUD_POINTER_ENTRY_PENDING.load(Ordering::Acquire);
+        if !should_hud_pointer_hook_be_installed(hwnd_raw, closing, state) || entry_pending {
+            return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+        }
+
+        let hwnd = hwnd_raw as HWND;
+        let ms = unsafe { &*(l_param as *const MSLLHOOKSTRUCT) };
+        let mut pt = ms.pt;
+        if unsafe { ScreenToClient(hwnd, &mut pt) } == 0 {
+            return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+        }
+        let dpi = unsafe { hud_window_dpi(hwnd) };
+
+        let hit = match hud_hit_test_rects().try_read() {
+            Ok(rects) => should_trigger_hud_pointer_entry(
+                hwnd_raw,
+                closing,
+                state,
+                entry_pending,
+                &rects,
+                pt.x,
+                pt.y,
+                dpi,
+            ),
+            Err(_) => false,
+        };
+
+        if hit && !HUD_POINTER_ENTRY_PENDING.swap(true, Ordering::AcqRel) {
+            wake_hud_anim_loop_win32();
+            unsafe {
+                PostMessageW(
+                    hwnd,
+                    gpui_windows::WM_GPUI_TRANSPARENT_POINTER_ENTER,
+                    0,
+                    0,
+                );
+            }
+        }
+
+        unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -2026,6 +2271,120 @@ mod win {
     static HUD_CLOSING: AtomicBool = AtomicBool::new(false);
     static HUD_INITIAL_POSITIONED: AtomicBool = AtomicBool::new(false);
     static HUD_REVEAL_WAITING_FOR_POSITION: AtomicBool = AtomicBool::new(false);
+    static HUD_POINTER_ENTRY_PENDING: AtomicBool = AtomicBool::new(false);
+    static HUD_MOUSE_HOOK_WANTED_LAST: AtomicBool = AtomicBool::new(false);
+    static HUD_HIT_TEST_RECTS: OnceLock<RwLock<Vec<HudRegionRect>>> = OnceLock::new();
+    static HUD_ANIM_WAKEUP: OnceLock<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+    fn hud_click_through_state_from_u8(raw: u8) -> HudClickThroughState {
+        match raw {
+            CLICK_THROUGH_INTERACTIVE => HudClickThroughState::Interactive,
+            CLICK_THROUGH_TRANSPARENT => HudClickThroughState::Transparent,
+            _ => HudClickThroughState::Unknown,
+        }
+    }
+
+    fn hud_hit_test_rects() -> &'static RwLock<Vec<HudRegionRect>> {
+        HUD_HIT_TEST_RECTS.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
+    fn hud_anim_wakeup_slot() -> &'static RwLock<Option<Arc<dyn Fn() + Send + Sync>>> {
+        HUD_ANIM_WAKEUP.get_or_init(|| RwLock::new(None))
+    }
+
+    pub fn register_hud_anim_wakeup_win32(wakeup: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = hud_anim_wakeup_slot().write() {
+            *guard = Some(wakeup);
+        }
+    }
+
+    fn wake_hud_anim_loop_win32() {
+        let cb = hud_anim_wakeup_slot()
+            .try_read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn sync_hud_pointer_hook_win32() {
+        let wanted = should_hud_pointer_hook_be_installed(
+            HUD_HWND.load(Ordering::Acquire),
+            HUD_CLOSING.load(Ordering::Acquire),
+            hud_click_through_state_from_u8(HUD_CLICK_THROUGH_STATE.load(Ordering::Acquire)),
+        );
+        let prev_wanted = HUD_MOUSE_HOOK_WANTED_LAST.swap(wanted, Ordering::AcqRel);
+        if wanted != prev_wanted {
+            let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    PostThreadMessageW(tid, WM_HUD_POINTER_HOOK_SYNC, 0, 0);
+                }
+            }
+        }
+    }
+
+    unsafe fn post_synthetic_mouse_sync_win32(hwnd: HWND) {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return;
+        }
+        if unsafe { ScreenToClient(hwnd, &mut pt) } == 0 {
+            return;
+        }
+        let mouse_lparam = pack_mouse_lparam(pt.x, pt.y);
+        let cursor_lparam = pack_set_cursor_lparam(HTCLIENT, WM_MOUSEMOVE as u16);
+        unsafe {
+            PostMessageW(hwnd, WM_MOUSEMOVE, 0, mouse_lparam);
+            PostMessageW(hwnd, WM_SETCURSOR, hwnd as WPARAM, cursor_lparam);
+        }
+    }
+
+    fn handle_hud_pointer_enter_on_ui_thread(hwnd_raw: usize) {
+        HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        let hwnd = hwnd_raw as HWND;
+        let valid = !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 };
+        if !is_matching_active_hud_hwnd(hwnd_raw, HUD_HWND.load(Ordering::Acquire), valid) {
+            sync_hud_pointer_hook_win32();
+            return;
+        }
+        let closing = HUD_CLOSING.load(Ordering::Acquire);
+        if closing {
+            unsafe {
+                apply_hud_click_through_win32(hwnd, true);
+            }
+            return;
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        let cursor_inside =
+            if unsafe { GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 } {
+                let dpi = unsafe { hud_window_dpi(hwnd) };
+                hud_hit_test_rects()
+                    .read()
+                    .map(|rects| {
+                        !should_hud_be_click_through_physical(
+                            &rects,
+                            Some((pt.x, pt.y)),
+                            dpi,
+                            closing,
+                        )
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+        if cursor_inside {
+            unsafe {
+                apply_hud_click_through_win32(hwnd, false);
+            }
+            wake_hud_anim_loop_win32();
+        } else {
+            sync_hud_pointer_hook_win32();
+        }
+    }
 
     unsafe fn apply_hud_click_through_win32(hwnd: HWND, click_through: bool) {
         let desired = if click_through {
@@ -2033,9 +2392,12 @@ mod win {
         } else {
             CLICK_THROUGH_INTERACTIVE
         };
-        if HUD_CLICK_THROUGH_STATE.load(Ordering::Acquire) == desired {
+        let prev_raw = HUD_CLICK_THROUGH_STATE.load(Ordering::Acquire);
+        if prev_raw == desired {
+            sync_hud_pointer_hook_win32();
             return;
         }
+        let prev_state = hud_click_through_state_from_u8(prev_raw);
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         let new_ex = if click_through {
             ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
@@ -2048,6 +2410,15 @@ mod win {
             }
         }
         HUD_CLICK_THROUGH_STATE.store(desired, Ordering::Release);
+        HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        sync_hud_pointer_hook_win32();
+
+        let closing = HUD_CLOSING.load(Ordering::Acquire);
+        if should_post_synthetic_mouse_sync(prev_state, click_through, closing) {
+            unsafe {
+                post_synthetic_mouse_sync_win32(hwnd);
+            }
+        }
     }
 
     unsafe fn hud_window_dpi(hwnd: HWND) -> f32 {
@@ -2146,6 +2517,10 @@ mod win {
             HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
             HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
             HUD_CLOSING.store(false, Ordering::Release);
+            HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+            gpui_windows::set_transparent_pointer_enter_handler(Some(
+                handle_hud_pointer_enter_on_ui_thread,
+            ));
             gpui_windows::register_transparent_hit_test_window(hwnd_raw);
 
             // 1. Disable Windows 11 DWM drop shadow, corner rounding, and 1px DWM border ring
@@ -2187,6 +2562,7 @@ mod win {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
             }
             HUD_CLICK_THROUGH_STATE.store(CLICK_THROUGH_TRANSPARENT, Ordering::Release);
+            sync_hud_pointer_hook_win32();
             set_window_composition_attribute_transparent(hwnd);
         }
     }
@@ -2293,15 +2669,19 @@ mod win {
     pub fn set_hud_closing_win32(closing: bool) {
         HUD_CLOSING.store(closing, Ordering::Release);
         if !closing {
+            sync_hud_pointer_hook_win32();
             return;
         }
         let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
         if hwnd.is_null() {
+            sync_hud_pointer_hook_win32();
             return;
         }
         unsafe {
             if IsWindow(hwnd) != 0 {
                 apply_hud_click_through_win32(hwnd, true);
+            } else {
+                sync_hud_pointer_hook_win32();
             }
         }
     }
@@ -2338,8 +2718,9 @@ mod win {
                 return;
             }
         }
-        let converted = rects
+        let filtered_rects: Vec<HudRegionRect> = rects
             .iter()
+            .copied()
             .filter(|r| {
                 r.x.is_finite()
                     && r.y.is_finite()
@@ -2348,6 +2729,19 @@ mod win {
                     && r.width > 0.0
                     && r.height > 0.0
             })
+            .collect();
+        let rects_changed = hud_hit_test_rects()
+            .read()
+            .map(|guard| *guard != filtered_rects)
+            .unwrap_or(true);
+        if rects_changed {
+            if let Ok(mut guard) = hud_hit_test_rects().write() {
+                *guard = filtered_rects.clone();
+            }
+        }
+
+        let converted = filtered_rects
+            .iter()
             .map(|r| gpui_windows::TransparentHitTestRect {
                 x: r.x,
                 y: r.y,
@@ -2362,7 +2756,7 @@ mod win {
         // cross-process click-through updates on the exact frame containers appear/disappear.
         let cursor = hud_cursor_position_logical_win32();
         let closing = HUD_CLOSING.load(Ordering::Acquire);
-        let click_through = should_hud_be_click_through(rects, cursor, closing);
+        let click_through = should_hud_be_click_through(&filtered_rects, cursor, closing);
         unsafe {
             apply_hud_click_through_win32(hwnd, click_through);
         }
@@ -2374,8 +2768,22 @@ mod win {
         HUD_CLOSING.store(false, Ordering::Release);
         HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
         HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
+        HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        if let Ok(mut guard) = hud_hit_test_rects().write() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = hud_anim_wakeup_slot().write() {
+            *guard = None;
+        }
+        sync_hud_pointer_hook_win32();
         if prev != 0 {
             gpui_windows::unregister_transparent_hit_test_window(prev);
+        }
+    }
+
+    pub fn clear_hud_window_if_matching_win32(expected_hwnd: usize) {
+        if expected_hwnd != 0 && HUD_HWND.load(Ordering::Acquire) == expected_hwnd {
+            clear_hud_window_win32();
         }
     }
 }
@@ -2958,5 +3366,247 @@ mod tests {
         assert!(recovered.revealed);
         assert!(!recovered.fallback_timer_armed);
         assert_eq!(recovered.on_fallback_timer(), BoundedRevealAction::None);
+    }
+
+    #[test]
+    fn hud_pointer_hook_lifecycle_transitions_install_and_unhook_strictly_when_click_through() {
+        // Closed HUD -> never install hook.
+        assert!(!should_hud_pointer_hook_be_installed(
+            0,
+            false,
+            HudClickThroughState::Transparent
+        ));
+        assert_eq!(
+            hud_pointer_hook_sync_action(false, false),
+            HudPointerHookAction::None
+        );
+
+        // Open, not closing, click-through -> install hook.
+        let wanted_open =
+            should_hud_pointer_hook_be_installed(0x1234, false, HudClickThroughState::Transparent);
+        assert!(wanted_open);
+        assert_eq!(
+            hud_pointer_hook_sync_action(false, wanted_open),
+            HudPointerHookAction::Install
+        );
+        // Already installed & still wanted -> no-op.
+        assert_eq!(
+            hud_pointer_hook_sync_action(true, wanted_open),
+            HudPointerHookAction::None
+        );
+
+        // Transition to interactive -> unhook immediately.
+        let wanted_interactive =
+            should_hud_pointer_hook_be_installed(0x1234, false, HudClickThroughState::Interactive);
+        assert!(!wanted_interactive);
+        assert_eq!(
+            hud_pointer_hook_sync_action(true, wanted_interactive),
+            HudPointerHookAction::Unhook
+        );
+
+        // Return to click-through -> reinstall hook.
+        let wanted_again =
+            should_hud_pointer_hook_be_installed(0x1234, false, HudClickThroughState::Transparent);
+        assert!(wanted_again);
+        assert_eq!(
+            hud_pointer_hook_sync_action(false, wanted_again),
+            HudPointerHookAction::Install
+        );
+
+        // Entering closing state -> unhook immediately even while WS_EX_TRANSPARENT is set.
+        let wanted_closing =
+            should_hud_pointer_hook_be_installed(0x1234, true, HudClickThroughState::Transparent);
+        assert!(!wanted_closing);
+        assert_eq!(
+            hud_pointer_hook_sync_action(true, wanted_closing),
+            HudPointerHookAction::Unhook
+        );
+
+        // Closed via clear_hud_window -> unhook and stay unhooked.
+        let wanted_cleared =
+            should_hud_pointer_hook_be_installed(0, false, HudClickThroughState::Unknown);
+        assert!(!wanted_cleared);
+        assert_eq!(
+            hud_pointer_hook_sync_action(true, wanted_cleared),
+            HudPointerHookAction::Unhook
+        );
+    }
+
+    #[test]
+    fn hud_pointer_entry_detection_respects_geometry_dpi_and_pending_dedup() {
+        let rects = [
+            HudRegionRect {
+                x: 100.0,
+                y: 234.0,
+                width: 144.0,
+                height: 30.0,
+                corner_radius: 12.0,
+            },
+            HudRegionRect {
+                x: 12.0,
+                y: 44.0,
+                width: 320.0,
+                height: 180.0,
+                corner_radius: 12.0,
+            },
+        ];
+
+        for dpi in [96.0_f32, 120.0, 144.0, 192.0] {
+            let scale = dpi / 96.0;
+            let inside_pill = (
+                (172.0 * scale).round() as i32,
+                (249.0 * scale).round() as i32,
+            );
+            let inside_history = (
+                (160.0 * scale).round() as i32,
+                (120.0 * scale).round() as i32,
+            );
+            let in_gap = (
+                (172.0 * scale).round() as i32,
+                (229.0 * scale).round() as i32,
+            );
+            let corner_cutout = (
+                (101.0 * scale).round() as i32,
+                (235.0 * scale).round() as i32,
+            );
+
+            assert!(should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Transparent,
+                false,
+                &rects,
+                inside_pill.0,
+                inside_pill.1,
+                dpi,
+            ));
+            assert!(should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Transparent,
+                false,
+                &rects,
+                inside_history.0,
+                inside_history.1,
+                dpi,
+            ));
+
+            // Transparent gap and rounded corner cutout do not trigger entry.
+            assert!(!should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Transparent,
+                false,
+                &rects,
+                in_gap.0,
+                in_gap.1,
+                dpi,
+            ));
+            assert!(!should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Transparent,
+                false,
+                &rects,
+                corner_cutout.0,
+                corner_cutout.1,
+                dpi,
+            ));
+
+            // Pending entry, interactive state, closing state, or empty rects suppress trigger.
+            assert!(!should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Transparent,
+                true,
+                &rects,
+                inside_pill.0,
+                inside_pill.1,
+                dpi,
+            ));
+            assert!(!should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Interactive,
+                false,
+                &rects,
+                inside_pill.0,
+                inside_pill.1,
+                dpi,
+            ));
+            assert!(!should_trigger_hud_pointer_entry(
+                0xBEEF,
+                true,
+                HudClickThroughState::Transparent,
+                false,
+                &rects,
+                inside_pill.0,
+                inside_pill.1,
+                dpi,
+            ));
+            assert!(!should_trigger_hud_pointer_entry(
+                0xBEEF,
+                false,
+                HudClickThroughState::Transparent,
+                false,
+                &[],
+                inside_pill.0,
+                inside_pill.1,
+                dpi,
+            ));
+        }
+    }
+
+    #[test]
+    fn synthetic_mouse_sync_triggers_only_on_click_through_to_interactive_transition() {
+        // Transparent -> Interactive while open: triggers synthetic WM_MOUSEMOVE + WM_SETCURSOR.
+        assert!(should_post_synthetic_mouse_sync(
+            HudClickThroughState::Transparent,
+            false,
+            false
+        ));
+        // Unknown -> Interactive while open: triggers sync.
+        assert!(should_post_synthetic_mouse_sync(
+            HudClickThroughState::Unknown,
+            false,
+            false
+        ));
+        // Already Interactive -> Interactive: no redundant synthetic mouse sync.
+        assert!(!should_post_synthetic_mouse_sync(
+            HudClickThroughState::Interactive,
+            false,
+            false
+        ));
+        // Interactive -> Transparent: never triggers synthetic mouse sync or wakes GPUI renders.
+        assert!(!should_post_synthetic_mouse_sync(
+            HudClickThroughState::Interactive,
+            true,
+            false
+        ));
+        // Closing HUD never triggers synthetic mouse sync.
+        assert!(!should_post_synthetic_mouse_sync(
+            HudClickThroughState::Transparent,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn synthetic_mouse_and_set_cursor_lparam_packing_round_trips_signed_coords() {
+        let lp = pack_mouse_lparam(256, 180);
+        assert_eq!((lp & 0xFFFF) as i16, 256);
+        assert_eq!(((lp >> 16) & 0xFFFF) as i16, 180);
+
+        let neg = pack_mouse_lparam(-12, -34);
+        assert_eq!((neg & 0xFFFF) as i16, -12);
+        assert_eq!(((neg >> 16) & 0xFFFF) as i16, -34);
+
+        let clamped = pack_mouse_lparam(i32::MAX, i32::MIN);
+        assert_eq!((clamped & 0xFFFF) as i16, i16::MAX);
+        assert_eq!(((clamped >> 16) & 0xFFFF) as i16, i16::MIN);
+
+        let cursor_lp = pack_set_cursor_lparam(1, 0x0200);
+        assert_eq!((cursor_lp & 0xFFFF) as u16, 1);
+        assert_eq!(((cursor_lp >> 16) & 0xFFFF) as u16, 0x0200);
     }
 }
