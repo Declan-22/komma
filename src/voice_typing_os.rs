@@ -697,14 +697,27 @@ pub(crate) fn logical_window_rect_to_physical(
     (phys_x, phys_y, phys_w, phys_h)
 }
 
-/// Configure a newly created, still-hidden Voice Typing HUD `HWND` directly via its handle:
+/// Configure a newly created, still-hidden Voice Typing HUD `HWND` synchronously inside
+/// `cx.open_window` (non-sizing setup only, so `SetWindowPos` never fires while GPUI holds
+/// `AppCell`):
+/// - Stores `HUD_HWND` and registers the `HWND` for same-thread `WM_NCHITTEST` + post-present reveal
 /// - Strips Windows 11 DWM drop shadow, corner rounding, and 1px border ring
-/// - Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
+/// - Applies `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
+///   (keeping `WS_EX_LAYERED` for the full lifetime of the HUD without calling `SetWindowRgn`,
+///   `SetLayeredWindowAttributes`, or `UpdateLayeredWindow`)
 /// - Applies transparent window composition attributes (`SetWindowCompositionAttribute`)
-/// - Explicitly positions and sizes the hidden `HWND` with `SetWindowPos`
-/// - Queues a hidden-window paint so GPUI presents the first transparent DirectX frame
-///   before the window is revealed.
-pub fn configure_hud_window_hidden(
+pub fn configure_hud_window_hidden(hwnd: usize) {
+    #[cfg(target_os = "windows")]
+    win::configure_hud_window_hidden_win32(hwnd);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd;
+}
+
+/// Complete deferred initial positioning and queue the initial hidden-window `WM_PAINT`
+/// on `cx.foreground_executor()` after `cx.open_window` has released `AppCell`.
+/// Guarded against stale or destroyed `HWND`s; flushes any reveal request that arrived
+/// before initial positioning completed.
+pub fn position_hud_window_initial(
     hwnd: usize,
     logical_x: f32,
     logical_y: f32,
@@ -712,20 +725,23 @@ pub fn configure_hud_window_hidden(
     logical_h: f32,
 ) {
     #[cfg(target_os = "windows")]
-    win::configure_hud_window_hidden_win32(hwnd, logical_x, logical_y, logical_w, logical_h);
+    win::position_hud_window_initial_win32(hwnd, logical_x, logical_y, logical_w, logical_h);
     #[cfg(not(target_os = "windows"))]
     let _ = (hwnd, logical_x, logical_y, logical_w, logical_h);
 }
 
 /// Reveal the configured Voice Typing HUD `HWND` without activating it or stealing keyboard focus.
+/// Gated until deferred initial positioning completes.
 pub fn reveal_hud_window_no_activate() {
     #[cfg(target_os = "windows")]
     win::reveal_hud_window_no_activate_win32();
 }
 
 /// Reposition the currently open Voice Typing HUD `HWND` to the given logical bounds
-/// without activating it or stealing keyboard focus. Handles mixed-DPI monitor transitions.
+/// without activating it or stealing keyboard focus. Handles mixed-DPI monitor transitions
+/// and guards against stale or destroyed `HWND`s.
 pub fn reposition_hud_window_no_activate(
+    expected_hwnd: Option<usize>,
     logical_x: f32,
     logical_y: f32,
     logical_w: f32,
@@ -736,9 +752,37 @@ pub fn reposition_hud_window_no_activate(
         *cell.borrow_mut() = Some((logical_x, logical_y, logical_w, logical_h));
     });
     #[cfg(target_os = "windows")]
-    win::reposition_hud_window_no_activate_win32(logical_x, logical_y, logical_w, logical_h);
+    win::reposition_hud_window_no_activate_win32(
+        expected_hwnd,
+        logical_x,
+        logical_y,
+        logical_w,
+        logical_h,
+    );
     #[cfg(not(target_os = "windows"))]
-    let _ = (logical_x, logical_y, logical_w, logical_h);
+    let _ = (expected_hwnd, logical_x, logical_y, logical_w, logical_h);
+}
+
+/// Evaluate and synchronize the HUD's cross-process click-through state (`WS_EX_TRANSPARENT`)
+/// on each tick without touching `WS_EX_LAYERED` or calling `SetWindowLongPtrW` redundantly.
+pub fn sync_hud_click_through(
+    rects: &[HudRegionRect],
+    cursor_logical: Option<(f32, f32)>,
+    closing: bool,
+) {
+    #[cfg(target_os = "windows")]
+    win::sync_hud_click_through_win32(rects, cursor_logical, closing);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (rects, cursor_logical, closing);
+}
+
+/// Update whether the HUD is currently closing. Entering the closing state immediately
+/// enables cross-process click-through (`WS_EX_TRANSPARENT`).
+pub fn set_hud_closing(closing: bool) {
+    #[cfg(target_os = "windows")]
+    win::set_hud_closing_win32(closing);
+    #[cfg(not(target_os = "windows"))]
+    let _ = closing;
 }
 
 /// Return the current OS cursor position in logical pixels relative to the HUD client area,
@@ -819,15 +863,135 @@ pub(crate) fn hud_regions_hit_test_physical(
         .any(|r| hud_region_contains_point(r, logical_x, logical_y))
 }
 
+/// Pure click-through decision helper: returns `true` when `WS_EX_TRANSPARENT` should be set
+/// (cross-process click-through) and `false` when the cursor is inside a visible rounded HUD
+/// container and the HUD is not closing.
+pub(crate) fn should_hud_be_click_through(
+    rects: &[HudRegionRect],
+    cursor_logical: Option<(f32, f32)>,
+    closing: bool,
+) -> bool {
+    if closing || rects.is_empty() {
+        return true;
+    }
+    let Some((px, py)) = cursor_logical else {
+        return true;
+    };
+    !rects.iter().any(|r| hud_region_contains_point(r, px, py))
+}
+
+/// DPI-aware pure click-through decision helper converting physical client-space cursor
+/// coordinates at `dpi` (clamped to >= 96 DPI) into logical coordinates before testing
+/// against visible rounded HUD containers.
+#[allow(dead_code)]
+pub(crate) fn should_hud_be_click_through_physical(
+    rects: &[HudRegionRect],
+    client_phys: Option<(i32, i32)>,
+    dpi: f32,
+    closing: bool,
+) -> bool {
+    let cursor_logical = client_phys.map(|(x, y)| {
+        let dpi = if dpi.is_finite() && dpi >= 96.0 {
+            dpi
+        } else {
+            96.0
+        };
+        let scale = dpi / 96.0;
+        (x as f32 / scale, y as f32 / scale)
+    });
+    should_hud_be_click_through(rects, cursor_logical, closing)
+}
+
+/// Pure stale-HWND guard used by every deferred HUD positioning task: requires a non-zero
+/// `expected_hwnd` matching the active `HUD_HWND` and a valid Win32 window (`IsWindow != 0`).
+#[allow(dead_code)]
+pub(crate) fn is_matching_active_hud_hwnd(
+    expected_hwnd: usize,
+    current_hwnd: usize,
+    window_is_valid: bool,
+) -> bool {
+    expected_hwnd != 0 && expected_hwnd == current_hwnd && window_is_valid
+}
+
+/// Pure state machine modeling deferred initial positioning vs reveal requests.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HudInitialPositionGate {
+    pub initial_positioned: bool,
+    pub reveal_waiting: bool,
+}
+
+#[allow(dead_code)]
+impl HudInitialPositionGate {
+    /// Request reveal. Returns `true` iff initial positioning has already completed so reveal
+    /// can be forwarded immediately.
+    pub fn on_reveal_requested(&mut self) -> bool {
+        if self.initial_positioned {
+            true
+        } else {
+            self.reveal_waiting = true;
+            false
+        }
+    }
+
+    /// Record completion of deferred initial positioning. Returns `true` iff a reveal request
+    /// arrived earlier and should now be flushed.
+    pub fn on_initial_position_completed(&mut self) -> bool {
+        self.initial_positioned = true;
+        if self.reveal_waiting {
+            self.reveal_waiting = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Pure model of `DrawCoordinator`'s deduplicated deferred hidden-window queue.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeferredHiddenDrawQueue {
+    pending: Vec<usize>,
+}
+
+#[allow(dead_code)]
+impl DeferredHiddenDrawQueue {
+    pub fn defer_if_hidden_registered(
+        &mut self,
+        hwnd: usize,
+        is_registered: bool,
+        is_visible: bool,
+    ) {
+        if hwnd != 0 && is_registered && !is_visible && !self.pending.contains(&hwnd) {
+            self.pending.push(hwnd);
+        }
+    }
+
+    pub fn drain_for_retry(&mut self) -> Vec<usize> {
+        self.pending.drain(..).collect()
+    }
+}
+
+/// Outcome of requesting or advancing a bounded-fallback transparent window reveal.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedRevealAction {
+    None,
+    ForceUpdate { arm_fallback_timer: bool },
+    PostReveal { cancel_fallback_timer: bool },
+}
+
 /// Pure state machine modeling post-present HUD reveal synchronization:
 /// ensures `ShowWindow(SW_SHOWNOACTIVATE)` is only scheduled after at least one transparent
-/// `DirectXRenderer::present()` has completed, and never more than once per open.
+/// `DirectXRenderer::present()` has completed (or after the bounded 250 ms fallback timer),
+/// and never more than once per open.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HudPostPresentRevealState {
     pub has_presented: bool,
     pub reveal_requested: bool,
     pub revealed: bool,
+    pub fallback_timer_armed: bool,
 }
 
 #[allow(dead_code)]
@@ -835,27 +999,71 @@ impl HudPostPresentRevealState {
     /// Record a completed transparent `Present()`. Returns `true` iff a deferred reveal should
     /// now be posted to the Win32 message loop.
     pub fn on_transparent_present(&mut self) -> bool {
+        matches!(
+            self.on_transparent_present_action(),
+            BoundedRevealAction::PostReveal { .. }
+        )
+    }
+
+    /// Record a completed transparent `Present()` and return whether to post reveal and/or
+    /// cancel the armed fallback timer.
+    pub fn on_transparent_present_action(&mut self) -> BoundedRevealAction {
         self.has_presented = true;
         if self.reveal_requested && !self.revealed {
             self.revealed = true;
-            true
+            let cancel_fallback_timer = self.fallback_timer_armed;
+            self.fallback_timer_armed = false;
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer,
+            }
         } else {
-            false
+            BoundedRevealAction::None
         }
     }
 
     /// Record a reveal request. Returns `true` iff the first transparent `Present()` has already
     /// completed so a reveal message can be posted immediately.
     pub fn request_reveal(&mut self) -> bool {
+        matches!(
+            self.request_reveal_action(),
+            BoundedRevealAction::PostReveal { .. }
+        )
+    }
+
+    /// Idempotent reveal request while `!revealed`: posts `WM_GPUI_FORCE_UPDATE_WINDOW` when
+    /// `has_presented` is false and arms the bounded 250 ms fallback timer at most once.
+    pub fn request_reveal_action(&mut self) -> BoundedRevealAction {
         if self.revealed {
-            return false;
+            return BoundedRevealAction::None;
         }
         self.reveal_requested = true;
         if self.has_presented {
             self.revealed = true;
-            true
+            let cancel_fallback_timer = self.fallback_timer_armed;
+            self.fallback_timer_armed = false;
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer,
+            }
         } else {
-            false
+            let arm_fallback_timer = !self.fallback_timer_armed;
+            if arm_fallback_timer {
+                self.fallback_timer_armed = true;
+            }
+            BoundedRevealAction::ForceUpdate { arm_fallback_timer }
+        }
+    }
+
+    /// Handle firing of the bounded 250 ms fallback timer. Posts `WM_GPUI_REVEAL_NO_ACTIVATE`
+    /// once if the HUD is still unrevealed after repeated paint attempts.
+    pub fn on_fallback_timer(&mut self) -> BoundedRevealAction {
+        self.fallback_timer_armed = false;
+        if self.reveal_requested && !self.revealed {
+            self.revealed = true;
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer: false,
+            }
+        } else {
+            BoundedRevealAction::None
         }
     }
 }
@@ -912,15 +1120,16 @@ mod win {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::{
         DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HookState, HudRegionRect,
         UIA_COMBO_BOX_CONTROL_TYPE_ID, UIA_EDIT_CONTROL_TYPE_ID, VK_LMENU, VK_LSHIFT, VK_LWIN,
-        VK_RMENU, VK_RSHIFT, VK_RWIN, logical_window_rect_to_physical, queue, shared_shortcuts,
-        uia_props_indicate_editable, work_area_rect_to_logical,
+        VK_RMENU, VK_RSHIFT, VK_RWIN, is_matching_active_hud_hwnd, logical_window_rect_to_physical,
+        queue, shared_shortcuts, should_hud_be_click_through, uia_props_indicate_editable,
+        work_area_rect_to_logical,
     };
 
     type HHOOK = *mut c_void;
@@ -955,7 +1164,9 @@ mod win {
 
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOPMOST: isize = 0x0000_0008;
+    const WS_EX_TRANSPARENT: isize = 0x0000_0020;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_LAYERED: isize = 0x0008_0000;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
     const HWND_TOPMOST: HWND = (-1isize) as HWND;
     const SWP_NOACTIVATE: UINT = 0x0010;
@@ -1808,6 +2019,36 @@ mod win {
     }
 
     static HUD_HWND: AtomicUsize = AtomicUsize::new(0);
+    const CLICK_THROUGH_UNKNOWN: u8 = 0;
+    const CLICK_THROUGH_INTERACTIVE: u8 = 1;
+    const CLICK_THROUGH_TRANSPARENT: u8 = 2;
+    static HUD_CLICK_THROUGH_STATE: AtomicU8 = AtomicU8::new(CLICK_THROUGH_UNKNOWN);
+    static HUD_CLOSING: AtomicBool = AtomicBool::new(false);
+    static HUD_INITIAL_POSITIONED: AtomicBool = AtomicBool::new(false);
+    static HUD_REVEAL_WAITING_FOR_POSITION: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn apply_hud_click_through_win32(hwnd: HWND, click_through: bool) {
+        let desired = if click_through {
+            CLICK_THROUGH_TRANSPARENT
+        } else {
+            CLICK_THROUGH_INTERACTIVE
+        };
+        if HUD_CLICK_THROUGH_STATE.load(Ordering::Acquire) == desired {
+            return;
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let new_ex = if click_through {
+            ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+        } else {
+            (ex | WS_EX_LAYERED) & !WS_EX_TRANSPARENT
+        };
+        if new_ex != ex {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            }
+        }
+        HUD_CLICK_THROUGH_STATE.store(desired, Ordering::Release);
+    }
 
     unsafe fn hud_window_dpi(hwnd: HWND) -> f32 {
         let win_dpi = if !hwnd.is_null() {
@@ -1891,13 +2132,7 @@ mod win {
         }
     }
 
-    pub fn configure_hud_window_hidden_win32(
-        hwnd_raw: usize,
-        logical_x: f32,
-        logical_y: f32,
-        logical_w: f32,
-        logical_h: f32,
-    ) {
+    pub fn configure_hud_window_hidden_win32(hwnd_raw: usize) {
         clear_hud_window_win32();
         let hwnd = hwnd_raw as HWND;
         if hwnd.is_null() {
@@ -1908,6 +2143,9 @@ mod win {
                 return;
             }
             HUD_HWND.store(hwnd_raw, Ordering::Release);
+            HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
+            HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
+            HUD_CLOSING.store(false, Ordering::Release);
             gpui_windows::register_transparent_hit_test_window(hwnd_raw);
 
             // 1. Disable Windows 11 DWM drop shadow, corner rounding, and 1px DWM border ring
@@ -1934,18 +2172,41 @@ mod win {
                 std::mem::size_of::<u32>() as DWORD,
             );
 
-            // 2. Apply non-activating topmost toolwindow styles and transparent composition
-            //    attributes while the HWND is still hidden.
+            // 2. Apply layered click-through + non-activating topmost toolwindow styles and
+            //    transparent composition attributes while the HWND is still hidden.
+            //    Keep WS_EX_LAYERED set for the full lifetime of the HUD without calling
+            //    SetWindowRgn, SetLayeredWindowAttributes, or UpdateLayeredWindow.
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex = ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            let new_ex = ex
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST;
             if new_ex != ex {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
             }
+            HUD_CLICK_THROUGH_STATE.store(CLICK_THROUGH_TRANSPARENT, Ordering::Release);
             set_window_composition_attribute_transparent(hwnd);
+        }
+    }
 
-            // 3. Position and size the hidden HWND explicitly because GPUI defers
-            //    SetWindowPlacement when `show: false`. Use the target monitor's DPI so
-            //    mixed-DPI secondary monitors align cleanly above the taskbar.
+    pub fn position_hud_window_initial_win32(
+        hwnd_raw: usize,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        let hwnd = hwnd_raw as HWND;
+        let valid = !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 };
+        if !is_matching_active_hud_hwnd(hwnd_raw, HUD_HWND.load(Ordering::Acquire), valid) {
+            return;
+        }
+        unsafe {
+            // 1. Position and size the hidden HWND explicitly outside GPUI's AppCell borrow so
+            //    WM_DPICHANGED / WM_SIZE / WM_MOVE synchronize scale_factor, viewport_size,
+            //    display_id, and DirectX swap chain cleanly.
             position_hud_window_win32(
                 hwnd,
                 logical_x,
@@ -1955,26 +2216,36 @@ mod win {
                 SWP_FRAMECHANGED,
             );
 
-            // 4. Queue a paint on the hidden HWND so GPUI presents the first transparent
+            // 2. Queue a paint on the hidden HWND so GPUI presents the first transparent
             //    DirectX frame before ShowWindow(SW_SHOWNOACTIVATE) reveals the window.
             PostMessageW(hwnd, WM_PAINT, 0, 0);
+        }
+        HUD_INITIAL_POSITIONED.store(true, Ordering::Release);
+        if HUD_REVEAL_WAITING_FOR_POSITION.swap(false, Ordering::AcqRel) {
+            let still_valid = unsafe { IsWindow(hwnd) != 0 };
+            if is_matching_active_hud_hwnd(hwnd_raw, HUD_HWND.load(Ordering::Acquire), still_valid)
+            {
+                gpui_windows::request_transparent_window_reveal_no_activate(hwnd_raw);
+            }
         }
     }
 
     pub fn reposition_hud_window_no_activate_win32(
+        expected_hwnd: Option<usize>,
         logical_x: f32,
         logical_y: f32,
         logical_w: f32,
         logical_h: f32,
     ) {
-        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
-        if hwnd.is_null() {
+        let Some(hwnd_raw) = expected_hwnd else {
+            return;
+        };
+        let hwnd = hwnd_raw as HWND;
+        let valid = !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 };
+        if !is_matching_active_hud_hwnd(hwnd_raw, HUD_HWND.load(Ordering::Acquire), valid) {
             return;
         }
         unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
             position_hud_window_win32(hwnd, logical_x, logical_y, logical_w, logical_h, 0);
         }
     }
@@ -1986,8 +2257,51 @@ mod win {
             return;
         }
         unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+        }
+        if !HUD_INITIAL_POSITIONED.load(Ordering::Acquire) {
+            HUD_REVEAL_WAITING_FOR_POSITION.store(true, Ordering::Release);
+            if !HUD_INITIAL_POSITIONED.load(Ordering::Acquire) {
+                return;
+            }
+            HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
+        }
+        gpui_windows::request_transparent_window_reveal_no_activate(hwnd_raw);
+    }
+
+    pub fn sync_hud_click_through_win32(
+        rects: &[HudRegionRect],
+        cursor_logical: Option<(f32, f32)>,
+        closing: bool,
+    ) {
+        HUD_CLOSING.store(closing, Ordering::Release);
+        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let click_through = should_hud_be_click_through(rects, cursor_logical, closing);
+            apply_hud_click_through_win32(hwnd, click_through);
+        }
+    }
+
+    pub fn set_hud_closing_win32(closing: bool) {
+        HUD_CLOSING.store(closing, Ordering::Release);
+        if !closing {
+            return;
+        }
+        let hwnd = HUD_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
             if IsWindow(hwnd) != 0 {
-                gpui_windows::request_transparent_window_reveal_no_activate(hwnd_raw);
+                apply_hud_click_through_win32(hwnd, true);
             }
         }
     }
@@ -2043,10 +2357,23 @@ mod win {
             })
             .collect();
         gpui_windows::update_transparent_hit_test_rects(hwnd_raw, converted);
+
+        // Immediately synchronize WS_EX_TRANSPARENT against the newly published rects so
+        // cross-process click-through updates on the exact frame containers appear/disappear.
+        let cursor = hud_cursor_position_logical_win32();
+        let closing = HUD_CLOSING.load(Ordering::Acquire);
+        let click_through = should_hud_be_click_through(rects, cursor, closing);
+        unsafe {
+            apply_hud_click_through_win32(hwnd, click_through);
+        }
     }
 
     pub fn clear_hud_window_win32() {
         let prev = HUD_HWND.swap(0, Ordering::AcqRel);
+        HUD_CLICK_THROUGH_STATE.store(CLICK_THROUGH_UNKNOWN, Ordering::Release);
+        HUD_CLOSING.store(false, Ordering::Release);
+        HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
+        HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
         if prev != 0 {
             gpui_windows::unregister_transparent_hit_test_window(prev);
         }
@@ -2448,5 +2775,188 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn click_through_decision_across_100_to_200_dpi_and_lifecycle_states() {
+        let waveform_pill = HudRegionRect {
+            x: 132.0,
+            y: 234.0,
+            width: 80.0,
+            height: 32.0,
+            corner_radius: 12.0,
+        };
+        let history_card = HudRegionRect {
+            x: 44.0,
+            y: 40.0,
+            width: 256.0,
+            height: 186.0,
+            corner_radius: 12.0,
+        };
+        let rects = [waveform_pill, history_card];
+
+        for dpi in [96.0_f32, 120.0, 144.0, 192.0] {
+            let scale = dpi / 96.0;
+
+            // Inside waveform pill -> interactive (click-through = false)
+            let inside_waveform = (
+                (172.0 * scale).round() as i32,
+                (250.0 * scale).round() as i32,
+            );
+            assert!(
+                !should_hud_be_click_through_physical(&rects, Some(inside_waveform), dpi, false),
+                "dpi={dpi}: cursor inside waveform pill must clear WS_EX_TRANSPARENT"
+            );
+
+            // Inside history card -> interactive (click-through = false)
+            let inside_history = (
+                (150.0 * scale).round() as i32,
+                (120.0 * scale).round() as i32,
+            );
+            assert!(
+                !should_hud_be_click_through_physical(&rects, Some(inside_history), dpi, false),
+                "dpi={dpi}: cursor inside history card must clear WS_EX_TRANSPARENT"
+            );
+
+            // Transparent gap between history card and pill -> click-through = true
+            let in_gap = (
+                (172.0 * scale).round() as i32,
+                (230.0 * scale).round() as i32,
+            );
+            assert!(
+                should_hud_be_click_through_physical(&rects, Some(in_gap), dpi, false),
+                "dpi={dpi}: transparent gap must set WS_EX_TRANSPARENT"
+            );
+
+            // Outer rounded corner cutout -> click-through = true
+            let corner_cutout = (
+                (133.0 * scale).round() as i32,
+                (235.0 * scale).round() as i32,
+            );
+            assert!(
+                should_hud_be_click_through_physical(&rects, Some(corner_cutout), dpi, false),
+                "dpi={dpi}: outer rounded corner cutout must set WS_EX_TRANSPARENT"
+            );
+
+            // Closing HUD is always click-through even when cursor is inside a pill
+            assert!(
+                should_hud_be_click_through_physical(&rects, Some(inside_waveform), dpi, true),
+                "dpi={dpi}: closing HUD must always be click-through"
+            );
+
+            // Empty regions or missing cursor are always click-through
+            assert!(should_hud_be_click_through_physical(
+                &[],
+                Some(inside_waveform),
+                dpi,
+                false
+            ));
+            assert!(should_hud_be_click_through_physical(
+                &rects, None, dpi, false
+            ));
+        }
+    }
+
+    #[test]
+    fn stale_hwnd_guard_rejects_zero_mismatched_and_destroyed_windows() {
+        assert!(is_matching_active_hud_hwnd(0x1234, 0x1234, true));
+        assert!(!is_matching_active_hud_hwnd(0, 0, true));
+        assert!(!is_matching_active_hud_hwnd(0x1234, 0, true));
+        assert!(!is_matching_active_hud_hwnd(0x1234, 0x5678, true));
+        assert!(!is_matching_active_hud_hwnd(0x1234, 0x1234, false));
+    }
+
+    #[test]
+    fn initial_position_gate_defers_reveal_until_positioning_completes() {
+        // Case 1: Reveal requested before deferred initial positioning completes
+        let mut gate = HudInitialPositionGate::default();
+        assert!(!gate.on_reveal_requested());
+        assert!(gate.reveal_waiting);
+        assert!(gate.on_initial_position_completed());
+        assert!(gate.initial_positioned);
+        assert!(!gate.reveal_waiting);
+        // Subsequent reveal requests pass through immediately
+        assert!(gate.on_reveal_requested());
+
+        // Case 2: Initial positioning completes before reveal is requested
+        let mut fast = HudInitialPositionGate::default();
+        assert!(!fast.on_initial_position_completed());
+        assert!(fast.on_reveal_requested());
+    }
+
+    #[test]
+    fn deferred_hidden_draw_queue_deduplicates_and_filters_hidden_registered_windows() {
+        let mut q = DeferredHiddenDrawQueue::default();
+
+        // Ignore null, unregistered, and already-visible windows
+        q.defer_if_hidden_registered(0, true, false);
+        q.defer_if_hidden_registered(0x1001, false, false);
+        q.defer_if_hidden_registered(0x1002, true, true);
+        assert!(q.drain_for_retry().is_empty());
+
+        // Deduplicate repeated deferred hidden draws for the same HWND
+        q.defer_if_hidden_registered(0x2001, true, false);
+        q.defer_if_hidden_registered(0x2001, true, false);
+        q.defer_if_hidden_registered(0x2002, true, false);
+        q.defer_if_hidden_registered(0x2001, true, false);
+
+        assert_eq!(q.drain_for_retry(), vec![0x2001, 0x2002]);
+        assert!(q.drain_for_retry().is_empty());
+    }
+
+    #[test]
+    fn bounded_fallback_reveal_retries_force_update_and_breaks_deadlock_once() {
+        // Case 1: Repeated reveal requests before Present() post force-update each time,
+        // arm the 250ms fallback timer only once, and fallback timer breaks the deadlock once.
+        let mut deadlocked = HudPostPresentRevealState::default();
+        assert_eq!(
+            deadlocked.request_reveal_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: true
+            }
+        );
+        assert!(deadlocked.fallback_timer_armed);
+        assert_eq!(
+            deadlocked.request_reveal_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: false
+            }
+        );
+        assert_eq!(
+            deadlocked.on_fallback_timer(),
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer: false
+            }
+        );
+        assert!(deadlocked.revealed);
+        assert!(!deadlocked.fallback_timer_armed);
+        // Further timer fires, presents, or reveal requests are no-ops.
+        assert_eq!(deadlocked.on_fallback_timer(), BoundedRevealAction::None);
+        assert_eq!(
+            deadlocked.on_transparent_present_action(),
+            BoundedRevealAction::None
+        );
+        assert_eq!(
+            deadlocked.request_reveal_action(),
+            BoundedRevealAction::None
+        );
+
+        // Case 2: Transparent Present() arrives before 250ms fallback -> cancels timer & reveals.
+        let mut recovered = HudPostPresentRevealState::default();
+        assert_eq!(
+            recovered.request_reveal_action(),
+            BoundedRevealAction::ForceUpdate {
+                arm_fallback_timer: true
+            }
+        );
+        assert_eq!(
+            recovered.on_transparent_present_action(),
+            BoundedRevealAction::PostReveal {
+                cancel_fallback_timer: true
+            }
+        );
+        assert!(recovered.revealed);
+        assert!(!recovered.fallback_timer_armed);
+        assert_eq!(recovered.on_fallback_timer(), BoundedRevealAction::None);
     }
 }

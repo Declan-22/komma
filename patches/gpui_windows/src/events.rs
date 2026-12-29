@@ -1,4 +1,8 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::atomic::Ordering,
+};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -31,6 +35,8 @@ pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
 pub(crate) const WM_GPUI_REVEAL_NO_ACTIVATE: u32 = WM_USER + 9;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+pub(crate) const REVEAL_FALLBACK_TIMER_ID: usize = 2;
+pub(crate) const REVEAL_FALLBACK_TIMEOUT_MS: u32 = 250;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -44,12 +50,18 @@ pub(crate) struct DrawCoordinator {
     /// nest GPUI draws. Nested draws are wasted work whose output is
     /// immediately redrawn, so we defer them instead.
     drawing: Cell<bool>,
+    /// Hidden registered transparent windows whose draw was deferred while
+    /// another window was drawing. Because Windows skips vsync `RedrawWindow`
+    /// paints on hidden windows, we repost `WM_GPUI_FORCE_UPDATE_WINDOW` for
+    /// each deduplicated `HWND` as soon as the active draw unwinds.
+    deferred_hidden_windows: RefCell<Vec<HWND>>,
 }
 
 impl DrawCoordinator {
     pub(crate) fn new() -> Self {
         Self {
             drawing: Cell::new(false),
+            deferred_hidden_windows: RefCell::new(Vec::new()),
         }
     }
 
@@ -66,6 +78,13 @@ impl DrawCoordinator {
             Some(DrawWindowGuard { coordinator: self })
         }
     }
+
+    fn defer_hidden_window(&self, handle: HWND) {
+        let mut deferred = self.deferred_hidden_windows.borrow_mut();
+        if !deferred.contains(&handle) {
+            deferred.push(handle);
+        }
+    }
 }
 
 struct DrawWindowGuard<'a> {
@@ -75,6 +94,28 @@ struct DrawWindowGuard<'a> {
 impl Drop for DrawWindowGuard<'_> {
     fn drop(&mut self) {
         self.coordinator.drawing.set(false);
+        let deferred: Vec<HWND> = self
+            .coordinator
+            .deferred_hidden_windows
+            .borrow_mut()
+            .drain(..)
+            .collect();
+        for hwnd in deferred {
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                && transparent_hit_test::is_registered(hwnd)
+                && !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            {
+                unsafe {
+                    PostMessageW(
+                        Some(hwnd),
+                        WM_GPUI_FORCE_UPDATE_WINDOW,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .log_err();
+                }
+            }
+        }
     }
 }
 
@@ -314,6 +355,9 @@ impl WindowsWindowInner {
                 WindowsDispatcher::execute_runnable(runnable);
             }
             self.handle_paint_msg(handle)
+        } else if wparam.0 == REVEAL_FALLBACK_TIMER_ID {
+            transparent_hit_test::on_reveal_fallback_timer(handle);
+            Some(0)
         } else {
             None
         }
@@ -1327,6 +1371,11 @@ impl WindowsWindowInner {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
                 self.state.force_render_pending.set(true);
+            }
+            if transparent_hit_test::is_registered(handle)
+                && !unsafe { IsWindowVisible(handle) }.as_bool()
+            {
+                self.state.draw_coordinator.defer_hidden_window(handle);
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy

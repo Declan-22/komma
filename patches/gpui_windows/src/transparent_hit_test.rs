@@ -10,14 +10,19 @@ use gpui_util::ResultExt;
 use parking_lot::RwLock;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
-    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow, ScreenToClient},
+    Graphics::Gdi::ScreenToClient,
     UI::{
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
-        WindowsAndMessaging::{HTCLIENT, HTTRANSPARENT, PostMessageW},
+        WindowsAndMessaging::{
+            HTCLIENT, HTTRANSPARENT, KillTimer, PostMessageW, SetTimer,
+        },
     },
 };
 
-use crate::{HiLoWord, WM_GPUI_REVEAL_NO_ACTIVATE};
+use crate::{
+    HiLoWord, REVEAL_FALLBACK_TIMEOUT_MS, REVEAL_FALLBACK_TIMER_ID, WM_GPUI_FORCE_UPDATE_WINDOW,
+    WM_GPUI_REVEAL_NO_ACTIVATE,
+};
 
 /// Logical-pixel rounded rectangle describing a visible interactive region of a transparent
 /// overlay window (such as the Voice Typing HUD).
@@ -80,6 +85,7 @@ struct TransparentWindowState {
     has_presented: bool,
     reveal_requested: bool,
     revealed: bool,
+    fallback_timer_armed: bool,
 }
 
 static REGISTERED_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -126,11 +132,16 @@ pub fn update_transparent_hit_test_rects(hwnd: usize, rects: Vec<TransparentHitT
 /// Request that a registered hidden transparent overlay `HWND` be revealed with
 /// `ShowWindow(SW_SHOWNOACTIVATE)` asynchronously on the Win32 message loop once the first
 /// transparent `DirectXRenderer::present` has completed.
+///
+/// Idempotent while `revealed` is false: if `has_presented` is still false, posts
+/// `WM_GPUI_FORCE_UPDATE_WINDOW` (which Windows delivers even to hidden windows, unlike
+/// `RedrawWindow`) and arms a bounded 250 ms fallback timer once so repeated paint failures
+/// cannot leave the HUD permanently invisible.
 pub fn request_transparent_window_reveal_no_activate(hwnd: usize) {
     if hwnd == 0 || REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let (should_post_reveal, should_invalidate) = {
+    let (should_post_reveal, should_force_update, should_arm_timer, should_kill_timer) = {
         let mut guard = registry().write();
         let Some(state) = guard.get_mut(&hwnd) else {
             return;
@@ -141,13 +152,24 @@ pub fn request_transparent_window_reveal_no_activate(hwnd: usize) {
         state.reveal_requested = true;
         if state.has_presented {
             state.revealed = true;
-            (true, false)
+            let kill_timer = state.fallback_timer_armed;
+            state.fallback_timer_armed = false;
+            (true, false, false, kill_timer)
         } else {
-            (false, true)
+            let arm_timer = !state.fallback_timer_armed;
+            if arm_timer {
+                state.fallback_timer_armed = true;
+            }
+            (false, true, arm_timer, false)
         }
     };
 
     let raw_hwnd = HWND(hwnd as _);
+    if should_kill_timer {
+        unsafe {
+            KillTimer(Some(raw_hwnd), REVEAL_FALLBACK_TIMER_ID).log_err();
+        }
+    }
     if should_post_reveal {
         unsafe {
             PostMessageW(
@@ -158,10 +180,33 @@ pub fn request_transparent_window_reveal_no_activate(hwnd: usize) {
             )
             .log_err();
         }
-    } else if should_invalidate {
-        // Ensure a paint is queued so the first transparent Present() runs promptly.
+    } else if should_force_update {
+        if should_arm_timer {
+            unsafe {
+                let ret = SetTimer(
+                    Some(raw_hwnd),
+                    REVEAL_FALLBACK_TIMER_ID,
+                    REVEAL_FALLBACK_TIMEOUT_MS,
+                    None,
+                );
+                if ret == 0 {
+                    log::error!(
+                        "unable to create transparent HUD reveal fallback timer: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        }
+        // Windows ignores RedrawWindow/WM_PAINT on hidden windows, so post GPUI's custom
+        // force-update message to ensure the first transparent Present() runs promptly.
         unsafe {
-            let _ = RedrawWindow(Some(raw_hwnd), None, None, RDW_INVALIDATE);
+            PostMessageW(
+                Some(raw_hwnd),
+                WM_GPUI_FORCE_UPDATE_WINDOW,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .log_err();
         }
     }
 }
@@ -172,9 +217,19 @@ pub fn unregister_transparent_hit_test_window(hwnd: usize) {
     if hwnd == 0 || REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut guard = registry().write();
-    if guard.remove(&hwnd).is_some() {
-        REGISTERED_COUNT.store(guard.len(), Ordering::Release);
+    let had_fallback_timer = {
+        let mut guard = registry().write();
+        if let Some(removed) = guard.remove(&hwnd) {
+            REGISTERED_COUNT.store(guard.len(), Ordering::Release);
+            removed.fallback_timer_armed
+        } else {
+            false
+        }
+    };
+    if had_fallback_timer {
+        unsafe {
+            let _ = KillTimer(Some(HWND(hwnd as _)), REVEAL_FALLBACK_TIMER_ID);
+        }
     }
 }
 
@@ -243,12 +298,56 @@ pub(crate) fn on_transparent_present(hwnd: HWND) {
             return;
         }
     }
-    let should_post_reveal = {
+    let (should_post_reveal, should_kill_timer) = {
         let mut guard = registry().write();
         let Some(state) = guard.get_mut(&hwnd_key) else {
             return;
         };
         state.has_presented = true;
+        if state.reveal_requested && !state.revealed {
+            state.revealed = true;
+            let kill_timer = state.fallback_timer_armed;
+            state.fallback_timer_armed = false;
+            (true, kill_timer)
+        } else {
+            (false, false)
+        }
+    };
+    if should_kill_timer {
+        unsafe {
+            KillTimer(Some(hwnd), REVEAL_FALLBACK_TIMER_ID).log_err();
+        }
+    }
+    if should_post_reveal {
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_GPUI_REVEAL_NO_ACTIVATE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .log_err();
+        }
+    }
+}
+
+/// Called from `WM_TIMER` when the bounded 250 ms reveal fallback timer fires.
+/// If the registered transparent window is still unrevealed after repeated paint attempts,
+/// marks it revealed and posts `WM_GPUI_REVEAL_NO_ACTIVATE` to break any reveal deadlock.
+pub(crate) fn on_reveal_fallback_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), REVEAL_FALLBACK_TIMER_ID);
+    }
+    if REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let hwnd_key = hwnd.0 as usize;
+    let should_post_reveal = {
+        let mut guard = registry().write();
+        let Some(state) = guard.get_mut(&hwnd_key) else {
+            return;
+        };
+        state.fallback_timer_armed = false;
         if state.reveal_requested && !state.revealed {
             state.revealed = true;
             true
@@ -257,6 +356,7 @@ pub(crate) fn on_transparent_present(hwnd: HWND) {
         }
     };
     if should_post_reveal {
+        log::warn!("transparent HUD reveal fallback timer fired after {REVEAL_FALLBACK_TIMEOUT_MS}ms; revealing window");
         unsafe {
             PostMessageW(
                 Some(hwnd),
