@@ -437,6 +437,8 @@ impl DirectXRenderer {
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
         }
 
+        crate::transparent_hit_test::on_transparent_resize(self.hwnd);
+
         Ok(())
     }
 

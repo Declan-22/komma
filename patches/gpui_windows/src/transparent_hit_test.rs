@@ -233,6 +233,28 @@ pub fn request_transparent_window_reveal_no_activate(hwnd: usize) {
     }
 }
 
+/// Post `WM_GPUI_FORCE_UPDATE_WINDOW` for a registered transparent overlay `HWND` so GPUI runs a
+/// forced draw (`draw_window(handle, true)`) even while the window is hidden.
+/// Unregistered or zero `HWND` values are no-ops.
+pub fn request_transparent_window_force_update(hwnd: usize) {
+    if hwnd == 0 || REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let raw_hwnd = HWND(hwnd as _);
+    if !is_registered(raw_hwnd) {
+        return;
+    }
+    unsafe {
+        PostMessageW(
+            Some(raw_hwnd),
+            WM_GPUI_FORCE_UPDATE_WINDOW,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .log_err();
+    }
+}
+
 /// Remove a transparent overlay `HWND` from the hit-test and post-present reveal registry so
 /// stale handles never affect future windows.
 pub fn unregister_transparent_hit_test_window(hwnd: usize) {
@@ -353,6 +375,74 @@ pub(crate) fn on_transparent_present(hwnd: HWND) {
     }
 }
 
+/// Called by `DirectXRenderer::resize` immediately after `IDXGISwapChain1::ResizeBuffers` and
+/// render-target recreation succeed. While a registered transparent window is still hidden
+/// (`!revealed`), resets `has_presented` so reveal gating waits for a fresh post-resize
+/// transparent `Present()`. If a reveal has already been requested, posts
+/// `WM_GPUI_FORCE_UPDATE_WINDOW` and arms the 250 ms fallback timer if it is not yet armed.
+/// Already-revealed and unregistered windows are fast-path no-ops.
+pub(crate) fn on_transparent_resize(hwnd: HWND) {
+    if REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let hwnd_key = hwnd.0 as usize;
+    {
+        let guard = registry().read();
+        let Some(state) = guard.get(&hwnd_key) else {
+            return;
+        };
+        if state.revealed || (!state.has_presented && !state.reveal_requested) {
+            return;
+        }
+    }
+    let (should_force_update, should_arm_timer) = {
+        let mut guard = registry().write();
+        let Some(state) = guard.get_mut(&hwnd_key) else {
+            return;
+        };
+        if state.revealed {
+            return;
+        }
+        state.has_presented = false;
+        if state.reveal_requested {
+            let arm_timer = !state.fallback_timer_armed;
+            if arm_timer {
+                state.fallback_timer_armed = true;
+            }
+            (true, arm_timer)
+        } else {
+            (false, false)
+        }
+    };
+    if should_force_update {
+        if should_arm_timer {
+            unsafe {
+                let ret = SetTimer(
+                    Some(hwnd),
+                    REVEAL_FALLBACK_TIMER_ID,
+                    REVEAL_FALLBACK_TIMEOUT_MS,
+                    None,
+                );
+                if ret == 0 {
+                    log::error!(
+                        "unable to create transparent HUD reveal fallback timer: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        }
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_GPUI_FORCE_UPDATE_WINDOW,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .log_err();
+        }
+    }
+}
+
 /// Called from `WM_TIMER` when the bounded 250 ms reveal fallback timer fires.
 /// If the registered transparent window is still unrevealed after repeated paint attempts,
 /// marks it revealed and posts `WM_GPUI_REVEAL_NO_ACTIVATE` to break any reveal deadlock.
@@ -438,5 +528,135 @@ mod tests {
         }
 
         unregister_transparent_hit_test_window(hwnd_raw);
+    }
+
+    #[test]
+    fn on_transparent_resize_resets_has_presented_and_defers_reveal_until_post_resize_present() {
+        let hwnd_raw = 0x1111_2222_usize;
+        let hwnd = HWND(hwnd_raw as _);
+        register_transparent_hit_test_window(hwnd_raw);
+
+        // Pre-resize transparent present latches `has_presented`, window remains hidden.
+        on_transparent_present(hwnd);
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(state.has_presented);
+            assert!(!state.reveal_requested);
+            assert!(!state.revealed);
+            assert!(!state.fallback_timer_armed);
+        }
+
+        // Swap-chain resize invalidates `has_presented` while still unrevealed.
+        on_transparent_resize(hwnd);
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(!state.has_presented);
+            assert!(!state.reveal_requested);
+            assert!(!state.revealed);
+            assert!(!state.fallback_timer_armed);
+        }
+
+        // Requesting reveal after resize must NOT reveal immediately; it arms the fallback timer
+        // and waits for a post-resize transparent present.
+        request_transparent_window_reveal_no_activate(hwnd_raw);
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(!state.has_presented);
+            assert!(state.reveal_requested);
+            assert!(!state.revealed);
+            assert!(state.fallback_timer_armed);
+        }
+
+        // Post-resize transparent present completes the reveal and disarms the fallback timer.
+        on_transparent_present(hwnd);
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(state.has_presented);
+            assert!(state.reveal_requested);
+            assert!(state.revealed);
+            assert!(!state.fallback_timer_armed);
+        }
+
+        unregister_transparent_hit_test_window(hwnd_raw);
+    }
+
+    #[test]
+    fn on_transparent_resize_arms_fallback_timer_when_reveal_already_requested() {
+        let hwnd_raw = 0x2222_3333_usize;
+        let hwnd = HWND(hwnd_raw as _);
+        register_transparent_hit_test_window(hwnd_raw);
+        {
+            let mut guard = registry().write();
+            let state = guard.get_mut(&hwnd_raw).expect("registered hwnd");
+            state.has_presented = true;
+            state.reveal_requested = true;
+            state.revealed = false;
+            state.fallback_timer_armed = false;
+        }
+
+        on_transparent_resize(hwnd);
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(!state.has_presented);
+            assert!(state.reveal_requested);
+            assert!(!state.revealed);
+            assert!(state.fallback_timer_armed);
+        }
+
+        // If post-resize paint fails, the 250 ms fallback timer still reveals the window.
+        on_reveal_fallback_timer(hwnd);
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(state.revealed);
+            assert!(!state.fallback_timer_armed);
+        }
+
+        unregister_transparent_hit_test_window(hwnd_raw);
+    }
+
+    #[test]
+    fn on_transparent_resize_ignores_already_revealed_window_and_preserves_read_lock_fast_path() {
+        let hwnd_raw = 0x3333_4444_usize;
+        let hwnd = HWND(hwnd_raw as _);
+        register_transparent_hit_test_window(hwnd_raw);
+        {
+            let mut guard = registry().write();
+            let state = guard.get_mut(&hwnd_raw).expect("registered hwnd");
+            state.has_presented = true;
+            state.reveal_requested = true;
+            state.revealed = true;
+        }
+
+        // Holding a read lock would deadlock if either `on_transparent_resize` or
+        // `on_transparent_present` attempted to acquire a write lock once revealed.
+        {
+            let _read_guard = registry().read();
+            on_transparent_resize(hwnd);
+            on_transparent_present(hwnd);
+        }
+
+        {
+            let guard = registry().read();
+            let state = guard.get(&hwnd_raw).expect("registered hwnd");
+            assert!(state.has_presented);
+            assert!(state.revealed);
+        }
+
+        unregister_transparent_hit_test_window(hwnd_raw);
+    }
+
+    #[test]
+    fn unregistered_hwnd_is_noop_for_resize_and_force_update() {
+        let unregistered = 0x4444_5555_usize;
+        on_transparent_resize(HWND(unregistered as _));
+        request_transparent_window_force_update(0);
+        request_transparent_window_force_update(unregistered);
+        assert!(!is_registered(HWND(unregistered as _)));
     }
 }
