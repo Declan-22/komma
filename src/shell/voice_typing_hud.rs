@@ -28,7 +28,7 @@ use super::root::RootView;
 use crate::persist::VoiceTypingHistoryEntry;
 use crate::theme::{self, FONT_MONO, FONT_UI, Theme, lerp_rgb, with_alpha};
 use crate::voice_typing_engine::VoiceTypingMeter;
-use crate::voice_typing_os::HudRegionRect;
+use crate::voice_typing_os::{HudRegionRect, hud_region_contains_point};
 
 const HUD_WIN_W: f32 = 344.0;
 const HUD_WIN_H: f32 = 276.0;
@@ -268,7 +268,10 @@ impl HudHoverHit {
 }
 
 fn bounds_contains_point(bounds: Option<Bounds<Pixels>>, pt: Point<Pixels>) -> bool {
-    bounds.is_some_and(|b| b.contains(&pt))
+    bounds.is_some_and(|b| {
+        let rect = bounds_to_region_rect(b);
+        hud_region_contains_point(&rect, pt.x.as_f32(), pt.y.as_f32())
+    })
 }
 
 fn bounds_to_region_rect(b: Bounds<Pixels>) -> HudRegionRect {
@@ -2952,5 +2955,144 @@ mod tests {
             })
             .detach();
         });
+    }
+
+    #[test]
+    fn hit_test_uses_rounded_corner_containment_for_all_hud_containers() {
+        let bounds = HudContainerBounds::default();
+        let bottom = make_bounds(120.0, 234.0, 104.0, 32.0);
+        let preview = make_bounds(60.0, 190.0, 224.0, 36.0);
+        let history = make_bounds(16.0, 40.0, 312.0, 140.0);
+        let error = make_bounds(80.0, 10.0, 184.0, 28.0);
+
+        bounds.bottom_pill.set(Some(bottom));
+        bounds.preview_pill.set(Some(preview));
+        bounds.history_card.set(Some(history));
+        bounds.error_pill.set(Some(error));
+
+        let cases: [(&str, Bounds<Pixels>, fn(HudHoverHit) -> bool); 4] = [
+            ("bottom_pill", bottom, |h| h.bottom_pill),
+            ("preview_pill", preview, |h| h.preview_pill),
+            ("history_card", history, |h| h.history_card),
+            ("error_pill", error, |h| h.error_pill),
+        ];
+
+        for (name, rect, select) in cases {
+            let x = rect.origin.x.as_f32();
+            let y = rect.origin.y.as_f32();
+            let right = x + rect.size.width.as_f32();
+            let bottom_y = y + rect.size.height.as_f32();
+
+            // All four outer transparent corner cutouts (dx = 10, dy = 10 -> 200 > 12^2 = 144).
+            for (corner, (cx, cy)) in [
+                ("top-left", (x + 2.0, y + 2.0)),
+                ("top-right", (right - 2.0, y + 2.0)),
+                ("bottom-left", (x + 2.0, bottom_y - 2.0)),
+                ("bottom-right", (right - 2.0, bottom_y - 2.0)),
+            ] {
+                let hit = bounds.hit_test(point(px(cx), px(cy)));
+                assert!(
+                    !select(hit),
+                    "{name} {corner} corner cutout ({cx}, {cy}) should not hit"
+                );
+                assert!(
+                    !hit.any(),
+                    "{name} {corner} corner cutout ({cx}, {cy}) should not hit any container"
+                );
+            }
+
+            // All four interior arc points just inside the 12px rounded corner (dx = 8, dy = 8 -> 128 <= 144).
+            for (corner, (cx, cy)) in [
+                ("top-left", (x + 4.0, y + 4.0)),
+                ("top-right", (right - 4.0, y + 4.0)),
+                ("bottom-left", (x + 4.0, bottom_y - 4.0)),
+                ("bottom-right", (right - 4.0, bottom_y - 4.0)),
+            ] {
+                let hit = bounds.hit_test(point(px(cx), px(cy)));
+                assert!(
+                    select(hit),
+                    "{name} {corner} interior arc point ({cx}, {cy}) should hit"
+                );
+            }
+
+            // Container center point.
+            let center_x = x + rect.size.width.as_f32() * 0.5;
+            let center_y = y + rect.size.height.as_f32() * 0.5;
+            let center_hit = bounds.hit_test(point(px(center_x), px(center_y)));
+            assert!(
+                select(center_hit),
+                "{name} center ({center_x}, {center_y}) should hit"
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_corner_cutouts_do_not_pause_auto_dismiss_timers() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Pasted);
+        let pill = make_bounds(120.0, 234.0, 104.0, 32.0);
+        hud.container_bounds.bottom_pill.set(Some(pill));
+
+        let x = pill.origin.x.as_f32();
+        let y = pill.origin.y.as_f32();
+        let right = x + pill.size.width.as_f32();
+        let bottom = y + pill.size.height.as_f32();
+
+        // Cursor in each of the four transparent corner cutouts must not pause auto-dismiss.
+        let cutouts = [
+            (x + 2.0, y + 2.0),
+            (right - 2.0, y + 2.0),
+            (x + 2.0, bottom - 2.0),
+            (right - 2.0, bottom - 2.0),
+        ];
+        for (i, cutout) in cutouts.into_iter().enumerate() {
+            assert!(
+                hud.advance_tick(Duration::from_millis(100), Some(cutout))
+                    .keep_going
+            );
+            assert!(!hud.hovered_bottom);
+            assert!(!hud.was_hovering_pill);
+            assert_eq!(
+                hud.non_hovered_elapsed,
+                Duration::from_millis(100 * (i as u64 + 1))
+            );
+            assert!(!hud.closing);
+        }
+
+        // Moving onto an interior arc point pauses the timer.
+        let interior_arc = (x + 4.0, y + 4.0);
+        assert!(
+            hud.advance_tick(Duration::from_millis(500), Some(interior_arc))
+                .keep_going
+        );
+        assert!(hud.hovered_bottom);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(400));
+        assert!(!hud.closing);
+
+        // Moving to the center keeps the timer paused.
+        let center = (x + 52.0, y + 16.0);
+        assert!(
+            hud.advance_tick(Duration::from_millis(500), Some(center))
+                .keep_going
+        );
+        assert!(hud.hovered_bottom);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(400));
+        assert!(!hud.closing);
+
+        // Returning to a corner cutout exits hover (0ms charged on exit tick) and resumes auto-dismiss.
+        let bottom_right_cutout = (right - 2.0, bottom - 2.0);
+        assert!(
+            hud.advance_tick(Duration::from_millis(16), Some(bottom_right_cutout))
+                .keep_going
+        );
+        assert!(!hud.hovered_bottom);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(400));
+        assert!(!hud.closing);
+
+        // Remaining 750ms reaches the 1150ms Pasted auto-dismiss threshold while cursor stays in the cutout.
+        assert!(
+            hud.advance_tick(Duration::from_millis(750), Some(bottom_right_cutout))
+                .keep_going
+        );
+        assert!(hud.closing);
     }
 }
