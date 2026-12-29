@@ -891,6 +891,8 @@ pub struct RootView {
     enhance_context_summary: String,
     enhance_backend_label: Option<String>,
     speaker_brief_session: Option<EnhanceSession>,
+    speaker_brief_start_gen: u64,
+    speaker_brief_start_pending: Option<i64>,
     speaker_brief_stream: String,
     speaker_brief_status: Option<String>,
     speaker_brief_steps: Vec<EnhanceStep>,
@@ -1293,6 +1295,8 @@ impl RootView {
             enhance_context_summary: String::new(),
             enhance_backend_label: None,
             speaker_brief_session: None,
+            speaker_brief_start_gen: 0,
+            speaker_brief_start_pending: None,
             speaker_brief_stream: String::new(),
             speaker_brief_status: None,
             speaker_brief_steps: Vec::new(),
@@ -1407,6 +1411,17 @@ impl RootView {
         finished: bool,
     ) -> bool {
         finished || (is_active && view_mode == NoteViewMode::Enhanced)
+    }
+
+    /// Decide whether a 32 ms speaker brief polling tick should trigger `cx.notify()`.
+    /// Only notify while actively viewing the target speaker page or when the session
+    /// settles (`finished`), avoiding redundant redraws on unrelated views.
+    pub(crate) fn should_notify_speaker_brief_tick(
+        active_page: Option<&TabTarget>,
+        speaker_id: i64,
+        finished: bool,
+    ) -> bool {
+        finished || active_page == Some(&TabTarget::Speaker(speaker_id))
     }
 
     /// Returns whether a 65ms recording poll tick should trigger a UI redraw.
@@ -5531,6 +5546,12 @@ impl RootView {
     }
 
     pub fn cancel_speaker_brief(&mut self, cx: &mut Context<Self>) {
+        let mut had_pending = false;
+        if self.speaker_brief_start_pending.take().is_some() {
+            self.speaker_brief_start_gen = self.speaker_brief_start_gen.wrapping_add(1);
+            self.speaker_brief_status = None;
+            had_pending = true;
+        }
         if let Some(session) = self.speaker_brief_session.take() {
             let sp_id = session.meeting_id;
             let frozen_steps = std::mem::take(&mut self.speaker_brief_steps);
@@ -5539,24 +5560,78 @@ impl RootView {
             self.speaker_brief_stream.clear();
             self.speaker_brief_status = None;
             self.begin_speaker_brief_banner_exit(sp_id, frozen_steps, frozen_secs, cx);
+        } else if had_pending {
+            cx.notify();
         }
     }
 
     pub fn refresh_speaker_brief(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
-        let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id).cloned() else {
+        if !self.speakers.iter().any(|s| s.id == speaker_id) {
             return;
-        };
+        }
         if let Some(prev) = self.speaker_brief_session.take() {
             prev.stop();
+            self.speaker_brief_steps.clear();
         }
+        let start_gen = begin_pending_id(
+            &mut self.speaker_brief_start_pending,
+            &mut self.speaker_brief_start_gen,
+            speaker_id,
+        );
         let llm_id = self.selected_llm.clone();
-        let Some(gguf_path) = models::llm_gguf_path(&llm_id)
-            .filter(|_| models::is_model_downloaded(&llm_id))
-        else {
-            self.speaker_brief_status = Some(
-                "Download an Enhanced Notes model in Local Models to generate catch-up briefs."
-                    .to_string(),
-            );
+        let llm_id_bg = llm_id.clone();
+        self.speaker_brief_status = Some("Verifying local model…".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (downloaded, gguf_path) = cx
+                .background_executor()
+                .spawn(async move {
+                    let downloaded = models::is_model_downloaded(&llm_id_bg);
+                    let path = if downloaded {
+                        models::llm_gguf_path(&llm_id_bg)
+                    } else {
+                        None
+                    };
+                    (downloaded, path)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.model_readiness
+                    .insert(llm_id.clone(), downloaded && gguf_path.is_some());
+                if !complete_pending_id(
+                    &mut root.speaker_brief_start_pending,
+                    root.speaker_brief_start_gen,
+                    speaker_id,
+                    start_gen,
+                ) {
+                    return;
+                }
+                if root.speaker_brief_session.is_some() {
+                    return;
+                }
+                let Some(gguf_path) = gguf_path.filter(|_| downloaded) else {
+                    root.speaker_brief_status = Some(
+                        "Download an Enhanced Notes model in Local Models to generate catch-up briefs."
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                root.begin_speaker_brief_session(speaker_id, gguf_path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn begin_speaker_brief_session(
+        &mut self,
+        speaker_id: i64,
+        gguf_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id).cloned() else {
+            self.speaker_brief_status = None;
             cx.notify();
             return;
         };
@@ -5651,12 +5726,14 @@ impl RootView {
                         }
                         let events = session.drain_events();
                         let mut finished = false;
+                        let mut state_changed = false;
                         for ev in events {
                             match ev {
                                 EnhanceEvent::Status(msg) => {
                                     root.apply_speaker_brief_status_to_steps(&msg);
                                     root.speaker_brief_status =
                                         if msg.is_empty() { None } else { Some(msg) };
+                                    state_changed = true;
                                 }
                                 EnhanceEvent::Token(tok) => {
                                     root.speaker_brief_stream.push_str(&tok);
@@ -5672,6 +5749,7 @@ impl RootView {
                                     while root.speaker_brief_bullet_times.len() < bullet_cnt {
                                         root.speaker_brief_bullet_times.push(Instant::now());
                                     }
+                                    state_changed = true;
                                 }
                                 EnhanceEvent::Finished(final_text) => {
                                     root.speaker_brief_status = None;
@@ -5702,12 +5780,14 @@ impl RootView {
                                         frozen_secs,
                                         cx,
                                     );
+                                    state_changed = true;
                                     finished = true;
                                 }
                                 EnhanceEvent::Error(err) => {
                                     root.speaker_brief_steps.clear();
                                     root.speaker_brief_status = Some(err);
                                     root.speaker_brief_stream.clear();
+                                    state_changed = true;
                                     finished = true;
                                 }
                             }
@@ -5715,7 +5795,12 @@ impl RootView {
                         if finished {
                             root.speaker_brief_session = None;
                         }
-                        if root.active_page == Some(TabTarget::Speaker(speaker_id)) || finished {
+                        if Self::should_notify_speaker_brief_tick(
+                            root.active_page.as_ref(),
+                            speaker_id,
+                            finished,
+                        ) && (!root.reduced_motion_enabled() || state_changed || finished)
+                        {
                             cx.notify();
                         }
                         !finished
@@ -10058,6 +10143,7 @@ impl RootView {
             .speaker_brief_session
             .as_ref()
             .is_some_and(|s| s.meeting_id == speaker_id)
+            || self.speaker_brief_start_pending == Some(speaker_id)
         {
             self.cancel_speaker_brief(cx);
         }
@@ -15383,7 +15469,8 @@ impl Render for RootView {
                     let is_gen = self
                         .speaker_brief_session
                         .as_ref()
-                        .is_some_and(|s| s.meeting_id == sp_id);
+                        .is_some_and(|s| s.meeting_id == sp_id)
+                        || self.speaker_brief_start_pending == Some(sp_id);
                     let cached = self
                         .speaker_briefs_cache
                         .get(&sp_id)
@@ -17655,6 +17742,131 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn speaker_brief_tick_notify_predicate_gates_off_view_redraws() {
+        let target = TabTarget::Speaker(42);
+        let other_speaker = TabTarget::Speaker(99);
+        let speakers_list = TabTarget::Speakers;
+        let home = TabTarget::Home;
+
+        // Active target speaker page notifies mid-stream.
+        assert!(RootView::should_notify_speaker_brief_tick(
+            Some(&target),
+            42,
+            false
+        ));
+        // Unrelated pages (another speaker, Speakers list, Home, or None) do not notify mid-stream.
+        assert!(!RootView::should_notify_speaker_brief_tick(
+            Some(&other_speaker),
+            42,
+            false
+        ));
+        assert!(!RootView::should_notify_speaker_brief_tick(
+            Some(&speakers_list),
+            42,
+            false
+        ));
+        assert!(!RootView::should_notify_speaker_brief_tick(
+            Some(&home),
+            42,
+            false
+        ));
+        assert!(!RootView::should_notify_speaker_brief_tick(None, 42, false));
+
+        // Settled states (Finished / Error) always notify regardless of active page.
+        for page in [
+            None,
+            Some(&home),
+            Some(&speakers_list),
+            Some(&other_speaker),
+            Some(&target),
+        ] {
+            assert!(RootView::should_notify_speaker_brief_tick(page, 42, true));
+        }
+    }
+
+    #[test]
+    fn speaker_brief_pending_id_guards_reject_stale_and_cancelled_starts() {
+        let mut pending: Option<i64> = None;
+        let mut start_gen = 0u64;
+
+        // Rapid repeat click on the same speaker supersedes the earlier verification.
+        let g1 = begin_pending_id(&mut pending, &mut start_gen, 10);
+        let g2 = begin_pending_id(&mut pending, &mut start_gen, 10);
+        assert_ne!(g1, g2);
+        assert!(!complete_pending_id(&mut pending, start_gen, 10, g1));
+        assert_eq!(pending, Some(10));
+
+        // Switching to another speaker supersedes the pending speaker.
+        let g3 = begin_pending_id(&mut pending, &mut start_gen, 20);
+        assert!(!complete_pending_id(&mut pending, start_gen, 10, g2));
+        assert_eq!(pending, Some(20));
+
+        // Cancellation or speaker deletion clears pending and bumps generation,
+        // dropping any in-flight verification completion.
+        pending = None;
+        start_gen = start_gen.wrapping_add(1);
+        assert!(!complete_pending_id(&mut pending, start_gen, 20, g3));
+
+        // Fresh refresh after cancellation succeeds cleanly and clears pending.
+        let g4 = begin_pending_id(&mut pending, &mut start_gen, 20);
+        assert!(complete_pending_id(&mut pending, start_gen, 20, g4));
+        assert_eq!(pending, None);
+        // Duplicate completion for the same generation is rejected.
+        assert!(!complete_pending_id(&mut pending, start_gen, 20, g4));
+    }
+
+    #[test]
+    fn regression_speaker_brief_offloads_model_check_and_gates_polling_redraws() {
+        let src = include_str!("root.rs");
+        let refresh_start = src
+            .find("pub fn refresh_speaker_brief(")
+            .expect("refresh_speaker_brief must exist");
+        let begin_start = src[refresh_start..]
+            .find("fn begin_speaker_brief_session(")
+            .map(|offset| refresh_start + offset)
+            .expect("begin_speaker_brief_session must follow refresh_speaker_brief");
+        let next_fn_start = src[begin_start..]
+            .find("pub fn open_speaker_from_chip(")
+            .map(|offset| begin_start + offset)
+            .expect("open_speaker_from_chip must follow begin_speaker_brief_session");
+
+        let refresh_body = &src[refresh_start..begin_start];
+        assert!(
+            refresh_body.contains("background_executor()"),
+            "Regression: refresh_speaker_brief must offload model checks to background_executor()"
+        );
+        assert!(
+            refresh_body.contains("begin_pending_id(")
+                && refresh_body.contains("complete_pending_id("),
+            "Regression: refresh_speaker_brief must guard background verification with begin_pending_id/complete_pending_id"
+        );
+        assert!(
+            refresh_body.contains("root.model_readiness"),
+            "Regression: refresh_speaker_brief must update model_readiness cache from background check"
+        );
+
+        let bg_spawn_idx = refresh_body
+            .find("background_executor()")
+            .expect("background_executor() call must exist");
+        let before_bg = &refresh_body[..bg_spawn_idx];
+        assert!(
+            !before_bg.contains("models::is_model_downloaded")
+                && !before_bg.contains("models::llm_gguf_path"),
+            "Regression: refresh_speaker_brief must not run synchronous model checks before spawning on background_executor()"
+        );
+
+        let begin_body = &src[begin_start..next_fn_start];
+        assert!(
+            begin_body.contains("Self::should_notify_speaker_brief_tick("),
+            "Regression: begin_speaker_brief_session must gate cx.notify() via should_notify_speaker_brief_tick"
+        );
+        assert!(
+            begin_body.contains("(!root.reduced_motion_enabled() || state_changed || finished)"),
+            "Regression: begin_speaker_brief_session must gate 32 ms polling redraws under reduced motion"
+        );
     }
 
     #[test]
