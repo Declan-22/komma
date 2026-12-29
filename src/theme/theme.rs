@@ -1,7 +1,7 @@
 use super::color::{self, Palette, SpeakerAccent, TagColor};
 use gpui::{BoxShadow, FontWeight, Point, px, rgba};
 
-pub const FONT_UI: &str = "Allo Variable";
+pub const FONT_UI: &str = "Geist";
 pub const FONT_MONO: &str = "Paper Mono";
 pub const FONT_SERIF: &str = "Libre Baskerville";
 
