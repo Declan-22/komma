@@ -799,7 +799,6 @@ pub fn hud_cursor_position_logical() -> Option<(f32, f32)> {
 }
 
 /// Test whether a logical point `(px, py)` falls inside a visible rounded HUD container rect.
-#[allow(dead_code)]
 pub(crate) fn hud_region_contains_point(rect: &HudRegionRect, px: f32, py: f32) -> bool {
     if !px.is_finite()
         || !py.is_finite()
