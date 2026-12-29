@@ -8,8 +8,11 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -42,6 +45,98 @@ struct HudTickOutcome {
     keep_going: bool,
     needs_render: bool,
     next_delay: Duration,
+}
+
+#[derive(Default)]
+struct HudAnimWakeupState {
+    notified: bool,
+    waker: Option<Waker>,
+}
+
+/// Zero-dependency wakeup handle allowing UI interactions to interrupt idle HUD timer sleeps.
+struct HudAnimWakeup {
+    state: Mutex<HudAnimWakeupState>,
+}
+
+impl HudAnimWakeup {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HudAnimWakeupState::default()),
+        }
+    }
+
+    fn wake(&self) {
+        let waker = if let Ok(mut state) = self.state.lock() {
+            state.notified = true;
+            state.waker.take()
+        } else {
+            None
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn sleep_or_wake<F>(self: &Arc<Self>, timer: F) -> SleepOrWakeFuture<F>
+    where
+        F: Future<Output = ()> + Unpin,
+    {
+        SleepOrWakeFuture {
+            timer,
+            wakeup: Arc::clone(self),
+        }
+    }
+}
+
+struct SleepOrWakeFuture<F> {
+    timer: F,
+    wakeup: Arc<HudAnimWakeup>,
+}
+
+impl<F> Future for SleepOrWakeFuture<F>
+where
+    F: Future<Output = ()> + Unpin,
+{
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        {
+            let Ok(mut state) = self.wakeup.state.lock() else {
+                return Poll::Ready(());
+            };
+            if state.notified {
+                state.notified = false;
+                state.waker = None;
+                return Poll::Ready(());
+            }
+        }
+
+        if Pin::new(&mut self.timer).poll(cx).is_ready() {
+            if let Ok(mut state) = self.wakeup.state.lock() {
+                state.waker = None;
+            }
+            return Poll::Ready(());
+        }
+
+        let Ok(mut state) = self.wakeup.state.lock() else {
+            return Poll::Ready(());
+        };
+        if state.notified {
+            state.notified = false;
+            state.waker = None;
+            return Poll::Ready(());
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl<F> Drop for SleepOrWakeFuture<F> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.wakeup.state.lock() {
+            state.waker = None;
+        }
+    }
 }
 
 fn clamp_tick_dt(dt: Duration) -> Duration {
@@ -301,6 +396,7 @@ pub struct VoiceTypingHudView {
     hovered_preview: bool,
     hovered_history_card: bool,
     hovered_error: bool,
+    was_hovering_pill: bool,
     hovered_history_id: Option<i64>,
     row_hovs: HashMap<i64, f32>,
     hovered_history_btn: bool,
@@ -309,6 +405,7 @@ pub struct VoiceTypingHudView {
     close_btn_hov: f32,
     last_history_ts_buckets: [Option<(u8, i64)>; 5],
     container_bounds: HudContainerBounds,
+    anim_wakeup: Arc<HudAnimWakeup>,
     _anim_task: gpui::Task<()>,
 }
 
@@ -377,11 +474,15 @@ impl VoiceTypingHudView {
                 }
 
                 cx.new(|cx| {
+                    let anim_wakeup = Arc::new(HudAnimWakeup::new());
+                    let anim_wakeup_task = Arc::clone(&anim_wakeup);
                     let _anim_task =
                         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
                             let mut next_delay = ACTIVE_TICK_DELAY;
                             loop {
-                                cx.background_executor().timer(next_delay).await;
+                                anim_wakeup_task
+                                    .sleep_or_wake(cx.background_executor().timer(next_delay))
+                                    .await;
                                 let (outcome, should_reveal, click_through_sync) = this
                                     .update_in(cx, |hud: &mut Self, window, cx| {
                                         let now = Instant::now();
@@ -463,6 +564,7 @@ impl VoiceTypingHudView {
                         hovered_preview: false,
                         hovered_history_card: false,
                         hovered_error: false,
+                        was_hovering_pill: false,
                         hovered_history_id: None,
                         row_hovs: HashMap::new(),
                         hovered_history_btn: false,
@@ -471,12 +573,17 @@ impl VoiceTypingHudView {
                         close_btn_hov: 0.0,
                         last_history_ts_buckets: initial_ts_buckets,
                         container_bounds: HudContainerBounds::default(),
+                        anim_wakeup,
                         _anim_task,
                     }
                 })
             },
         )
         .ok()
+    }
+
+    fn wake_anim_loop(&self) {
+        self.anim_wakeup.wake();
     }
 
     fn reset_mode_timer_and_hover(&mut self) {
@@ -486,6 +593,7 @@ impl VoiceTypingHudView {
         self.hovered_preview = false;
         self.hovered_history_card = false;
         self.hovered_error = false;
+        self.was_hovering_pill = false;
         self.hovered_history_btn = false;
         self.hovered_close_btn = false;
         self.hovered_history_id = None;
@@ -621,8 +729,9 @@ impl VoiceTypingHudView {
         }
 
         // 3. Paused two-stage auto-dismiss accumulator for Copied & Error modes.
-        //    Only accumulates elapsed time while not closing and not hovering a visible container.
-        if !self.closing && !hovering_pill {
+        //    Only accumulates elapsed time while not closing and not hovering a visible container,
+        //    skipping the hover-exit tick so time spent sleeping while hovered is not charged.
+        if !self.closing && !hovering_pill && !self.was_hovering_pill {
             self.non_hovered_elapsed = self.non_hovered_elapsed.saturating_add(dt);
             let elapsed = self.non_hovered_elapsed;
             match self.mode {
@@ -645,6 +754,7 @@ impl VoiceTypingHudView {
                 _ => {}
             }
         }
+        self.was_hovering_pill = hovering_pill;
 
         // 4. Clean sequential upper-panel fade (fade out to 0 -> swap -> fade in)
         let desired_upper = self.desired_upper();
@@ -855,13 +965,21 @@ impl VoiceTypingHudView {
         self.closing = false;
         crate::voice_typing_os::set_hud_closing(false);
         self.reset_mode_timer_and_hover();
+        self.wake_anim_loop();
         cx.notify();
     }
 
     pub fn start_closing(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
         crate::voice_typing_os::set_hud_closing(true);
+        self.wake_anim_loop();
         cx.notify();
+    }
+
+    fn stacked_upper_render_state(&self, root_op: f32) -> (UpperPanel, f32, bool) {
+        let eff_upper_op = root_op * smoothstep(self.upper_op);
+        let track_upper = !self.closing && self.displayed_upper == self.desired_upper();
+        (self.displayed_upper, eff_upper_op, track_upper)
     }
 
     fn render_waveform_pill(
@@ -957,8 +1075,11 @@ impl VoiceTypingHudView {
                 .items_center()
                 .justify_center()
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.hovered_bottom = *hovered;
-                    cx.notify();
+                    if this.hovered_bottom != *hovered {
+                        this.hovered_bottom = *hovered;
+                        this.wake_anim_loop();
+                        cx.notify();
+                    }
                 }))
                 .child(
                     div()
@@ -1019,8 +1140,11 @@ impl VoiceTypingHudView {
                                 .justify_center()
                                 .cursor_pointer()
                                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.hovered_history_btn = *hovered;
-                                    cx.notify();
+                                    if this.hovered_history_btn != *hovered {
+                                        this.hovered_history_btn = *hovered;
+                                        this.wake_anim_loop();
+                                        cx.notify();
+                                    }
                                 }))
                                 .on_clickable(cx.listener(|this, _, _, cx| {
                                     if matches!(this.mode, VoiceTypingHudMode::History) {
@@ -1038,6 +1162,7 @@ impl VoiceTypingHudView {
                                         this.mode = VoiceTypingHudMode::History;
                                         this.reset_mode_timer_and_hover();
                                     }
+                                    this.wake_anim_loop();
                                     cx.notify();
                                 }))
                                 .child(
@@ -1085,8 +1210,11 @@ impl VoiceTypingHudView {
                 .items_center()
                 .gap(px(8.))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.hovered_preview = *hovered;
-                    cx.notify();
+                    if this.hovered_preview != *hovered {
+                        this.hovered_preview = *hovered;
+                        this.wake_anim_loop();
+                        cx.notify();
+                    }
                 }))
                 .child(
                     div()
@@ -1114,11 +1242,15 @@ impl VoiceTypingHudView {
                         .justify_center()
                         .cursor_pointer()
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.hovered_close_btn = *hovered;
-                            cx.notify();
+                            if this.hovered_close_btn != *hovered {
+                                this.hovered_close_btn = *hovered;
+                                this.wake_anim_loop();
+                                cx.notify();
+                            }
                         }))
                         .on_clickable(cx.listener(|this, _, _, cx| {
                             this.preview_dismissed = true;
+                            this.wake_anim_loop();
                             cx.notify();
                         }))
                         .child(
@@ -1207,6 +1339,7 @@ impl VoiceTypingHudView {
                         .cursor_pointer()
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if this.handle_history_row_hover(eid, *hovered) {
+                                this.wake_anim_loop();
                                 cx.notify();
                             }
                         }))
@@ -1219,6 +1352,7 @@ impl VoiceTypingHudView {
                                 text: text_owned.clone(),
                             };
                             this.reset_mode_timer_and_hover();
+                            this.wake_anim_loop();
                             cx.notify();
                         }))
                         // Text container with smooth right-edge fade only when text overflows
@@ -1291,8 +1425,11 @@ impl VoiceTypingHudView {
                 .relative()
                 .w(px(256.))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.hovered_history_card = *hovered;
-                    cx.notify();
+                    if this.hovered_history_card != *hovered {
+                        this.hovered_history_card = *hovered;
+                        this.wake_anim_loop();
+                        cx.notify();
+                    }
                 }))
                 .child(rows),
         )
@@ -1340,14 +1477,13 @@ impl Render for VoiceTypingHudView {
             VoiceTypingHudMode::Transcribing => {
                 self.render_waveform_pill(&t, root_op, true, track_primary)
             }
-            VoiceTypingHudMode::Pasted => {
-                self.render_copied_bottom_pill(&t, root_op, track_primary, cx)
-            }
-            VoiceTypingHudMode::Copied { .. } | VoiceTypingHudMode::History => {
-                let eff_upper_op = root_op * smoothstep(self.upper_op);
-                let track_upper = !self.closing && self.displayed_upper == self.desired_upper();
+            VoiceTypingHudMode::Pasted
+            | VoiceTypingHudMode::Copied { .. }
+            | VoiceTypingHudMode::History => {
+                let (displayed_upper, eff_upper_op, track_upper) =
+                    self.stacked_upper_render_state(root_op);
                 let upper: Option<AnyElement> = if eff_upper_op > 0.01 {
-                    match self.displayed_upper {
+                    match displayed_upper {
                         UpperPanel::History => {
                             Some(self.render_history_card(&t, eff_upper_op, track_upper, cx))
                         }
@@ -1385,8 +1521,11 @@ impl Render for VoiceTypingHudView {
                     .text_size(px(12.))
                     .text_color(rgba(t.error))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.hovered_error = *hovered;
-                        cx.notify();
+                        if this.hovered_error != *hovered {
+                            this.hovered_error = *hovered;
+                            this.wake_anim_loop();
+                            cx.notify();
+                        }
                     }))
                     .child(message.clone()),
             )
@@ -1455,6 +1594,7 @@ mod tests {
             hovered_preview: false,
             hovered_history_card: false,
             hovered_error: false,
+            was_hovering_pill: false,
             hovered_history_id: None,
             row_hovs: HashMap::new(),
             hovered_history_btn: false,
@@ -1463,6 +1603,7 @@ mod tests {
             close_btn_hov: 0.0,
             last_history_ts_buckets: [None; 5],
             container_bounds: HudContainerBounds::default(),
+            anim_wakeup: Arc::new(HudAnimWakeup::new()),
             _anim_task: gpui::Task::ready(()),
         }
     }
@@ -1527,19 +1668,19 @@ mod tests {
         assert!(!hud.preview_dismissed);
         assert!(!hud.closing);
 
-        // Move cursor off the pill; it must NOT dismiss on the next tick.
+        // Move cursor off the pill; hover-exit tick does not charge hovered sleep time.
         assert!(
             hud.advance_tick(Duration::from_millis(16), Some((10.0, 10.0)))
                 .keep_going
         );
         assert!(!hud.hovered_preview);
-        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(1016));
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(1000));
         assert!(!hud.preview_dismissed);
         assert!(!hud.closing);
 
-        // Wait remaining ~1184ms to reach 2200ms -> preview_dismissed becomes true, not closing yet.
+        // Wait remaining 1200ms to reach 2200ms -> preview_dismissed becomes true, not closing yet.
         assert!(
-            hud.advance_tick(Duration::from_millis(1184), Some((10.0, 10.0)))
+            hud.advance_tick(Duration::from_millis(1200), Some((10.0, 10.0)))
                 .keep_going
         );
         assert!(hud.preview_dismissed);
@@ -1578,14 +1719,15 @@ mod tests {
         hud.container_bounds.preview_pill.set(None);
 
         // Stationary cursor at the same coordinates now sees no visible container -> hover clears!
+        // The hover-exit tick does not charge hovered sleep time to `non_hovered_elapsed`.
         assert!(hud.advance_tick(Duration::from_millis(16), cursor).keep_going);
         assert!(!hud.hovered_preview);
         assert!(!hud.hovered_close_btn);
         assert_eq!(hud.close_btn_hov, 0.0);
-        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(16));
+        assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
 
         // Remaining time to 3800ms closes the Copied bottom pill on schedule.
-        assert!(hud.advance_tick(Duration::from_millis(3784), cursor).keep_going);
+        assert!(hud.advance_tick(Duration::from_millis(3800), cursor).keep_going);
         assert!(hud.closing);
     }
 
@@ -1617,15 +1759,16 @@ mod tests {
         assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(2000));
         assert!(!hud.closing);
 
-        // Exit Error pill -> does not close on first tick; closes after remaining 1800ms.
+        // Exit Error pill -> hover-exit tick adds 0ms; closes after remaining 1800ms.
         assert!(
             hud.advance_tick(Duration::from_millis(16), Some((10.0, 10.0)))
                 .keep_going
         );
         assert!(!hud.hovered_error);
+        assert_eq!(hud.non_hovered_elapsed, Duration::from_millis(2000));
         assert!(!hud.closing);
         assert!(
-            hud.advance_tick(Duration::from_millis(1784), Some((10.0, 10.0)))
+            hud.advance_tick(Duration::from_millis(1800), Some((10.0, 10.0)))
                 .keep_going
         );
         assert!(hud.closing);
@@ -2316,5 +2459,268 @@ mod tests {
             repositioned.get(),
             Some((expected_x, expected_y, HUD_WIN_W, HUD_WIN_H))
         );
+    }
+
+    #[test]
+    fn history_and_copied_to_pasted_fade_out_upper_panel_and_clear_bounds_immediately() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+
+            for (initial_mode, expected_upper) in [
+                (VoiceTypingHudMode::History, UpperPanel::History),
+                (
+                    VoiceTypingHudMode::Copied {
+                        text: "Hello world".into(),
+                    },
+                    UpperPanel::Preview,
+                ),
+            ] {
+                let win = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                                0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                            ))),
+                            ..Default::default()
+                        },
+                        move |_, cx| cx.new(|_| make_test_hud(initial_mode)),
+                    )
+                    .expect("headless window");
+
+                // Frame 1: active upper panel + bottom pill register 2 hit-test regions.
+                let _ = crate::voice_typing_os::take_test_hit_test_regions();
+                cx.update_window(win.into(), |_, window, cx| {
+                    let _ = window.draw(cx);
+                })
+                .unwrap();
+                assert_eq!(
+                    crate::voice_typing_os::take_test_hit_test_regions()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                win.read_with(cx, |hud, _| {
+                    assert_eq!(
+                        hud.stacked_upper_render_state(1.0),
+                        (expected_upper, 1.0, true)
+                    );
+                })
+                .unwrap();
+
+                // Transition to Pasted: upper panel must remain rendered while fading out
+                // (`eff_upper_op > 0.01`), with `track_upper == false` so hit-test bounds drop immediately.
+                win.update(cx, |hud, _, cx| {
+                    hud.set_mode(VoiceTypingHudMode::Pasted, None, cx);
+                })
+                .unwrap();
+
+                win.update(cx, |hud, _, _| {
+                    let outcome = hud.advance_tick(Duration::from_millis(16), Some((10.0, 10.0)));
+                    assert!(outcome.keep_going);
+                    assert!(outcome.needs_render);
+                    assert_eq!(outcome.next_delay, ACTIVE_TICK_DELAY);
+
+                    let (displayed, eff_op, track_upper) = hud.stacked_upper_render_state(1.0);
+                    assert_eq!(displayed, expected_upper);
+                    assert!(
+                        eff_op > 0.01 && eff_op < 1.0,
+                        "expected intermediate fade opacity for {expected_upper:?}, got {eff_op}"
+                    );
+                    assert!(!track_upper);
+                })
+                .unwrap();
+
+                cx.update_window(win.into(), |_, window, cx| {
+                    let _ = window.draw(cx);
+                })
+                .unwrap();
+                assert_eq!(
+                    crate::voice_typing_os::take_test_hit_test_regions()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                win.read_with(cx, |hud, _| {
+                    assert!(hud.container_bounds.bottom_pill.get().is_some());
+                    assert!(hud.container_bounds.history_card.get().is_none());
+                    assert!(hud.container_bounds.preview_pill.get().is_none());
+                })
+                .unwrap();
+
+                // Remaining fade ticks smoothly step `upper_op` to 0.0 and clear `displayed_upper`.
+                win.update(cx, |hud, _, _| {
+                    for _ in 0..10 {
+                        assert!(
+                            hud.advance_tick(Duration::from_millis(16), Some((10.0, 10.0)))
+                                .keep_going
+                        );
+                    }
+                    assert_eq!(hud.displayed_upper, UpperPanel::None);
+                    assert_eq!(hud.upper_op, 0.0);
+                    assert_eq!(
+                        hud.stacked_upper_render_state(1.0),
+                        (UpperPanel::None, 0.0, true)
+                    );
+                })
+                .unwrap();
+
+                let _ = win.update(cx, |_, window, _| window.remove_window());
+            }
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn hud_anim_wakeup_and_sleep_or_wake_future_are_race_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct PendingTimer;
+        impl Future for PendingTimer {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<()> {
+                Poll::Pending
+            }
+        }
+
+        struct ReadyTimer;
+        impl Future for ReadyTimer {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<()> {
+                Poll::Ready(())
+            }
+        }
+
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut task_cx = TaskContext::from_waker(&waker);
+
+        // 1. Wake before first poll is not lost and is consumed once.
+        let wakeup = Arc::new(HudAnimWakeup::new());
+        wakeup.wake();
+        wakeup.wake(); // coalesced
+        let mut fut1 = wakeup.sleep_or_wake(PendingTimer);
+        assert_eq!(Pin::new(&mut fut1).poll(&mut task_cx), Poll::Ready(()));
+        drop(fut1);
+
+        let mut fut2 = wakeup.sleep_or_wake(PendingTimer);
+        assert_eq!(Pin::new(&mut fut2).poll(&mut task_cx), Poll::Pending);
+
+        // 2. Wake while pending notifies the registered waker and resolves next poll.
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        wakeup.wake();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(Pin::new(&mut fut2).poll(&mut task_cx), Poll::Ready(()));
+        drop(fut2);
+
+        // 3. Ready timer resolves without requiring a wakeup.
+        let mut fut3 = wakeup.sleep_or_wake(ReadyTimer);
+        assert_eq!(Pin::new(&mut fut3).poll(&mut task_cx), Poll::Ready(()));
+        drop(fut3);
+
+        // 4. `set_mode` and `start_closing` wake a sleeping `sleep_or_wake` future immediately.
+        let woke_on_set_mode = Arc::new(AtomicUsize::new(0));
+        let woke_on_set_mode_task = Arc::clone(&woke_on_set_mode);
+        let woke_on_start_closing = Arc::new(AtomicUsize::new(0));
+        let woke_on_start_closing_task = Arc::clone(&woke_on_start_closing);
+
+        gpui_platform::headless().run(move |cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let view = cx.new(|_| {
+                make_test_hud(VoiceTypingHudMode::Copied {
+                    text: "Hello".into(),
+                })
+            });
+            let anim_wakeup = view.read(cx).anim_wakeup.clone();
+
+            let wakeup_for_task = Arc::clone(&anim_wakeup);
+            cx.spawn(async move |cx| {
+                // First long sleep interrupted by `set_mode`.
+                wakeup_for_task
+                    .sleep_or_wake(cx.background_executor().timer(Duration::from_secs(10)))
+                    .await;
+                woke_on_set_mode_task.fetch_add(1, Ordering::SeqCst);
+
+                // Second long sleep interrupted by `start_closing`.
+                wakeup_for_task
+                    .sleep_or_wake(cx.background_executor().timer(Duration::from_secs(10)))
+                    .await;
+                woke_on_start_closing_task.fetch_add(1, Ordering::SeqCst);
+
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+
+            cx.spawn(async move |cx| {
+                // Yield once so the waiter registers its waker, then wake via `set_mode`.
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+                let _ = cx.update(|cx| {
+                    view.update(cx, |hud, cx| {
+                        hud.set_mode(VoiceTypingHudMode::Pasted, None, cx);
+                    });
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+                let _ = cx.update(|cx| {
+                    view.update(cx, |hud, cx| {
+                        hud.start_closing(cx);
+                    });
+                });
+            })
+            .detach();
+        });
+
+        assert_eq!(woke_on_set_mode.load(Ordering::SeqCst), 1);
+        assert_eq!(woke_on_start_closing.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hover_exit_after_hovered_idle_sleep_adds_zero_to_non_hovered_elapsed() {
+        let mut hud = make_test_hud(VoiceTypingHudMode::Copied {
+            text: "Transcript".into(),
+        });
+        hud.container_bounds
+            .bottom_pill
+            .set(Some(make_bounds(120.0, 234.0, 104.0, 32.0)));
+        hud.container_bounds
+            .preview_pill
+            .set(Some(make_bounds(60.0, 190.0, 224.0, 36.0)));
+
+        // Hover over bottom pill until settled -> next_delay == HOVERED_IDLE_TICK_DELAY (100ms).
+        let hovered_outcome = hud.advance_tick(Duration::from_millis(16), Some((150.0, 250.0)));
+        assert!(hovered_outcome.keep_going);
+        assert_eq!(hovered_outcome.next_delay, HOVERED_IDLE_TICK_DELAY);
+        assert!(hud.was_hovering_pill);
+        assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+
+        // Exit hover after a full 100ms HOVERED_IDLE_TICK_DELAY sleep -> adds Duration::ZERO.
+        let exit_outcome = hud.advance_tick(HOVERED_IDLE_TICK_DELAY, Some((10.0, 10.0)));
+        assert!(exit_outcome.keep_going);
+        assert!(!hud.was_hovering_pill);
+        assert_eq!(hud.non_hovered_elapsed, Duration::ZERO);
+        assert_eq!(exit_outcome.next_delay, COUNTDOWN_TICK_DELAY);
+
+        // Subsequent unhovered tick resumes countdown accumulation normally.
+        let resume_outcome = hud.advance_tick(COUNTDOWN_TICK_DELAY, Some((10.0, 10.0)));
+        assert!(resume_outcome.keep_going);
+        assert_eq!(hud.non_hovered_elapsed, COUNTDOWN_TICK_DELAY);
     }
 }
