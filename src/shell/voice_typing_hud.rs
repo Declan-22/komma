@@ -279,6 +279,7 @@ fn extract_win32_hwnd(window: &Window) -> Option<usize> {
 
 pub struct VoiceTypingHudView {
     root: WeakEntity<RootView>,
+    hwnd: Option<usize>,
     mode: VoiceTypingHudMode,
     bottom_is_pasted: bool,
     bottom_pill_w: Option<f32>,
@@ -363,10 +364,16 @@ impl VoiceTypingHudView {
                 ..Default::default()
             },
             move |window, cx| {
-                if let Some(hwnd) = extract_win32_hwnd(window) {
-                    crate::voice_typing_os::configure_hud_window_hidden(
-                        hwnd, x, y, HUD_WIN_W, HUD_WIN_H,
-                    );
+                let hwnd = extract_win32_hwnd(window);
+                if let Some(hwnd_raw) = hwnd {
+                    crate::voice_typing_os::configure_hud_window_hidden(hwnd_raw);
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            crate::voice_typing_os::position_hud_window_initial(
+                                hwnd_raw, x, y, HUD_WIN_W, HUD_WIN_H,
+                            );
+                        })
+                        .detach();
                 }
 
                 cx.new(|cx| {
@@ -375,7 +382,7 @@ impl VoiceTypingHudView {
                             let mut next_delay = ACTIVE_TICK_DELAY;
                             loop {
                                 cx.background_executor().timer(next_delay).await;
-                                let (outcome, should_reveal) = this
+                                let (outcome, should_reveal, click_through_sync) = this
                                     .update_in(cx, |hud: &mut Self, window, cx| {
                                         let now = Instant::now();
                                         let os_cursor =
@@ -387,8 +394,12 @@ impl VoiceTypingHudView {
                                                 r.clear_voice_typing_hud_handle();
                                             });
                                             window.remove_window();
-                                            return (outcome, false);
+                                            return (outcome, false, None);
                                         }
+
+                                        let rects = hud.container_bounds.visible_region_rects();
+                                        let click_through_sync =
+                                            Some((rects, os_cursor, hud.closing));
 
                                         let should_reveal = if !hud.revealed {
                                             hud.revealed = true;
@@ -400,7 +411,7 @@ impl VoiceTypingHudView {
                                         if outcome.needs_render || should_reveal {
                                             cx.notify();
                                         }
-                                        (outcome, should_reveal)
+                                        (outcome, should_reveal, click_through_sync)
                                     })
                                     .unwrap_or((
                                         HudTickOutcome {
@@ -409,7 +420,13 @@ impl VoiceTypingHudView {
                                             next_delay: ACTIVE_TICK_DELAY,
                                         },
                                         false,
+                                        None,
                                     ));
+                                if let Some((rects, os_cursor, closing)) = click_through_sync {
+                                    crate::voice_typing_os::sync_hud_click_through(
+                                        &rects, os_cursor, closing,
+                                    );
+                                }
                                 if should_reveal {
                                     crate::voice_typing_os::reveal_hud_window_no_activate();
                                 }
@@ -425,6 +442,7 @@ impl VoiceTypingHudView {
                         compute_history_ts_buckets(&history, Local::now().timestamp());
                     Self {
                         root,
+                        hwnd,
                         mode,
                         bottom_is_pasted: initial_bottom_pasted,
                         bottom_pill_w: None,
@@ -775,12 +793,21 @@ impl VoiceTypingHudView {
         }
     }
 
-    pub fn reposition_to_active_monitor(&self) {
+    pub fn reposition_to_active_monitor(&self, cx: &mut Context<Self>) {
         if let Some(work_area) = crate::voice_typing_os::active_monitor_work_area() {
             let (x, y) = hud_origin_for_work_area(work_area);
-            crate::voice_typing_os::reposition_hud_window_no_activate(
-                x, y, HUD_WIN_W, HUD_WIN_H,
-            );
+            let expected_hwnd = self.hwnd;
+            cx.foreground_executor()
+                .spawn(async move {
+                    crate::voice_typing_os::reposition_hud_window_no_activate(
+                        expected_hwnd,
+                        x,
+                        y,
+                        HUD_WIN_W,
+                        HUD_WIN_H,
+                    );
+                })
+                .detach();
         }
     }
 
@@ -826,12 +853,14 @@ impl VoiceTypingHudView {
         self.last_history_ts_buckets =
             compute_history_ts_buckets(&self.history, Local::now().timestamp());
         self.closing = false;
+        crate::voice_typing_os::set_hud_closing(false);
         self.reset_mode_timer_and_hover();
         cx.notify();
     }
 
     pub fn start_closing(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
+        crate::voice_typing_os::set_hud_closing(true);
         cx.notify();
     }
 
@@ -1405,6 +1434,7 @@ mod tests {
         let now = Instant::now();
         VoiceTypingHudView {
             root: WeakEntity::new_invalid(),
+            hwnd: None,
             mode,
             bottom_is_pasted: initial_bottom_pasted,
             bottom_pill_w: None,
@@ -2239,19 +2269,51 @@ mod tests {
 
     #[test]
     fn reposition_to_active_monitor_moves_hud_to_active_monitor_work_area() {
-        let hud = make_test_hud(VoiceTypingHudMode::Listening);
         let work_area = (1920.0_f32, 0.0_f32, 1706.0_f32, 920.0_f32);
-        crate::voice_typing_os::set_test_active_monitor_work_area(Some(work_area));
-        let _ = crate::voice_typing_os::take_test_reposition();
-
-        hud.reposition_to_active_monitor();
-
-        let repositioned = crate::voice_typing_os::take_test_reposition();
-        crate::voice_typing_os::set_test_active_monitor_work_area(None);
-
         let (expected_x, expected_y) = hud_origin_for_work_area(work_area);
+        let repositioned = Rc::new(Cell::new(None));
+        let repositioned_out = Rc::clone(&repositioned);
+
+        gpui_platform::headless().run(move |cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(make_bounds(
+                            0.0, 0.0, HUD_WIN_W, HUD_WIN_H,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| make_test_hud(VoiceTypingHudMode::Listening)),
+                )
+                .expect("headless window");
+
+            crate::voice_typing_os::set_test_active_monitor_work_area(Some(work_area));
+            let _ = crate::voice_typing_os::take_test_reposition();
+
+            win.update(cx, |hud, _, cx| {
+                hud.reposition_to_active_monitor(cx);
+                // Must be deferred onto foreground_executor, not called synchronously inside update.
+                assert_eq!(crate::voice_typing_os::take_test_reposition(), None);
+            })
+            .unwrap();
+
+            cx.foreground_executor()
+                .spawn(async move {
+                    repositioned_out.set(crate::voice_typing_os::take_test_reposition());
+                    crate::voice_typing_os::set_test_active_monitor_work_area(None);
+                })
+                .detach();
+
+            let _ = win.update(cx, |_, window, _| window.remove_window());
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
         assert_eq!(
-            repositioned,
+            repositioned.get(),
             Some((expected_x, expected_y, HUD_WIN_W, HUD_WIN_H))
         );
     }

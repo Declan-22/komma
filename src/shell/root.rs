@@ -3577,11 +3577,12 @@ impl RootView {
         if let Some(handle) = self.voice_typing_hud_window {
             let ok = handle
                 .update(cx, |hud, _, cx| {
-                    hud.reposition_to_active_monitor();
+                    hud.reposition_to_active_monitor(cx);
                     hud.set_mode(mode.clone(), Some(history.clone()), cx);
                 })
                 .is_ok();
             if ok {
+                voice_typing_os::reveal_hud_window_no_activate();
                 return;
             }
             self.voice_typing_hud_window = None;
