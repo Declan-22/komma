@@ -6,13 +6,16 @@
 //!   -> `bg_hover`/`border_color` fade), `text_primary` hover overlay on Save, and a scrollable
 //!   (`max_h(220)`) list of `bg_elevated` minimal waveform voice clips below.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, deferred, div, prelude::*, px,
-    rgba, svg,
+    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, canvas, deferred, div,
+    prelude::*, px, rgba, svg,
 };
 
 use super::ClickableControl;
@@ -21,7 +24,7 @@ use super::note_editor::{
 };
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use crate::diarize::SpeakerSampleFile;
 use crate::icons::{
     ICON_NOTE, ICON_PLAY, ICON_PLUS, ICON_RECORD_DESKTOP, ICON_RECORD_MIC, ICON_RENAME,
@@ -1276,8 +1279,37 @@ fn format_brief_updated_ago(now_ts: i64, updated_at: i64) -> String {
     }
 }
 
-fn format_speaker_note_date(ts: i64) -> (String, String) {
-    let today = Local::now().date_naive();
+const SPEAKER_DETAIL_ROW_GAP_REM: f32 = 2.0;
+const SPEAKER_DETAIL_GROUP_EXTRA_TOP_REM: f32 = 14.0;
+const SPEAKER_DETAIL_HEADER_HEIGHT_REM: f32 = 19.0;
+const SPEAKER_DETAIL_ROW_HEIGHT_REM: f32 = 40.0;
+const SPEAKER_DETAIL_OVERSCAN_REM: f32 = 450.0;
+
+/// Zero-allocation ASCII case-insensitive check equivalent to:
+/// `haystack.to_ascii_lowercase().contains(&format!("@{}", speaker_name.to_ascii_lowercase()))`.
+pub(crate) fn contains_mention_ascii_case_insensitive(haystack: &str, speaker_name: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let name = speaker_name.as_bytes();
+    let total_len = 1 + name.len();
+    if hay.len() < total_len {
+        return false;
+    }
+    let mut search_from = 0;
+    let max_start = hay.len() - total_len;
+    while search_from <= max_start {
+        let Some(rel) = hay[search_from..=max_start].iter().position(|&b| b == b'@') else {
+            return false;
+        };
+        let at_idx = search_from + rel;
+        if hay[at_idx + 1..at_idx + total_len].eq_ignore_ascii_case(name) {
+            return true;
+        }
+        search_from = at_idx + 1;
+    }
+    false
+}
+
+fn format_speaker_note_date_for_today(ts: i64, today: NaiveDate) -> (String, String) {
     let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
         return ("Earlier".to_string(), String::new());
     };
@@ -1302,6 +1334,254 @@ fn format_speaker_note_date(ts: i64) -> (String, String) {
         dt.format("%b %-d").to_string()
     };
     (bucket, right_label)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedSpeakerNoteDisplay {
+    pub created_at: i64,
+    pub date_bucket: String,
+    pub time_str: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeakerDetailRowKind {
+    BucketHeader {
+        label: String,
+        is_first_group: bool,
+    },
+    Meeting {
+        meeting_idx: usize,
+        meeting_id: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeakerDetailRow {
+    pub kind: SpeakerDetailRowKind,
+    pub top_rem: f32,
+    pub height_rem: f32,
+}
+
+pub struct SpeakerDetailDisplayCache {
+    cached_today: Option<NaiveDate>,
+    cached_speaker_id: Option<i64>,
+    cached_speaker_name: String,
+    last_meetings_rev: u64,
+    last_speaker_meetings_rev: u64,
+    last_total_meeting_count: usize,
+    entries: HashMap<i64, CachedSpeakerNoteDisplay>,
+    pub rows: Vec<SpeakerDetailRow>,
+    pub total_list_h: f32,
+    pub list_top_rem: Rc<Cell<f32>>,
+    #[cfg(test)]
+    pub layout_rebuilds: usize,
+    #[cfg(test)]
+    pub entry_recomputes: usize,
+}
+
+impl Default for SpeakerDetailDisplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeakerDetailDisplayCache {
+    pub fn new() -> Self {
+        Self {
+            cached_today: None,
+            cached_speaker_id: None,
+            cached_speaker_name: String::new(),
+            last_meetings_rev: u64::MAX,
+            last_speaker_meetings_rev: u64::MAX,
+            last_total_meeting_count: 0,
+            entries: HashMap::new(),
+            rows: Vec::new(),
+            total_list_h: 0.0,
+            list_top_rem: Rc::new(Cell::new(0.0)),
+            #[cfg(test)]
+            layout_rebuilds: 0,
+            #[cfg(test)]
+            entry_recomputes: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_fresh(
+        &mut self,
+        speaker_id: i64,
+        speaker_name: &str,
+        meetings: &[MeetingRecord],
+        spoken_ids: Option<&HashSet<i64>>,
+        meetings_rev: u64,
+        speaker_meetings_rev: u64,
+        today: NaiveDate,
+    ) {
+        let day_changed = self.cached_today != Some(today);
+        if day_changed {
+            self.entries.clear();
+            self.cached_today = Some(today);
+        }
+
+        let speaker_changed = self.cached_speaker_id != Some(speaker_id);
+        if !day_changed
+            && !speaker_changed
+            && self.cached_speaker_name == speaker_name
+            && self.last_meetings_rev == meetings_rev
+            && self.last_speaker_meetings_rev == speaker_meetings_rev
+            && self.last_total_meeting_count == meetings.len()
+        {
+            return;
+        }
+
+        if speaker_changed {
+            self.list_top_rem.set(0.0);
+        }
+
+        // Filter meetings involving this speaker without lowercase allocations.
+        let mut matched: Vec<(usize, &MeetingRecord)> = meetings
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                spoken_ids.is_some_and(|set| set.contains(&m.id))
+                    || m.restricted_speaker_ids.contains(&speaker_id)
+                    || contains_mention_ascii_case_insensitive(&m.raw_notes, speaker_name)
+                    || contains_mention_ascii_case_insensitive(&m.enhanced_notes, speaker_name)
+            })
+            .collect();
+
+        // Sort newest-first once per cache miss.
+        matched.sort_by(|a, b| b.1.created_at.cmp(&a.1.created_at));
+
+        // Format date bucket + time string once per meeting using a single `today` value.
+        for &(_, m) in &matched {
+            let needs_update = match self.entries.get(&m.id) {
+                None => true,
+                Some(existing) => existing.created_at != m.created_at,
+            };
+            if needs_update {
+                let (date_bucket, time_str) =
+                    format_speaker_note_date_for_today(m.created_at, today);
+                self.entries.insert(
+                    m.id,
+                    CachedSpeakerNoteDisplay {
+                        created_at: m.created_at,
+                        date_bucket,
+                        time_str,
+                    },
+                );
+                #[cfg(test)]
+                {
+                    self.entry_recomputes += 1;
+                }
+            }
+        }
+
+        // Prune stale deleted meeting IDs if the cache map grows disproportionately large.
+        if self.entries.len() > meetings.len().saturating_mul(2) + 64 {
+            let live_ids: HashSet<i64> = meetings.iter().map(|m| m.id).collect();
+            self.entries.retain(|id, _| live_ids.contains(id));
+        }
+
+        // Flatten grouped bucket headers + fixed-height note rows into cumulative rem offsets.
+        self.rows.clear();
+        let mut cum_y_rem = 0.0_f32;
+        let mut last_bucket: Option<&str> = None;
+        let mut group_count = 0usize;
+
+        for (meeting_idx, m) in matched {
+            let entry = &self.entries[&m.id];
+            if last_bucket != Some(entry.date_bucket.as_str()) {
+                let is_first_group = group_count == 0;
+                let header_h = if is_first_group {
+                    SPEAKER_DETAIL_HEADER_HEIGHT_REM
+                } else {
+                    SPEAKER_DETAIL_HEADER_HEIGHT_REM + SPEAKER_DETAIL_GROUP_EXTRA_TOP_REM
+                };
+                self.rows.push(SpeakerDetailRow {
+                    kind: SpeakerDetailRowKind::BucketHeader {
+                        label: entry.date_bucket.clone(),
+                        is_first_group,
+                    },
+                    top_rem: cum_y_rem,
+                    height_rem: header_h,
+                });
+                cum_y_rem += header_h + SPEAKER_DETAIL_ROW_GAP_REM;
+                last_bucket = Some(entry.date_bucket.as_str());
+                group_count += 1;
+            }
+
+            self.rows.push(SpeakerDetailRow {
+                kind: SpeakerDetailRowKind::Meeting {
+                    meeting_idx,
+                    meeting_id: m.id,
+                },
+                top_rem: cum_y_rem,
+                height_rem: SPEAKER_DETAIL_ROW_HEIGHT_REM,
+            });
+            cum_y_rem += SPEAKER_DETAIL_ROW_HEIGHT_REM + SPEAKER_DETAIL_ROW_GAP_REM;
+        }
+
+        self.total_list_h = (cum_y_rem - SPEAKER_DETAIL_ROW_GAP_REM).max(0.0);
+        self.cached_speaker_id = Some(speaker_id);
+        self.cached_speaker_name.clear();
+        self.cached_speaker_name.push_str(speaker_name);
+        self.last_meetings_rev = meetings_rev;
+        self.last_speaker_meetings_rev = speaker_meetings_rev;
+        self.last_total_meeting_count = meetings.len();
+        #[cfg(test)]
+        {
+            self.layout_rebuilds += 1;
+        }
+    }
+
+    pub fn entry(&self, meeting_id: i64) -> Option<&CachedSpeakerNoteDisplay> {
+        self.entries.get(&meeting_id)
+    }
+}
+
+/// Computes `(vis_range, top_spacer_rem, bottom_spacer_rem)` for a virtualized speaker detail list.
+pub fn visible_speaker_detail_range(
+    rows: &[SpeakerDetailRow],
+    total_list_h: f32,
+    scroll_y_rem: f32,
+    list_top_rem: f32,
+    vp_h_rem: f32,
+    overscan_rem: f32,
+) -> (Range<usize>, f32, f32) {
+    if rows.is_empty() {
+        return (0..0, 0.0, 0.0);
+    }
+    let list_scroll_y = (scroll_y_rem - list_top_rem).max(0.0);
+    let min_vis_y = (list_scroll_y - overscan_rem).max(0.0);
+    let max_vis_y = list_scroll_y + vp_h_rem + overscan_rem;
+
+    let vis_start = rows
+        .partition_point(|r| r.top_rem + r.height_rem < min_vis_y)
+        .min(rows.len());
+    let vis_end = rows
+        .partition_point(|r| r.top_rem <= max_vis_y)
+        .max(vis_start)
+        .min(rows.len());
+
+    let top_spacer_rem = if vis_start == 0 {
+        0.0
+    } else if vis_start < rows.len() {
+        (rows[vis_start].top_rem - SPEAKER_DETAIL_ROW_GAP_REM).max(0.0)
+    } else {
+        total_list_h
+    };
+    let bottom_spacer_rem = if vis_end < rows.len() {
+        let rendered_end_y = if vis_end > 0 {
+            rows[vis_end - 1].top_rem + rows[vis_end - 1].height_rem
+        } else {
+            0.0
+        };
+        (total_list_h - rendered_end_y - SPEAKER_DETAIL_ROW_GAP_REM).max(0.0)
+    } else {
+        0.0
+    };
+
+    (vis_start..vis_end, top_spacer_rem, bottom_spacer_rem)
 }
 
 fn parse_brief_bullets(raw: &str) -> Vec<String> {
@@ -1340,7 +1620,12 @@ pub fn render_speaker_detail_page(
     root: WeakEntity<RootView>,
     scroll_handle: &ScrollHandle,
     sp: &SpeakerProfileRecord,
-    meetings: &[&MeetingRecord],
+    meetings: &[MeetingRecord],
+    spoken_ids: Option<&HashSet<i64>>,
+    meetings_rev: u64,
+    speaker_meetings_rev: u64,
+    cache: &mut SpeakerDetailDisplayCache,
+    scale: f32,
     cached_brief: Option<(&str, i64)>,
     is_generating: bool,
     brief_anim_secs: f32,
@@ -1354,6 +1639,16 @@ pub fn render_speaker_detail_page(
 ) -> AnyElement {
     let t_copy = *t;
     let sp_id = sp.id;
+    let today = Local::now().date_naive();
+    cache.ensure_fresh(
+        sp_id,
+        &sp.name,
+        meetings,
+        spoken_ids,
+        meetings_rev,
+        speaker_meetings_rev,
+        today,
+    );
     let acc = t.speaker_accent(sp.color_idx);
     let initial = sp
         .name
@@ -1397,124 +1692,165 @@ pub fn render_speaker_detail_page(
         1.0 - inv * inv * inv
     };
 
-    // Group meetings by date bucket (preserving newest-first order)
-    let mut grouped: Vec<(String, Vec<&MeetingRecord>)> = Vec::new();
-    let mut sorted_meetings: Vec<&MeetingRecord> = meetings.to_vec();
-    sorted_meetings.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    for m in sorted_meetings {
-        let (bucket, _) = format_speaker_note_date(m.created_at);
-        if let Some(last) = grouped.last_mut().filter(|(b, _)| b == &bucket) {
-            last.1.push(m);
-        } else {
-            grouped.push((bucket, vec![m]));
-        }
-    }
+    let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale).max(700.0);
+    let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
+    let list_top_rem = cache.list_top_rem.get();
+    let (vis_range, top_spacer_rem, bottom_spacer_rem) = visible_speaker_detail_range(
+        &cache.rows,
+        cache.total_list_h,
+        scroll_y_rem,
+        list_top_rem,
+        vp_h_rem,
+        SPEAKER_DETAIL_OVERSCAN_REM,
+    );
 
-    let mut notes_section = div().mx(rem(-8.)).flex().flex_col().gap(rem(2.));
-    if grouped.is_empty() {
-        notes_section = notes_section.child(
-            div()
-                .px(rem(8.))
-                .py(rem(12.))
-                .font_family(FONT_UI)
-                .text_size(rem(13.))
-                .text_color(rgba(t.text_muted))
-                .child(format!(
-                    "No notes with {} yet. Notes where they speak or are mentioned with @{} will appear here.",
-                    sp.name, sp.name
-                )),
-        );
-    } else {
-        for (g_idx, (bucket_label, bucket_items)) in grouped.into_iter().enumerate() {
-            notes_section = notes_section.child(
+    let list_top_cell = cache.list_top_rem.clone();
+    let scroll_for_measure = scroll_handle.clone();
+
+    let notes_section = div()
+        .relative()
+        .mx(rem(-8.))
+        .flex()
+        .flex_col()
+        .gap(rem(SPEAKER_DETAIL_ROW_GAP_REM))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let s = (window.rem_size().as_f32() / 16.0).max(0.5);
+                    let scroll_origin_y = scroll_for_measure.bounds().origin.y.as_f32();
+                    let scroll_offset_y = scroll_for_measure.offset().y.as_f32();
+                    let top_rem =
+                        ((bounds.origin.y.as_f32() - scroll_origin_y - scroll_offset_y) / s)
+                            .max(0.0);
+                    list_top_cell.set(top_rem);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(1.))
+            .h(px(1.)),
+        )
+        .when(cache.rows.is_empty(), |el| {
+            el.child(
                 div()
-                    .w_full()
                     .px(rem(8.))
-                    .when(g_idx > 0, |el| el.pt(rem(14.)))
-                    .pb(rem(3.))
+                    .py(rem(12.))
                     .font_family(FONT_UI)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(rem(12.))
-                    .text_color(rgba(t_copy.text_muted))
-                    .child(bucket_label),
-            );
-            for m in bucket_items {
-                let mid = m.id;
+                    .text_size(rem(13.))
+                    .text_color(rgba(t.text_muted))
+                    .child(format!(
+                        "No notes with {} yet. Notes where they speak or are mentioned with @{} will appear here.",
+                        sp.name, sp.name
+                    )),
+            )
+        })
+        .when(top_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(top_spacer_rem)).flex_shrink_0())
+        })
+        .children(cache.rows[vis_range].iter().map(|row| match &row.kind {
+            SpeakerDetailRowKind::BucketHeader {
+                label,
+                is_first_group,
+            } => div()
+                .w_full()
+                .px(rem(8.))
+                .when(!*is_first_group, |el| {
+                    el.pt(rem(SPEAKER_DETAIL_GROUP_EXTRA_TOP_REM))
+                })
+                .pb(rem(3.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(rem(12.))
+                .text_color(rgba(t_copy.text_muted))
+                .child(label.clone())
+                .into_any_element(),
+            SpeakerDetailRowKind::Meeting {
+                meeting_idx,
+                meeting_id,
+            } => {
+                let m = &meetings[*meeting_idx];
+                let mid = *meeting_id;
                 let root_rc = root.clone();
-                let (_, time_str) = format_speaker_note_date(m.created_at);
+                let time_str = cache
+                    .entry(mid)
+                    .map(|e| e.time_str.clone())
+                    .unwrap_or_default();
                 let title = if m.title.trim().is_empty() {
                     "Untitled note".to_string()
                 } else {
                     m.title.clone()
                 };
-                notes_section = notes_section.child(
-                    div()
-                        .id(format!("sp-detail-note-{mid}"))
-                        .w_full()
-                        .px(rem(8.))
-                        .py(rem(5.))
-                        .rounded(rem(12.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(rem(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                        .on_clickable(move |_, _, cx| {
-                            let _ = root_rc.update(cx, |r, cx| {
-                                r.open_or_focus(TabTarget::Meeting(mid), cx);
-                            });
-                        })
-                        .child(
-                            div()
-                                .w(rem(30.))
-                                .h(rem(30.))
-                                .rounded(rem(8.))
-                                .bg(rgba(t_copy.bg_sunken))
-                                .border_1()
-                                .border_color(rgba(t_copy.border_subtle))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    svg()
-                                        .data(ICON_NOTE)
-                                        .w(rem(16.))
-                                        .h(rem(16.))
-                                        .text_color(rgba(t_copy.text_secondary)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .font_family(FONT_UI)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(rem(13.5))
-                                .line_height(rem(18.))
-                                .text_color(rgba(t_copy.text_primary))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .h(rem(26.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .font_family(FONT_UI)
-                                .text_size(rem(12.))
-                                .text_color(rgba(t_copy.text_muted))
-                                .child(time_str),
-                        ),
-                );
+                div()
+                    .id(format!("sp-detail-note-{mid}"))
+                    .w_full()
+                    .px(rem(8.))
+                    .py(rem(5.))
+                    .rounded(rem(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .on_clickable(move |_, _, cx| {
+                        let _ = root_rc.update(cx, |r, cx| {
+                            r.open_or_focus(TabTarget::Meeting(mid), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(rem(30.))
+                            .h(rem(30.))
+                            .rounded(rem(8.))
+                            .bg(rgba(t_copy.bg_sunken))
+                            .border_1()
+                            .border_color(rgba(t_copy.border_subtle))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .data(ICON_NOTE)
+                                    .w(rem(16.))
+                                    .h(rem(16.))
+                                    .text_color(rgba(t_copy.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(FONT_UI)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(rem(13.5))
+                            .line_height(rem(18.))
+                            .text_color(rgba(t_copy.text_primary))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(rem(26.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .font_family(FONT_UI)
+                            .text_size(rem(12.))
+                            .text_color(rgba(t_copy.text_muted))
+                            .child(time_str),
+                    )
+                    .into_any_element()
             }
-        }
-    }
+        }))
+        .when(bottom_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(bottom_spacer_rem)).flex_shrink_0())
+        });
 
     let mut brief_body = div().w_full().flex().flex_col().gap(rem(6.));
     if is_generating && !brief_steps.is_empty() {
@@ -1598,7 +1934,7 @@ pub fn render_speaker_detail_page(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| {
-                if meetings.is_empty() {
+                if cache.rows.is_empty() {
                     format!("No transcripts or mentions for {} yet.", sp.name)
                 } else {
                     format!(
@@ -1952,4 +2288,388 @@ pub fn render_speaker_detail_page(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meeting(
+        id: i64,
+        created_at: i64,
+        raw_notes: &str,
+        enhanced_notes: &str,
+        restricted_speaker_ids: Vec<i64>,
+    ) -> MeetingRecord {
+        MeetingRecord {
+            id,
+            space_id: 1,
+            folder_id: None,
+            title: format!("Meeting {id}"),
+            created_at,
+            participants: String::new(),
+            participant_count: 1,
+            raw_notes: raw_notes.to_string(),
+            enhanced_notes: enhanced_notes.to_string(),
+            template_id: String::new(),
+            restricted_speaker_ids,
+            expected_speakers: None,
+            speaker_names: Vec::new(),
+            first_transcript_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn ascii_case_insensitive_mention_matches_to_ascii_lowercase() {
+        let names = [
+            "Alice",
+            "alice",
+            "ALICE",
+            "Alice Smith",
+            "José",
+            "Åsa",
+            "O'Brien",
+            "",
+            "a",
+            "@bob",
+        ];
+        let haystacks = [
+            "",
+            "@",
+            "@@alice",
+            "Talked with @Alice about roadmap.",
+            "Follow up with @ALICE SMITH tomorrow",
+            "Mentioned @alice in passing",
+            "Email alice@example.com without leading at",
+            "Check @josé and @José and @JOSÉ",
+            "Check @Åsa and @åsa",
+            "Double @@ALICE and trailing @",
+            "Short @al",
+            "Multiple @other @aLiCe @third",
+            "Nested @@bob mention",
+            "Edge @o'brien!",
+        ];
+
+        for name in names {
+            let needle = format!("@{}", name.to_ascii_lowercase());
+            for hay in haystacks {
+                let expected = hay.to_ascii_lowercase().contains(&needle);
+                let actual = contains_mention_ascii_case_insensitive(hay, name);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for name={name:?}, haystack={hay:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn speaker_detail_cache_warm_hits_and_invalidation() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let today_ts = Local
+            .with_ymd_and_hms(2026, 6, 15, 10, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let yesterday_ts = Local
+            .with_ymd_and_hms(2026, 6, 14, 15, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        let mut meetings = vec![
+            sample_meeting(1, yesterday_ts, "Discussed with @Alice", "", vec![]),
+            sample_meeting(2, today_ts, "Unrelated note", "", vec![]),
+            sample_meeting(3, today_ts - 300, "", "Summary mentions @ALICE", vec![]),
+            sample_meeting(4, today_ts - 600, "Restricted", "", vec![10]),
+        ];
+        let mut spoken_ids: HashSet<i64> = HashSet::new();
+        let mut cache = SpeakerDetailDisplayCache::new();
+
+        // Cold build for speaker 10 ("Alice"): matches 1, 3, 4 (sorted newest-first: 3, 4, 1).
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 1, 1, today);
+        assert_eq!(cache.layout_rebuilds, 1);
+        assert_eq!(cache.entry_recomputes, 3);
+        // 2 bucket headers ("Today", "Yesterday") + 3 meetings = 5 rows.
+        assert_eq!(cache.rows.len(), 5);
+        assert_eq!(cache.entry(3).unwrap().date_bucket, "Today");
+        assert_eq!(cache.entry(1).unwrap().date_bucket, "Yesterday");
+        let meeting_ids: Vec<i64> = cache
+            .rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                SpeakerDetailRowKind::Meeting { meeting_id, .. } => Some(meeting_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meeting_ids, vec![3, 4, 1]);
+
+        // Consecutive warm frames with unchanged keys: zero recomputes and zero layout rebuilds.
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 1, 1, today);
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 1, 1, today);
+        assert_eq!(cache.layout_rebuilds, 1);
+        assert_eq!(cache.entry_recomputes, 3);
+
+        // Invalidation on `meetings_rev`: adding a mention to meeting 2 rebuilds and computes only meeting 2.
+        meetings[1].raw_notes = "Now mentions @alice".to_string();
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 2, 1, today);
+        assert_eq!(cache.layout_rebuilds, 2);
+        assert_eq!(cache.entry_recomputes, 4);
+        assert_eq!(cache.rows.len(), 6);
+
+        // Invalidation on `speaker_meetings_rev`: adding spoken meeting ID triggers rebuild.
+        meetings.push(sample_meeting(5, today_ts + 60, "Spoken only", "", vec![]));
+        spoken_ids.insert(5);
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 2, 2, today);
+        assert_eq!(cache.layout_rebuilds, 3);
+        assert_eq!(cache.entry_recomputes, 5);
+
+        // Invalidation on speaker rename (`speaker_name` changed): rebuilds list.
+        cache.list_top_rem.set(240.0);
+        cache.ensure_fresh(10, "Alicia", &meetings, Some(&spoken_ids), 2, 2, today);
+        assert_eq!(cache.layout_rebuilds, 4);
+        // Same speaker_id keeps list_top_rem intact.
+        assert_eq!(cache.list_top_rem.get(), 240.0);
+        // Only spoken (5) and restricted (4) match "Alicia".
+        let renamed_ids: Vec<i64> = cache
+            .rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                SpeakerDetailRowKind::Meeting { meeting_id, .. } => Some(meeting_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(renamed_ids, vec![5, 4]);
+
+        // Switching to a different speaker resets `list_top_rem` to 0.0.
+        cache.ensure_fresh(20, "Bob", &meetings, None, 2, 2, today);
+        assert_eq!(cache.layout_rebuilds, 5);
+        assert_eq!(cache.list_top_rem.get(), 0.0);
+        assert!(cache.rows.is_empty());
+
+        // Switch back to speaker 10 ("Alice") and test midnight rollover invalidation.
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 2, 2, today);
+        assert_eq!(cache.layout_rebuilds, 6);
+        let before_rollover_recomputes = cache.entry_recomputes;
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+        cache.ensure_fresh(10, "Alice", &meetings, Some(&spoken_ids), 2, 2, tomorrow);
+        assert_eq!(cache.layout_rebuilds, 7);
+        assert_eq!(cache.entry_recomputes, before_rollover_recomputes + 5);
+        assert_eq!(cache.entry(3).unwrap().date_bucket, "Yesterday");
+    }
+
+    #[test]
+    fn speaker_detail_virtualization_spacers_and_full_traversal() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let base_ts = Local
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        // Empty list returns empty range and zero spacers.
+        let (empty_range, empty_top, empty_bottom) =
+            visible_speaker_detail_range(&[], 0.0, 0.0, 0.0, 700.0, SPEAKER_DETAIL_OVERSCAN_REM);
+        assert_eq!(empty_range, 0..0);
+        assert_eq!(empty_top, 0.0);
+        assert_eq!(empty_bottom, 0.0);
+
+        // 1,000 meetings with 200 matching notes spanning multiple weeks.
+        let meetings: Vec<MeetingRecord> = (0..1000)
+            .map(|i| {
+                let day_offset = (i / 5) as i64 * 86_400;
+                let raw = if i % 5 == 0 {
+                    "Action item for @Alice"
+                } else {
+                    "General discussion"
+                };
+                sample_meeting(i as i64 + 1, base_ts - day_offset, raw, "", vec![])
+            })
+            .collect();
+
+        let mut cache = SpeakerDetailDisplayCache::new();
+        cache.ensure_fresh(1, "Alice", &meetings, None, 1, 1, today);
+        assert!(cache.rows.len() > 200);
+
+        let list_top_rem = 260.0;
+        let vp_h_rem = 700.0;
+
+        // Top of page: starts at 0 with zero top spacer and positive bottom spacer.
+        let (top_range, top_sp, bot_sp) = visible_speaker_detail_range(
+            &cache.rows,
+            cache.total_list_h,
+            0.0,
+            list_top_rem,
+            vp_h_rem,
+            SPEAKER_DETAIL_OVERSCAN_REM,
+        );
+        assert_eq!(top_range.start, 0);
+        assert!(top_range.len() < 60);
+        assert_eq!(top_sp, 0.0);
+        assert!(bot_sp > 0.0);
+
+        // Mid-list scroll: exact spacer + rendered span invariant.
+        let mid_scroll = cache.total_list_h * 0.5 + list_top_rem;
+        let (mid_range, mid_top, mid_bot) = visible_speaker_detail_range(
+            &cache.rows,
+            cache.total_list_h,
+            mid_scroll,
+            list_top_rem,
+            vp_h_rem,
+            SPEAKER_DETAIL_OVERSCAN_REM,
+        );
+        assert!(mid_range.start > 0);
+        assert!(mid_range.end < cache.rows.len());
+        assert!(mid_top > 0.0);
+        assert!(mid_bot > 0.0);
+
+        let first_top = cache.rows[mid_range.start].top_rem;
+        let last_row = &cache.rows[mid_range.end - 1];
+        let rendered_span = (last_row.top_rem + last_row.height_rem) - first_top;
+        let reconstructed = mid_top
+            + SPEAKER_DETAIL_ROW_GAP_REM
+            + rendered_span
+            + SPEAKER_DETAIL_ROW_GAP_REM
+            + mid_bot;
+        assert!(
+            (reconstructed - cache.total_list_h).abs() < 1e-2,
+            "reconstructed={reconstructed}, total={}",
+            cache.total_list_h
+        );
+
+        // Full scroll traversal visits every single row at least once.
+        let mut seen = vec![false; cache.rows.len()];
+        let mut scroll_y = 0.0_f32;
+        while scroll_y <= cache.total_list_h + list_top_rem + vp_h_rem {
+            let (range, _, _) = visible_speaker_detail_range(
+                &cache.rows,
+                cache.total_list_h,
+                scroll_y,
+                list_top_rem,
+                vp_h_rem,
+                SPEAKER_DETAIL_OVERSCAN_REM,
+            );
+            for idx in range {
+                seen[idx] = true;
+            }
+            scroll_y += vp_h_rem * 0.5;
+        }
+        assert!(
+            seen.iter().all(|&v| v),
+            "every row must be rendered during full scroll traversal"
+        );
+
+        // Bottom of list reaches the last row with zero bottom spacer.
+        let (end_range, end_top, end_bot) = visible_speaker_detail_range(
+            &cache.rows,
+            cache.total_list_h,
+            cache.total_list_h + list_top_rem,
+            list_top_rem,
+            vp_h_rem,
+            SPEAKER_DETAIL_OVERSCAN_REM,
+        );
+        assert_eq!(end_range.end, cache.rows.len());
+        assert!(end_top > 0.0);
+        assert_eq!(end_bot, 0.0);
+
+        // Out-of-bounds scroll never panics.
+        let (past_range, past_top, past_bot) = visible_speaker_detail_range(
+            &cache.rows,
+            cache.total_list_h,
+            cache.total_list_h + 10_000.0,
+            0.0,
+            vp_h_rem,
+            SPEAKER_DETAIL_OVERSCAN_REM,
+        );
+        assert_eq!(past_range.start, cache.rows.len());
+        assert_eq!(past_range.end, cache.rows.len());
+        assert_eq!(past_top, cache.total_list_h);
+        assert_eq!(past_bot, 0.0);
+    }
+
+    #[test]
+    fn speaker_detail_warm_frame_benchmark_1000_meetings() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let base_ts = Local
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        let body_filler = "Notes from quarterly planning session covering milestones, roadmap priorities, and follow-ups. ".repeat(45);
+        let meetings: Vec<MeetingRecord> = (0..1000)
+            .map(|i| {
+                let day_offset = (i / 5) as i64 * 86_400;
+                let raw = if i % 5 == 0 {
+                    format!("{body_filler} Action item for @Alice.")
+                } else {
+                    body_filler.clone()
+                };
+                sample_meeting(
+                    i as i64 + 1,
+                    base_ts - day_offset,
+                    &raw,
+                    &body_filler,
+                    vec![],
+                )
+            })
+            .collect();
+
+        // Measure uncached baseline (scan + to_ascii_lowercase + sort + double date format).
+        let baseline_iters = 20u32;
+        let t0 = Instant::now();
+        let mut baseline_count = 0usize;
+        for _ in 0..baseline_iters {
+            let needle = format!("@{}", "Alice".to_ascii_lowercase());
+            let mut involved: Vec<&MeetingRecord> = meetings
+                .iter()
+                .filter(|m| {
+                    m.restricted_speaker_ids.contains(&1)
+                        || m.raw_notes.to_ascii_lowercase().contains(&needle)
+                        || m.enhanced_notes.to_ascii_lowercase().contains(&needle)
+                })
+                .collect();
+            involved.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            for m in &involved {
+                let _ = format_speaker_note_date_for_today(m.created_at, Local::now().date_naive());
+                let _ = format_speaker_note_date_for_today(m.created_at, Local::now().date_naive());
+            }
+            baseline_count += involved.len();
+        }
+        let baseline_mean_ms = t0.elapsed().as_secs_f64() * 1000.0 / baseline_iters as f64;
+
+        // Cold build once.
+        let mut cache = SpeakerDetailDisplayCache::new();
+        cache.ensure_fresh(1, "Alice", &meetings, None, 1, 1, today);
+        assert_eq!(cache.layout_rebuilds, 1);
+
+        // Measure warm frames (ensure_fresh + visible_speaker_detail_range).
+        let warm_iters = 1000u32;
+        let t1 = Instant::now();
+        let mut warm_visible_total = 0usize;
+        for step in 0..warm_iters {
+            cache.ensure_fresh(1, "Alice", &meetings, None, 1, 1, today);
+            let scroll_y = (step as f32 * 13.0) % (cache.total_list_h + 1.0);
+            let (vis, _, _) = visible_speaker_detail_range(
+                &cache.rows,
+                cache.total_list_h,
+                scroll_y,
+                260.0,
+                700.0,
+                SPEAKER_DETAIL_OVERSCAN_REM,
+            );
+            warm_visible_total += vis.len();
+        }
+        let warm_mean_ms = t1.elapsed().as_secs_f64() * 1000.0 / warm_iters as f64;
+
+        assert_eq!(cache.layout_rebuilds, 1);
+        assert!(baseline_count > 0 && warm_visible_total > 0);
+        println!(
+            "speaker_detail 1000-meeting bench: uncached_mean={baseline_mean_ms:.3}ms, warm_cached_mean={warm_mean_ms:.4}ms"
+        );
+        assert!(
+            warm_mean_ms < 0.05,
+            "expected warm-frame mean < 0.05 ms, got {warm_mean_ms:.4} ms"
+        );
+    }
 }
