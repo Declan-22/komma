@@ -475,6 +475,12 @@ impl VoiceTypingHudView {
 
                 cx.new(|cx| {
                     let anim_wakeup = Arc::new(HudAnimWakeup::new());
+                    if hwnd.is_some() {
+                        let wakeup_for_os = Arc::clone(&anim_wakeup);
+                        crate::voice_typing_os::register_hud_anim_wakeup(Arc::new(move || {
+                            wakeup_for_os.wake();
+                        }));
+                    }
                     let anim_wakeup_task = Arc::clone(&anim_wakeup);
                     let _anim_task =
                         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
@@ -1543,6 +1549,14 @@ impl Render for VoiceTypingHudView {
             .pb(px(10.))
             .child(content)
             .child(hit_test_sync_canvas(self.container_bounds.clone()))
+    }
+}
+
+impl Drop for VoiceTypingHudView {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.hwnd {
+            crate::voice_typing_os::clear_hud_window_if_matching(hwnd);
+        }
     }
 }
 

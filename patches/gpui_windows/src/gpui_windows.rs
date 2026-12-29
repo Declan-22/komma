@@ -38,11 +38,12 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+pub use events::WM_GPUI_TRANSPARENT_POINTER_ENTER;
 pub use platform::WindowsPlatform;
 pub use transparent_hit_test::{
-    TransparentHitTestRect, register_transparent_hit_test_window,
-    request_transparent_window_reveal_no_activate, unregister_transparent_hit_test_window,
-    update_transparent_hit_test_rects,
+    TransparentHitTestRect, TransparentPointerEnterHandler, register_transparent_hit_test_window,
+    request_transparent_window_reveal_no_activate, set_transparent_pointer_enter_handler,
+    unregister_transparent_hit_test_window, update_transparent_hit_test_rects,
 };
 
 pub(crate) use windows::Win32::Foundation::HWND;

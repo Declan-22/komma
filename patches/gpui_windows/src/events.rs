@@ -33,6 +33,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
 pub(crate) const WM_GPUI_REVEAL_NO_ACTIVATE: u32 = WM_USER + 9;
+pub const WM_GPUI_TRANSPARENT_POINTER_ENTER: u32 = WM_USER + 10;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 pub(crate) const REVEAL_FALLBACK_TIMER_ID: usize = 2;
@@ -207,9 +208,10 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(handle, lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             WM_GPUI_REVEAL_NO_ACTIVATE => self.handle_reveal_no_activate_msg(handle),
+            WM_GPUI_TRANSPARENT_POINTER_ENTER => self.handle_transparent_pointer_enter_msg(handle),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
@@ -1226,16 +1228,23 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
-        let had_cursor = self.state.current_cursor.get().is_some();
-
-        self.state.current_cursor.set(if lparam.0 == 0 {
+    fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let prev_cursor = self.state.current_cursor.get();
+        let next_cursor = if lparam.0 == 0 {
             None
         } else {
             Some(HCURSOR(lparam.0 as _))
-        });
+        };
 
-        if had_cursor != self.state.current_cursor.get().is_some() {
+        self.state.current_cursor.set(next_cursor);
+
+        let visibility_toggled = prev_cursor.is_some() != next_cursor.is_some();
+        let transparent_hover_changed = prev_cursor.map(|c| c.0) != next_cursor.map(|c| c.0)
+            && self.state.hovered.get()
+            && self.state.cursor_visible.load(Ordering::Relaxed)
+            && transparent_hit_test::is_registered(handle);
+
+        if visibility_toggled || transparent_hover_changed {
             unsafe { SetCursor(self.state.current_cursor.get()) };
         }
 
@@ -1337,6 +1346,13 @@ impl WindowsWindowInner {
     fn handle_reveal_no_activate_msg(&self, handle: HWND) -> Option<isize> {
         if transparent_hit_test::is_registered(handle) {
             let _ = unsafe { ShowWindow(handle, SW_SHOWNOACTIVATE) };
+        }
+        Some(0)
+    }
+
+    fn handle_transparent_pointer_enter_msg(&self, handle: HWND) -> Option<isize> {
+        if transparent_hit_test::is_registered(handle) {
+            transparent_hit_test::on_transparent_pointer_enter(handle);
         }
         Some(0)
     }
