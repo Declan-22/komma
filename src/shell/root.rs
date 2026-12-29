@@ -70,7 +70,7 @@ use super::sidebar::{
 };
 use super::smooth_scroll::{SmoothScrollController, SmoothScrollId, smooth_scroll_wrapper};
 use super::speakers_page::{
-    SpeakerEnrollUi, render_speaker_detail_page, render_speakers_page,
+    SpeakerDetailDisplayCache, SpeakerEnrollUi, render_speaker_detail_page, render_speakers_page,
 };
 use super::text_field::TextFieldState;
 use super::transcript_card::{
@@ -759,6 +759,7 @@ pub struct RootView {
     transcript_row_heights: Rc<RefCell<TranscriptRowHeights>>,
     meetings_rev: u64,
     collection_display_cache: RefCell<CollectionDisplayCache>,
+    speaker_detail_display_cache: RefCell<SpeakerDetailDisplayCache>,
     sticky_ts_last_idx: Cell<Option<usize>>,
     sticky_ts_display_y: Cell<f32>,
     sticky_ts_target_y: Cell<f32>,
@@ -900,6 +901,7 @@ pub struct RootView {
     speaker_brief_bullet_times: Vec<Instant>,
     speaker_briefs_cache: HashMap<i64, (String, i64)>,
     speaker_meetings_cache: HashMap<i64, HashSet<i64>>,
+    speaker_meetings_rev: u64,
     enhance_start_gen: u64,
     enhance_start_pending: bool,
     hovered_enhanced_bullet: Option<usize>,
@@ -1234,6 +1236,7 @@ impl RootView {
             transcript_row_heights: Rc::new(RefCell::new(TranscriptRowHeights::new())),
             meetings_rev: 0,
             collection_display_cache: RefCell::new(CollectionDisplayCache::new()),
+            speaker_detail_display_cache: RefCell::new(SpeakerDetailDisplayCache::new()),
             sticky_ts_last_idx: Cell::new(None),
             sticky_ts_display_y: Cell::new(11.0),
             sticky_ts_target_y: Cell::new(11.0),
@@ -1300,6 +1303,7 @@ impl RootView {
             speaker_brief_bullet_times: Vec::new(),
             speaker_briefs_cache: HashMap::new(),
             speaker_meetings_cache: HashMap::new(),
+            speaker_meetings_rev: 0,
             enhance_start_gen: 0,
             enhance_start_pending: false,
             hovered_enhanced_bullet: None,
@@ -4446,6 +4450,7 @@ impl RootView {
                 } else if let TabTarget::Speaker(sp_id) = page {
                     let mids = self.store.speaker_meeting_ids(sp_id);
                     self.speaker_meetings_cache.insert(sp_id, mids);
+                    self.speaker_meetings_rev = self.speaker_meetings_rev.wrapping_add(1);
                     if !self.speaker_briefs_cache.contains_key(&sp_id) {
                         if let Some(brief) = self.store.get_speaker_brief(sp_id) {
                             self.speaker_briefs_cache.insert(sp_id, brief);
@@ -10058,6 +10063,7 @@ impl RootView {
         }
         self.speaker_briefs_cache.remove(&speaker_id);
         self.speaker_meetings_cache.remove(&speaker_id);
+        self.speaker_meetings_rev = self.speaker_meetings_rev.wrapping_add(1);
         if self.active_page == Some(TabTarget::Speaker(speaker_id)) {
             self.active_page = Some(TabTarget::Speakers);
         }
@@ -15374,19 +15380,6 @@ impl Render for RootView {
             Some(TabTarget::Speaker(sp_id)) => {
                 if let Some(sp) = self.speakers.iter().find(|s| s.id == sp_id) {
                     let spoken_ids = self.speaker_meetings_cache.get(&sp_id);
-                    let mention_needle = format!("@{}", sp.name.to_ascii_lowercase());
-                    let involved: Vec<&MeetingRecord> = self
-                        .meetings
-                        .iter()
-                        .filter(|m| {
-                            spoken_ids.is_some_and(|set| set.contains(&m.id))
-                                || m.restricted_speaker_ids.contains(&sp_id)
-                                || m.raw_notes.to_ascii_lowercase().contains(&mention_needle)
-                                || m.enhanced_notes
-                                    .to_ascii_lowercase()
-                                    .contains(&mention_needle)
-                        })
-                        .collect();
                     let is_gen = self
                         .speaker_brief_session
                         .as_ref()
@@ -15411,7 +15404,12 @@ impl Render for RootView {
                         root.clone(),
                         &self.page_scroll,
                         sp,
-                        &involved,
+                        &self.meetings,
+                        spoken_ids,
+                        self.meetings_rev,
+                        self.speaker_meetings_rev,
+                        &mut self.speaker_detail_display_cache.borrow_mut(),
+                        ui_scale,
                         cached,
                         is_gen,
                         self.speaker_brief_started_at.elapsed().as_secs_f32(),
