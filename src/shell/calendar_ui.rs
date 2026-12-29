@@ -13,7 +13,9 @@ use gpui::{
 
 use super::ClickableControl;
 use super::root::RootView;
-use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
+use super::smooth_scroll::{
+    SmoothScrollId, smooth_scroll_wrapper, stop_propagation_while_scrollable,
+};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::events::{EventSchedule, EventSource, HomeEventItem, format_12h};
 use crate::persist::TabTarget;
@@ -1015,7 +1017,9 @@ pub fn render_home_coming_up(
                         .when(needs_scroll, |el| {
                             el.track_scroll(events_scroll)
                                 .overflow_y_scroll()
-                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_scroll_wheel(stop_propagation_while_scrollable(
+                                    events_scroll.clone(),
+                                ))
                         })
                         .child({
                             let mut list = if needs_scroll {

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
-    Div, InteractiveElement, Pixels, ScrollDelta, ScrollHandle, ScrollWheelEvent, Styled,
-    WeakEntity, div, point, px,
+    App, Div, InteractiveElement, Pixels, ScrollDelta, ScrollHandle, ScrollWheelEvent, Styled,
+    WeakEntity, Window, div, point, px,
 };
 
 use super::RootView;
@@ -98,6 +98,17 @@ struct SmoothScrollTrack {
     last_applied_y: f32,
 }
 
+/// Result of feeding a discrete wheel impulse into [`SmoothScrollController::enqueue_lines`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmoothScrollEnqueueResult {
+    /// True if the target scroll container consumed the wheel impulse (starting a new track
+    /// or accumulating onto an active track). False when the container has no overflow or is
+    /// already at the boundary in the scroll direction.
+    pub consumed: bool,
+    /// True if the caller should schedule the single frame loop via `Window::on_next_frame`.
+    pub schedule_frame: bool,
+}
+
 /// Result of advancing all active smooth scroll tracks by one display frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SmoothScrollStepResult {
@@ -136,15 +147,15 @@ impl SmoothScrollController {
     }
 
     /// Feeds a discrete vertical pixel delta (converted from `ScrollDelta::Lines`) into the
-    /// controller. Returns `true` if the caller should schedule the single frame loop via
-    /// `Window::on_next_frame`.
+    /// controller. Distinguishes whether the delta was consumed by the target container from
+    /// whether the caller must schedule the single frame loop via `Window::on_next_frame`.
     pub fn enqueue_lines(
         &mut self,
         id: SmoothScrollId,
         handle: ScrollHandle,
         delta_y: f32,
         now: Instant,
-    ) -> bool {
+    ) -> SmoothScrollEnqueueResult {
         self.enqueue_target(id, ScrollTarget::Handle(handle), delta_y, now)
     }
 
@@ -177,7 +188,8 @@ impl SmoothScrollController {
         if max_y <= 0.5 {
             return SmoothScrollStepResult::default();
         }
-        let (cur_x, cur_y) = target.offset_xy();
+        let (cur_x, raw_cur_y) = target.offset_xy();
+        let cur_y = raw_cur_y.clamp(-max_y, 0.0);
         let new_y = (cur_y + delta_y).clamp(-max_y, 0.0);
         if (new_y - cur_y).abs() <= 0.001 {
             return SmoothScrollStepResult::default();
@@ -196,16 +208,17 @@ impl SmoothScrollController {
         target: ScrollTarget,
         delta_y: f32,
         now: Instant,
-    ) -> bool {
+    ) -> SmoothScrollEnqueueResult {
         if delta_y.abs() < 0.001 {
-            return false;
+            return SmoothScrollEnqueueResult::default();
         }
         let max_y = target.max_offset_y();
         if max_y <= 0.5 {
             self.tracks.remove(&id);
-            return false;
+            return SmoothScrollEnqueueResult::default();
         }
-        let (_, cur_y) = target.offset_xy();
+        let (_, raw_cur_y) = target.offset_xy();
+        let cur_y = raw_cur_y.clamp(-max_y, 0.0);
 
         let base_y = match self.tracks.get(&id) {
             Some(existing)
@@ -226,7 +239,7 @@ impl SmoothScrollController {
         let new_target_y = (base_y + delta_y).clamp(-max_y, 0.0);
         if (new_target_y - cur_y).abs() <= SNAP_EPSILON_PX {
             self.tracks.remove(&id);
-            return false;
+            return SmoothScrollEnqueueResult::default();
         }
 
         self.tracks.insert(
@@ -238,12 +251,17 @@ impl SmoothScrollController {
             },
         );
 
-        if !self.frame_scheduled {
+        let schedule_frame = if !self.frame_scheduled {
             self.frame_scheduled = true;
             self.last_frame = Some(now);
             true
         } else {
             false
+        };
+
+        SmoothScrollEnqueueResult {
+            consumed: true,
+            schedule_frame,
         }
     }
 
@@ -359,6 +377,64 @@ impl SmoothScrollController {
             max_offset_y,
         }));
         self.enqueue_target(id, ScrollTarget::Mock(state), delta_y, Instant::now())
+            .schedule_frame
+    }
+}
+
+/// Returns `true` when a vertical scroll container with current `offset_y` (in `[-max_offset_y, 0.0]`)
+/// and `max_offset_y` can still scroll in the direction of `delta_y`, meaning wheel event
+/// propagation to parent scroll containers should be stopped.
+///
+/// Returns `false` when the container has no overflow (`max_offset_y <= 0.5`), when `delta_y`
+/// has no vertical component, or when the container is already at its top or bottom boundary
+/// in the scroll direction.
+pub fn should_stop_scroll_propagation(offset_y: f32, max_offset_y: f32, delta_y: f32) -> bool {
+    if max_offset_y <= SNAP_EPSILON_PX || delta_y.abs() < 0.001 {
+        return false;
+    }
+    if delta_y < 0.0 {
+        // Scrolling down moves offset_y toward -max_offset_y.
+        offset_y > -max_offset_y + SNAP_EPSILON_PX
+    } else {
+        // Scrolling up moves offset_y toward 0.0.
+        offset_y < -SNAP_EPSILON_PX
+    }
+}
+
+/// Evaluates whether a `ScrollHandle` on an `overflow_y_scroll()` container consumed the current
+/// wheel event's vertical delta and clamps any transiently unclamped GPUI offset back into
+/// `[-max_offset_y, 0.0]`.
+///
+/// GPUI's native `overflow_y_scroll()` listener runs before element `on_scroll_wheel` listeners
+/// in the bubble phase and adds `delta_y` to `handle.offset().y` without clamping until the next
+/// paint pass. Subtracting `delta_y` recovers the pre-event offset so a trackpad gesture that
+/// reaches a boundary during the current event is still consumed by the inner container without
+/// simultaneously scrolling its parent, while subsequent events at the boundary chain cleanly.
+fn evaluate_boundary_scroll_guard(handle: &ScrollHandle, delta_y: f32) -> bool {
+    let off = handle.offset();
+    let max_y = handle.max_offset().y.as_f32().max(0.0);
+    let cur_y = off.y.as_f32();
+    let prior_y = cur_y - delta_y;
+    let stop = should_stop_scroll_propagation(prior_y, max_y, delta_y);
+    let clamped_y = cur_y.clamp(-max_y, 0.0);
+    if (clamped_y - cur_y).abs() > 0.001 {
+        handle.set_offset(point(off.x, px(clamped_y)));
+    }
+    stop
+}
+
+/// Returns an `on_scroll_wheel` listener for nested inline `overflow_y_scroll()` containers
+/// that stops event propagation only when the container can still scroll in the wheel
+/// direction, allowing wheel and trackpad gestures to chain cleanly to parent scroll containers
+/// at top/bottom boundaries or when the container has no overflow.
+pub fn stop_propagation_while_scrollable(
+    handle: ScrollHandle,
+) -> impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static {
+    move |ev: &ScrollWheelEvent, window: &mut Window, cx: &mut App| {
+        let delta_y = ev.delta.pixel_delta(window.line_height()).y.as_f32();
+        if evaluate_boundary_scroll_guard(&handle, delta_y) {
+            cx.stop_propagation();
+        }
     }
 }
 
@@ -380,10 +456,14 @@ pub fn smooth_scroll_wrapper(
         .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx| match ev.delta {
             ScrollDelta::Lines(_) => {
                 let delta_y = ev.delta.pixel_delta(window.line_height()).y.as_f32();
-                let _ = root.update(cx, |r, cx| {
-                    r.handle_smooth_scroll_lines(id, handle.clone(), delta_y, window, cx);
-                });
-                cx.stop_propagation();
+                let consumed = root
+                    .update(cx, |r, cx| {
+                        r.handle_smooth_scroll_lines(id, handle.clone(), delta_y, window, cx)
+                    })
+                    .unwrap_or(false);
+                if consumed {
+                    cx.stop_propagation();
+                }
             }
             ScrollDelta::Pixels(_) => {
                 let _ = root.update(cx, |r, _| {
@@ -417,7 +497,9 @@ mod tests {
             let step_dur = Duration::from_secs_f64(1.0 / hz as f64);
 
             // Standard discrete mouse wheel tick: 3 lines * 20px = -60px downward.
-            assert!(ctrl.enqueue_target(SmoothScrollId::Meeting, target, -60.0, t0));
+            let res = ctrl.enqueue_target(SmoothScrollId::Meeting, target, -60.0, t0);
+            assert!(res.consumed);
+            assert!(res.schedule_frame);
             assert!(ctrl.is_frame_scheduled());
 
             let mut now = t0 + step_dur;
@@ -456,20 +538,26 @@ mod tests {
         let (target, state) = mock_target(0.0, 2000.0);
         let t0 = Instant::now();
 
-        assert!(ctrl.enqueue_target(SmoothScrollId::Page, target.clone(), -60.0, t0));
-        // Second and third rapid ticks must reuse the single scheduled frame loop.
-        assert!(!ctrl.enqueue_target(
+        let first = ctrl.enqueue_target(SmoothScrollId::Page, target.clone(), -60.0, t0);
+        assert!(first.consumed);
+        assert!(first.schedule_frame);
+        // Second and third rapid ticks must reuse the single scheduled frame loop while still reporting consumed.
+        let second = ctrl.enqueue_target(
             SmoothScrollId::Page,
             target.clone(),
             -60.0,
-            t0 + Duration::from_millis(8)
-        ));
-        assert!(!ctrl.enqueue_target(
+            t0 + Duration::from_millis(8),
+        );
+        assert!(second.consumed);
+        assert!(!second.schedule_frame);
+        let third = ctrl.enqueue_target(
             SmoothScrollId::Page,
             target,
             -60.0,
-            t0 + Duration::from_millis(16)
-        ));
+            t0 + Duration::from_millis(16),
+        );
+        assert!(third.consumed);
+        assert!(!third.schedule_frame);
 
         let mut now = t0;
         for _ in 0..40 {
@@ -490,14 +578,18 @@ mod tests {
         let (target, state) = mock_target(-200.0, 2000.0);
         let t0 = Instant::now();
 
-        assert!(ctrl.enqueue_target(SmoothScrollId::Sidebar, target.clone(), -120.0, t0));
+        let down = ctrl.enqueue_target(SmoothScrollId::Sidebar, target.clone(), -120.0, t0);
+        assert!(down.consumed);
+        assert!(down.schedule_frame);
         let t1 = t0 + Duration::from_millis(16);
         ctrl.step(t1);
         let mid_y = state.borrow().offset_y;
         assert!(mid_y < -200.0 && mid_y > -320.0);
 
         // Reverse direction upward by +60px: target must be mid_y + 60, not -320 + 60.
-        assert!(!ctrl.enqueue_target(SmoothScrollId::Sidebar, target, 60.0, t1));
+        let up = ctrl.enqueue_target(SmoothScrollId::Sidebar, target, 60.0, t1);
+        assert!(up.consumed);
+        assert!(!up.schedule_frame);
 
         let mut now = t1;
         for _ in 0..40 {
@@ -521,12 +613,16 @@ mod tests {
         let (target, state) = mock_target(0.0, 100.0);
         let t0 = Instant::now();
 
-        // Already at top (0.0); scrolling upward should not schedule a frame.
-        assert!(!ctrl.enqueue_target(SmoothScrollId::Transcript, target.clone(), 60.0, t0));
+        // Already at top (0.0); scrolling upward should neither consume nor schedule a frame.
+        let top_noop = ctrl.enqueue_target(SmoothScrollId::Transcript, target.clone(), 60.0, t0);
+        assert!(!top_noop.consumed);
+        assert!(!top_noop.schedule_frame);
         assert!(!ctrl.is_frame_scheduled());
 
         // Scrolling down past max_offset (100.0) clamps to -100.0.
-        assert!(ctrl.enqueue_target(SmoothScrollId::Transcript, target, -300.0, t0));
+        let down = ctrl.enqueue_target(SmoothScrollId::Transcript, target.clone(), -300.0, t0);
+        assert!(down.consumed);
+        assert!(down.schedule_frame);
         let mut now = t0;
         for _ in 0..40 {
             now += Duration::from_millis(16);
@@ -536,6 +632,12 @@ mod tests {
         }
         assert!((state.borrow().offset_y - (-100.0)).abs() < 0.01);
         assert!(!ctrl.is_frame_scheduled());
+
+        // Already at bottom (-100.0); scrolling downward should neither consume nor schedule a frame.
+        let bottom_noop = ctrl.enqueue_target(SmoothScrollId::Transcript, target, -60.0, now);
+        assert!(!bottom_noop.consumed);
+        assert!(!bottom_noop.schedule_frame);
+        assert!(!ctrl.is_frame_scheduled());
     }
 
     #[test]
@@ -544,7 +646,9 @@ mod tests {
         let (target, state) = mock_target(0.0, 2000.0);
         let t0 = Instant::now();
 
-        assert!(ctrl.enqueue_target(SmoothScrollId::Meeting, target, -200.0, t0));
+        let enqueued = ctrl.enqueue_target(SmoothScrollId::Meeting, target, -200.0, t0);
+        assert!(enqueued.consumed);
+        assert!(enqueued.schedule_frame);
         // Simulate a 500ms stall; dt must be clamped to 50ms.
         let res = ctrl.step(t0 + Duration::from_millis(500));
         assert!(res.keep_animating);
@@ -563,7 +667,9 @@ mod tests {
         let (target, state) = mock_target(0.0, 2000.0);
         let t0 = Instant::now();
 
-        assert!(ctrl.enqueue_target(SmoothScrollId::SpeakerMergeList, target, -150.0, t0));
+        let enqueued = ctrl.enqueue_target(SmoothScrollId::SpeakerMergeList, target, -150.0, t0);
+        assert!(enqueued.consumed);
+        assert!(enqueued.schedule_frame);
         let t1 = t0 + Duration::from_millis(16);
         ctrl.step(t1);
         assert!(ctrl.is_animating(SmoothScrollId::SpeakerMergeList));
@@ -632,9 +738,10 @@ mod tests {
 
         for (idx, &id) in ALL_IDS.iter().enumerate() {
             let (target, state) = mock_target(0.0, 1000.0);
-            let scheduled = ctrl.enqueue_target(id, target, -60.0, t0);
+            let enqueued = ctrl.enqueue_target(id, target, -60.0, t0);
+            assert!(enqueued.consumed, "every track with overflow should consume");
             assert_eq!(
-                scheduled,
+                enqueued.schedule_frame,
                 idx == 0,
                 "only the first enqueued track should schedule the frame loop"
             );
@@ -701,5 +808,133 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn enqueue_target_reports_consumed_false_without_overflow_or_at_boundaries() {
+        let mut ctrl = SmoothScrollController::new();
+        let t0 = Instant::now();
+
+        // No overflow (max_offset_y <= 0.5): never consumed.
+        let (no_overflow, _) = mock_target(0.0, 0.5);
+        assert_eq!(
+            ctrl.enqueue_target(
+                SmoothScrollId::SettingsDictList,
+                no_overflow.clone(),
+                -60.0,
+                t0
+            ),
+            SmoothScrollEnqueueResult {
+                consumed: false,
+                schedule_frame: false,
+            }
+        );
+        assert_eq!(
+            ctrl.enqueue_target(SmoothScrollId::SettingsDictList, no_overflow, 60.0, t0),
+            SmoothScrollEnqueueResult {
+                consumed: false,
+                schedule_frame: false,
+            }
+        );
+
+        // At top boundary: upward scroll not consumed, downward scroll consumed.
+        let (at_top, _) = mock_target(0.0, 200.0);
+        assert_eq!(
+            ctrl.enqueue_target(SmoothScrollId::HomeEventsList, at_top.clone(), 60.0, t0),
+            SmoothScrollEnqueueResult {
+                consumed: false,
+                schedule_frame: false,
+            }
+        );
+        assert_eq!(
+            ctrl.enqueue_target(SmoothScrollId::HomeEventsList, at_top, -60.0, t0),
+            SmoothScrollEnqueueResult {
+                consumed: true,
+                schedule_frame: true,
+            }
+        );
+
+        // At bottom boundary: downward scroll not consumed, upward scroll consumed (without double scheduling).
+        let (at_bottom, _) = mock_target(-200.0, 200.0);
+        assert_eq!(
+            ctrl.enqueue_target(
+                SmoothScrollId::SettingsDictList,
+                at_bottom.clone(),
+                -60.0,
+                t0
+            ),
+            SmoothScrollEnqueueResult {
+                consumed: false,
+                schedule_frame: false,
+            }
+        );
+        assert_eq!(
+            ctrl.enqueue_target(SmoothScrollId::SettingsDictList, at_bottom, 60.0, t0),
+            SmoothScrollEnqueueResult {
+                consumed: true,
+                schedule_frame: false,
+            }
+        );
+    }
+
+    #[test]
+    fn immediate_lines_reports_not_consumed_without_overflow_or_at_top_boundary() {
+        let mut ctrl = SmoothScrollController::new();
+
+        let (no_overflow, _) = mock_target(0.0, 0.5);
+        assert!(
+            !ctrl
+                .apply_target_immediate(SmoothScrollId::SettingsDictList, no_overflow, -60.0)
+                .any_changed
+        );
+
+        let (at_top, _) = mock_target(0.0, 200.0);
+        assert!(
+            !ctrl
+                .apply_target_immediate(SmoothScrollId::HomeEventsList, at_top.clone(), 60.0)
+                .any_changed
+        );
+        assert!(
+            ctrl.apply_target_immediate(SmoothScrollId::HomeEventsList, at_top, -60.0)
+                .any_changed
+        );
+    }
+
+    #[test]
+    fn boundary_aware_helper_stops_propagation_only_when_scrollable() {
+        // No overflow (max_offset_y <= 0.5): always allow propagation.
+        assert!(!should_stop_scroll_propagation(0.0, 0.0, -24.0));
+        assert!(!should_stop_scroll_propagation(0.0, 0.5, -24.0));
+        assert!(!should_stop_scroll_propagation(0.0, 0.5, 24.0));
+
+        // Zero vertical delta: always allow propagation.
+        assert!(!should_stop_scroll_propagation(-50.0, 200.0, 0.0));
+
+        // At top (offset_y == 0.0): allow upward chaining, stop downward propagation.
+        assert!(!should_stop_scroll_propagation(0.0, 200.0, 24.0));
+        assert!(should_stop_scroll_propagation(0.0, 200.0, -24.0));
+
+        // Mid-list (offset_y == -80.0): stop propagation in both directions, including micro-deltas.
+        assert!(should_stop_scroll_propagation(-80.0, 200.0, -0.25));
+        assert!(should_stop_scroll_propagation(-80.0, 200.0, 0.25));
+
+        // Approaching bottom with room left (offset_y == -195.0): stop downward propagation so
+        // inner list consumes the final pixels without simultaneously scrolling its parent.
+        assert!(should_stop_scroll_propagation(-195.0, 200.0, -15.0));
+
+        // At bottom (offset_y == -200.0): allow downward chaining, stop upward propagation.
+        assert!(!should_stop_scroll_propagation(-200.0, 200.0, -24.0));
+        assert!(should_stop_scroll_propagation(-200.0, 200.0, 24.0));
+    }
+
+    #[test]
+    fn boundary_scroll_guard_clamps_unclamped_handle_offset_when_chaining() {
+        let handle = ScrollHandle::new();
+        // Default ScrollHandle has max_offset == 0.0 (no overflow). Simulate GPUI's native
+        // overflow_y_scroll listener adding delta_y = -18.0 before our guard runs.
+        handle.set_offset(point(px(0.0), px(-18.0)));
+        assert!(!evaluate_boundary_scroll_guard(&handle, -18.0));
+        // Unclamped offset is restored to 0.0 so chained events leave no stale drift.
+        assert!(handle.offset().y.as_f32().abs() < 0.001);
     }
 }

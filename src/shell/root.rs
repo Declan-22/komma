@@ -10748,7 +10748,7 @@ impl RootView {
         delta_y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.reduced_motion_enabled() {
             let step = self.smooth_scroll.apply_lines_immediate(id, handle, delta_y);
             if step.meeting_changed {
@@ -10757,14 +10757,15 @@ impl RootView {
             if step.any_changed {
                 cx.notify();
             }
-            return;
+            return step.any_changed;
         }
-        if self
+        let enqueued = self
             .smooth_scroll
-            .enqueue_lines(id, handle, delta_y, Instant::now())
-        {
+            .enqueue_lines(id, handle, delta_y, Instant::now());
+        if enqueued.schedule_frame {
             self.schedule_smooth_scroll_frame(window, cx);
         }
+        enqueued.consumed
     }
 
     fn schedule_smooth_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
