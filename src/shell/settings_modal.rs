@@ -37,6 +37,7 @@ pub enum SettingsTab {
     Dictionary,
     VoiceTyping,
     Calendar,
+    Billing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +295,11 @@ pub fn render_settings_modal(
     dict_hint: &TextFieldState,
     dict_aliases: &TextFieldState,
     dict_focus: DictField,
+    license_snap: &crate::license::LicenseSnapshot,
+    license_field: &TextFieldState,
+    license_focused: bool,
+    license_busy: bool,
+    license_error: Option<&str>,
     caret_visible: bool,
     focused_control: Option<SettingsModalControl>,
     progress: f32,
@@ -467,11 +473,28 @@ pub fn render_settings_modal(
     } else {
         None
     };
+    let billing_panel: Option<AnyElement> = if active_tab == SettingsTab::Billing {
+        Some(super::license_ui::render_billing_settings_panel(
+            t,
+            root.clone(),
+            license_snap,
+            license_field,
+            license_focused,
+            caret_visible,
+            license_busy,
+            license_error,
+            fades,
+            window,
+        ))
+    } else {
+        None
+    };
     let active_content_scrollable = match active_tab {
         SettingsTab::Appearance => appearance_scroll.max_offset().y.as_f32() > 1.0,
         SettingsTab::Dictionary => dict_panel_scroll.max_offset().y.as_f32() > 1.0,
         SettingsTab::VoiceTyping => voice_typing_scroll.max_offset().y.as_f32() > 1.0,
         SettingsTab::Calendar => calendar_scroll.max_offset().y.as_f32() > 1.0,
+        SettingsTab::Billing => false,
     };
     let root_card_cancel = root.clone();
 
@@ -531,10 +554,12 @@ pub fn render_settings_modal(
                         let is_dict = active_tab == SettingsTab::Dictionary;
                         let is_vt = active_tab == SettingsTab::VoiceTyping;
                         let is_cal = active_tab == SettingsTab::Calendar;
+                        let is_bill = active_tab == SettingsTab::Billing;
                         let app_hov = fades.get("settings-nav-app").copied().unwrap_or(0.0);
                         let dict_hov = fades.get("settings-nav-dict").copied().unwrap_or(0.0);
                         let vt_hov = fades.get("settings-nav-vt").copied().unwrap_or(0.0);
                         let cal_hov = fades.get("settings-nav-cal").copied().unwrap_or(0.0);
+                        let bill_hov = fades.get("settings-nav-bill").copied().unwrap_or(0.0);
                         let root_app_h = root.clone();
                         let root_app_c = root.clone();
                         let root_dict_h = root.clone();
@@ -543,6 +568,8 @@ pub fn render_settings_modal(
                         let root_vt_c = root.clone();
                         let root_cal_h = root.clone();
                         let root_cal_c = root.clone();
+                        let root_bill_h = root.clone();
+                        let root_bill_c = root.clone();
                         div()
                             .when(stacked_nav, |el| {
                                 el.w_full()
@@ -770,6 +797,57 @@ pub fn render_settings_modal(
                                             .child("Calendar"),
                                     ),
                             )
+                            .child(
+                                div()
+                                    .id("settings-nav-billing")
+                                    .h(rem(26.))
+                                    .px(rem(6.))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(with_alpha(
+                                        t.bg_active,
+                                        if is_bill { 1.0 } else { bill_hov },
+                                    )))
+                                    .when(
+                                        focused_control
+                                            == Some(SettingsModalControl::NavBilling),
+                                        |el| el.border_1().border_color(rgba(t.accent)),
+                                    )
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(rem(7.))
+                                    .cursor_pointer()
+                                    .on_hover(move |hovered, _, cx| {
+                                        let _ = root_bill_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "settings-nav-bill",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .on_clickable(move |_, _, cx| {
+                                        let _ = root_bill_c.update(cx, |r, cx| {
+                                            r.set_settings_tab(SettingsTab::Billing, cx);
+                                        });
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(super::license_ui::BILLING_TAB_SVG)
+                                            .w(rem(15.))
+                                            .h(rem(15.))
+                                            .flex_shrink_0()
+                                            .text_color(rgba(t.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_size(rem(13.))
+                                            .text_color(rgba(t.text_secondary))
+                                            .child("Billing"),
+                                    ),
+                            )
                     })
                     // Right content area (vertically scrollable when content exceeds modal bounds,
                     // with top & bottom gradient fade overlays whenever a scrollbar is present)
@@ -787,6 +865,8 @@ pub fn render_settings_modal(
                             } else if let Some(panel) = voice_typing_panel {
                                 panel
                             } else if let Some(panel) = calendar_panel {
+                                panel
+                            } else if let Some(panel) = billing_panel {
                                 panel
                             } else {
                         div()

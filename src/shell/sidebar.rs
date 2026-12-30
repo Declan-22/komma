@@ -44,6 +44,7 @@ pub fn render_sidebar(
     open_menu_target: Option<SidebarMenuTarget>,
     spaces: &[SpaceRecord],
     folders: &[FolderRecord],
+    license_snap: &crate::license::LicenseSnapshot,
     fades: &HashMap<String, f32>,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -756,6 +757,10 @@ pub fn render_sidebar(
                         })
                 })),
                 ),
+        )
+        .when_some(
+            super::license_ui::render_sidebar_trial_badge(t, root.clone(), license_snap, fades),
+            |el, badge| el.child(badge),
         )
         .into_any_element()
 }

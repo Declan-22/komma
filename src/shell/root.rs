@@ -928,6 +928,13 @@ pub struct RootView {
     block_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
     last_note_col_width: Cell<f32>,
     meeting_toolbar_widths: RefCell<Option<MeetingToolbarWidthCache>>,
+    license_snapshot: crate::license::LicenseSnapshot,
+    license_key_input: TextFieldState,
+    license_input_focused: bool,
+    license_busy: bool,
+    license_error: Option<String>,
+    license_last_error: Option<String>,
+    license_timer_task: Option<gpui::Task<()>>,
 }
 
 impl RootView {
@@ -1342,10 +1349,25 @@ impl RootView {
             block_row_heights: Rc::new(RefCell::new(HashMap::new())),
             last_note_col_width: Cell::new(610.0),
             meeting_toolbar_widths: RefCell::new(None),
+            license_snapshot: crate::license::snapshot(),
+            license_key_input: TextFieldState::default(),
+            license_input_focused: true,
+            license_busy: false,
+            license_error: None,
+            license_last_error: None,
+            license_timer_task: None,
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
             if diarize_enabled { 1.0 } else { 0.0 },
+        );
+        view.fades.insert(
+            "lic-init-modal".to_string(),
+            if view.license_snapshot.show_initial_prompt {
+                1.0
+            } else {
+                0.0
+            },
         );
         view.sync_active_meeting();
         view.refresh_model_readiness(cx);
@@ -1355,6 +1377,42 @@ impl RootView {
             view.refresh_os_reduced_motion(cx);
         }
         view.sync_tray_recording_state();
+        // Live 1-second license & 7-day trial countdown watcher + anti-tamper high-water ticker
+        view.license_timer_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                crate::license::touch_high_water();
+                let next_snap = crate::license::snapshot();
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let changed = root.license_snapshot.status != next_snap.status
+                            || root.license_snapshot.countdown_short != next_snap.countdown_short
+                            || root.license_snapshot.show_initial_prompt
+                                != next_snap.show_initial_prompt;
+                        let just_expired =
+                            root.license_snapshot.is_unlocked() && !next_snap.is_unlocked();
+                        root.license_snapshot = next_snap;
+                        if just_expired {
+                            if root.recording_session.is_some() {
+                                root.stop_active_recording(cx);
+                            }
+                            root.voice_typing_session = None;
+                            root.settings_modal_open = false;
+                            root.overlays.clear();
+                            root.license_input_focused = true;
+                        }
+                        if changed || just_expired {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
         // Owned async tray command receiver — zero idle wakeups, woken immediately on tray events
         view.tray_command_task = Some(cx.spawn(async move |this, cx| {
             while let Some(cmds) = crate::tray::next_commands().await {
@@ -3112,6 +3170,7 @@ impl RootView {
                 SettingsTab::Dictionary => 4, // DictTermInput
                 SettingsTab::VoiceTyping => 2, // NavVoiceTyping
                 SettingsTab::Calendar => 3, // NavCalendar
+                SettingsTab::Billing => 4,  // NavBilling
             };
             self.push_overlay(OverlayKind::SettingsModal, initial_focus);
             cx.notify();
@@ -3646,6 +3705,9 @@ impl RootView {
         ev: VoiceTypingHotkeyEvent,
         cx: &mut Context<Self>,
     ) {
+        if !crate::license::is_unlocked() {
+            return;
+        }
         if !self.voice_typing_enabled || self.is_recording_voice_typing_shortcut() {
             return;
         }
@@ -4362,10 +4424,22 @@ impl RootView {
                 cx.notify();
             }
             TrayCommand::NewNote => {
+                if !crate::license::is_unlocked() {
+                    crate::tray::show_main_window();
+                    cx.activate(true);
+                    cx.notify();
+                    return;
+                }
                 self.create_and_open_meeting(cx);
                 cx.activate(true);
             }
             TrayCommand::NewNoteAndRecord => {
+                if !crate::license::is_unlocked() {
+                    crate::tray::show_main_window();
+                    cx.activate(true);
+                    cx.notify();
+                    return;
+                }
                 // Headless: create a new note and immediately start recording without showing the window
                 if self.recording_session.is_some() {
                     self.stop_active_recording(cx);
@@ -4378,6 +4452,12 @@ impl RootView {
                 self.stop_active_recording(cx);
             }
             TrayCommand::OpenSettings => {
+                if !crate::license::is_unlocked() {
+                    crate::tray::show_main_window();
+                    cx.activate(true);
+                    cx.notify();
+                    return;
+                }
                 self.settings_modal_open = true;
                 self.menu_open = false;
                 self.active_menu = None;
@@ -9976,7 +10056,179 @@ impl RootView {
         }
     }
 
+    fn set_license_error(&mut self, err: Option<String>, cx: &mut Context<Self>) {
+        let show = err.is_some();
+        if let Some(ref msg) = err {
+            self.license_last_error = Some(msg.clone());
+        }
+        self.license_error = err;
+        self.animate_fade("lic-err-vis", if show { 1.0 } else { 0.0 }, cx);
+    }
+
+    pub fn open_billing_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab = SettingsTab::Billing;
+        self.settings_modal_open = true;
+        self.license_input_focused = true;
+        self.set_license_error(None, cx);
+        self.menu_open = false;
+        self.active_menu = None;
+        self.overlays
+            .push(OverlayKind::SettingsModal, 4, self.focus_target);
+        cx.notify();
+    }
+
+    pub fn dismiss_initial_license_prompt(&mut self, cx: &mut Context<Self>) {
+        crate::license::dismiss_initial_prompt();
+        self.license_snapshot = crate::license::snapshot();
+        self.set_license_error(None, cx);
+        self.license_input_focused = false;
+        self.animate_fade("lic-init-modal", 0.0, cx);
+        cx.notify();
+    }
+
+    pub fn license_input_mouse_down(
+        &mut self,
+        x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.license_input_focused = true;
+        self.license_key_input
+            .handle_mouse_down(window, x, 13.0, clicks, shift);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn license_input_mouse_move(
+        &mut self,
+        x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.license_key_input.dragging {
+            self.license_key_input.handle_mouse_move(window, x, 13.0);
+            cx.notify();
+        }
+    }
+
+    pub fn submit_license_activation(&mut self, cx: &mut Context<Self>) {
+        if self.license_busy {
+            return;
+        }
+        let key = self.license_key_input.as_str().trim().to_string();
+        if key.is_empty() {
+            self.set_license_error(Some("Enter your Komma license key first.".to_string()), cx);
+            cx.notify();
+            return;
+        }
+        self.license_busy = true;
+        self.set_license_error(None, cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::license::activate_license_key(&key) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.license_busy = false;
+                match result {
+                    Ok(snap) => {
+                        root.license_snapshot = snap;
+                        root.license_key_input.clear();
+                        root.set_license_error(None, cx);
+                        root.license_input_focused = false;
+                        root.animate_fade("lic-init-modal", 0.0, cx);
+                    }
+                    Err(err) => {
+                        root.set_license_error(Some(err), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_license_deactivation(&mut self, cx: &mut Context<Self>) {
+        if self.license_busy {
+            return;
+        }
+        self.license_busy = true;
+        self.set_license_error(None, cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::license::deactivate_license_key() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.license_busy = false;
+                match result {
+                    Ok(snap) => {
+                        root.license_snapshot = snap;
+                        root.set_license_error(None, cx);
+                        if !root.license_snapshot.is_unlocked() {
+                            root.settings_modal_open = false;
+                            root.overlays.clear();
+                            root.license_input_focused = true;
+                        }
+                    }
+                    Err(err) => {
+                        root.set_license_error(Some(err), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_license_key_input(
+        &mut self,
+        ev: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        let key_char = ev.keystroke.key_char.as_deref();
+        if key == "enter" {
+            self.submit_license_activation(cx);
+            return true;
+        }
+        let mut to_copy: Option<String> = None;
+        let clip_read = || {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], "")))
+        };
+        let handled = self.license_key_input.handle_key(
+            key,
+            key_char,
+            &mods,
+            128,
+            clip_read,
+            |s| to_copy = Some(s),
+        );
+        if let Some(s) = to_copy {
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+        if handled {
+            if self.license_error.is_some() {
+                self.set_license_error(None, cx);
+            }
+            self.reset_caret_blink();
+            cx.notify();
+        }
+        handled
+    }
+
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if !crate::license::is_unlocked() {
+            return;
+        }
         let Some(mid) = self.active_meeting_id else {
             return;
         };
@@ -11845,6 +12097,15 @@ impl RootView {
                 let cur_idx = top.focus_index % ring.len();
                 let active_ctrl = ring[cur_idx];
 
+                if self.settings_tab == SettingsTab::Billing
+                    && self.license_input_focused
+                    && !self.license_snapshot.is_licensed()
+                {
+                    if self.handle_license_key_input(ev, cx) {
+                        return;
+                    }
+                }
+
                 if self.settings_tab == SettingsTab::Calendar
                     && self.cal_feed_focus != CalFeedField::None
                 {
@@ -11967,8 +12228,22 @@ impl RootView {
                             self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
                             cx.notify();
                         }
+                        "down" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 4);
+                            cx.notify();
+                        }
                         "enter" | "space" => {
                             self.set_settings_tab(SettingsTab::Calendar, cx);
+                        }
+                        _ => {}
+                    },
+                    SettingsModalControl::NavBilling => match key {
+                        "up" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_settings_tab(SettingsTab::Billing, cx);
                         }
                         _ => {}
                     },
@@ -12671,6 +12946,13 @@ impl RootView {
         if ((mods.platform || mods.control) && !mods.alt && key == "q")
             || (mods.alt && key == "f4")
         {
+            return;
+        }
+
+        // Hard lock screen & initial license prompt capture all keyboard input.
+        if !self.license_snapshot.is_unlocked() || self.license_snapshot.show_initial_prompt {
+            self.license_input_focused = true;
+            let _ = self.handle_license_key_input(ev, cx);
             return;
         }
 
@@ -15409,6 +15691,29 @@ impl Render for RootView {
         }
         let t = *theme::active(cx);
         let root = cx.entity().downgrade();
+
+        // Hard license lock screen: when the 7-day trial ends, render ONLY the activation page
+        // with zero sidebar, tabs, editor, menus, or settings mounted in the tree.
+        if !self.license_snapshot.is_unlocked() {
+            return div()
+                .id("komma-locked-root")
+                .size_full()
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(super::license_ui::render_license_lock_screen(
+                    &t,
+                    root,
+                    &self.license_snapshot,
+                    &self.license_key_input,
+                    self.license_input_focused,
+                    self.caret_visible(),
+                    self.license_busy,
+                    self.license_error.as_deref(),
+                    &self.fades,
+                ))
+                .into_any_element();
+        }
+
         let active_target = self.current_target();
 
         // Smooth fade + slide transition for the bottom-middle recording pill
@@ -16443,6 +16748,7 @@ impl Render for RootView {
                                             self.sidebar_item_menu.map(|m| m.target),
                                             &self.spaces,
                                             &self.folders,
+                                            &self.license_snapshot,
                                             &self.fades,
                                             self.toolbar_tooltip_display.as_deref(),
                                             self.toolbar_tooltip_progress,
@@ -16662,6 +16968,15 @@ impl Render for RootView {
                     &self.dict_hint_input,
                     &self.dict_aliases_input,
                     self.dict_focus_field,
+                    &self.license_snapshot,
+                    &self.license_key_input,
+                    self.license_input_focused,
+                    self.license_busy,
+                    self.license_error.as_deref().or_else(|| {
+                        (self.fade("lic-err-vis") > 0.005)
+                            .then_some(self.license_last_error.as_deref())
+                            .flatten()
+                    }),
                     self.create_modal.as_ref().is_none_or(|m| m.closing)
                         && self.speaker_merge_modal.as_ref().is_none_or(|m| m.closing)
                         && self.caret_visible(),
@@ -16908,6 +17223,29 @@ impl Render for RootView {
                     )
                 },
             )
+            .when(
+                self.license_snapshot.show_initial_prompt || self.fade("lic-init-modal") > 0.005,
+                |el| {
+                    let init_op = self.fade("lic-init-modal");
+                    el.child(super::license_ui::render_initial_license_prompt(
+                        &t,
+                        root.clone(),
+                        &self.license_snapshot,
+                        &self.license_key_input,
+                        self.license_input_focused,
+                        self.caret_visible(),
+                        self.license_busy,
+                        self.license_error.as_deref().or_else(|| {
+                            (self.fade("lic-err-vis") > 0.005)
+                                .then_some(self.license_last_error.as_deref())
+                                .flatten()
+                        }),
+                        init_op,
+                        &self.fades,
+                    ))
+                },
+            )
+            .into_any_element()
     }
 }
 

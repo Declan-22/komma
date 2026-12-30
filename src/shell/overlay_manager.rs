@@ -280,6 +280,7 @@ pub enum SettingsModalControl {
     NavDictionary,
     NavVoiceTyping,
     NavCalendar,
+    NavBilling,
     // Appearance tab controls
     ThemeLight,
     ThemeDark,
@@ -318,6 +319,7 @@ pub fn settings_modal_focus_ring(
         SettingsModalControl::NavDictionary,
         SettingsModalControl::NavVoiceTyping,
         SettingsModalControl::NavCalendar,
+        SettingsModalControl::NavBilling,
     ];
     match tab {
         SettingsTab::Appearance => {
@@ -359,7 +361,7 @@ pub fn settings_modal_focus_ring(
                 ring.push(SettingsModalControl::VoiceTypingRepAddButton);
             }
         },
-        SettingsTab::Calendar => {}
+        SettingsTab::Calendar | SettingsTab::Billing => {}
     }
     ring
 }

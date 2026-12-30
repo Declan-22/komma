@@ -4,6 +4,7 @@ pub mod chrome;
 pub mod context_menu;
 pub mod dropdown;
 pub mod event_popover;
+pub mod license_ui;
 pub mod math_render;
 pub mod menu;
 pub mod modals;

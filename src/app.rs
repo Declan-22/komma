@@ -9,6 +9,7 @@ use crate::shell::actions::*;
 use crate::theme::{self, ThemeMode};
 
 pub fn run() {
+    crate::license::init();
     crate::tray::init();
     crate::voice_typing_os::init_global_hook();
     application().run(move |cx: &mut App| {

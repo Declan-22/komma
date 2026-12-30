@@ -1,0 +1,1056 @@
+//! Tamper-resistant 7-day free trial & Polar.sh production license key engine.
+//!
+//! Defense-in-depth architecture:
+//! 1. Hardware-bound `machine_id` (Windows `MachineGuid` / macOS `IOPlatformUUID` hashed with SHA-256).
+//! 2. Multi-anchor authenticated persistence across AppData, LocalAppData, and OS Registry / Keychain
+//!    so uninstalling, reinstalling, or deleting `%APPDATA%/komma` cannot reset the 7-day trial.
+//! 3. Monotonic clock-rollback detection (`high_water` + `std::time::Instant`) so setting the system
+//!    clock backward never extends the trial.
+//! 4. Server-anchored trial oracle (`POST https://komma.so/api/trial`) that binds `machine_id` to an
+//!    immutable first-seen timestamp whenever online.
+//! 5. Direct Polar.sh Customer Portal License Key API (`/activate`, `/validate`, `/deactivate`)
+//!    pinned to organization `kommaso` (`97567633-8b51-41a5-9259-55a928d0a294`).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const POLAR_ORGANIZATION_ID: &str = "97567633-8b51-41a5-9259-55a928d0a294";
+pub const POLAR_API_BASE: &str = "https://api.polar.sh/v1/customer-portal/license-keys";
+pub const KOMMA_TRIAL_API: &str = "https://komma.so/api/trial";
+pub const KOMMA_CHECKOUT_URL: &str = "https://komma.so/api/checkout";
+pub const TRIAL_DURATION_SECS: i64 = 7 * 24 * 60 * 60;
+const CLOCK_ROLLBACK_TOLERANCE_SECS: i64 = 300;
+const STATE_MAGIC_PREFIX: &str = "km1:";
+
+#[cfg(target_os = "windows")]
+const WIN_ANCHOR_REG_KEY: &str =
+    r"HKCU\Software\Classes\CLSID\{7E4C9A12-3B8D-4F1A-9E62-8D4A1C5B7E90}";
+#[cfg(target_os = "windows")]
+const WIN_ANCHOR_REG_VAL: &str = "ConfigData";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LicenseStatus {
+    Licensed,
+    Trial { remaining_secs: i64 },
+    Expired,
+}
+
+#[derive(Clone, Debug)]
+pub struct LicenseSnapshot {
+    pub status: LicenseStatus,
+    pub show_initial_prompt: bool,
+    pub masked_key: Option<String>,
+    pub activation_id: Option<String>,
+    pub clock_tampered: bool,
+    pub countdown_short: String,
+    pub countdown_detailed: String,
+}
+
+impl LicenseSnapshot {
+    pub fn is_unlocked(&self) -> bool {
+        !matches!(self.status, LicenseStatus::Expired)
+    }
+
+    pub fn is_licensed(&self) -> bool {
+        matches!(self.status, LicenseStatus::Licensed)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PersistedState {
+    started_at: i64,
+    high_water: i64,
+    server_anchored: bool,
+    prompt_dismissed: bool,
+    license_key: Option<String>,
+    activation_id: Option<String>,
+    license_verified_at: i64,
+    tampered: bool,
+}
+
+struct RuntimeLicense {
+    state: PersistedState,
+    boot_instant: Instant,
+    boot_effective_now: i64,
+    clock_tampered: bool,
+}
+
+static RUNTIME: OnceLock<Mutex<RuntimeLicense>> = OnceLock::new();
+static MACHINE_ID: OnceLock<String> = OnceLock::new();
+static FAST_UNLOCKED: AtomicBool = AtomicBool::new(true);
+static FAST_EXPIRES_AT: AtomicI64 = AtomicI64::new(i64::MAX);
+static FAST_LICENSED: AtomicBool = AtomicBool::new(false);
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn sha256_bytes(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for p in parts {
+        hasher.update(p);
+    }
+    hasher.finalize().into()
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(&[key]);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let inner = sha256_bytes(&[&ipad, msg]);
+    sha256_bytes(&[&opad, &inner])
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn xor_stream(key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u32 = 0;
+    for chunk in data.chunks(32) {
+        let ctr = counter.to_le_bytes();
+        let pad = sha256_bytes(&[key, nonce, &ctr]);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ pad[i]);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+pub fn machine_id() -> &'static str {
+    MACHINE_ID.get_or_init(|| {
+        let mut raw = String::from("komma:hw:v1:");
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(guid) = read_windows_machine_guid() {
+                raw.push_str(&guid);
+            }
+            if let Ok(name) = std::env::var("COMPUTERNAME") {
+                raw.push(':');
+                raw.push_str(&name);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(uuid) = read_macos_platform_uuid() {
+                raw.push_str(&uuid);
+            }
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            if let Ok(id) = fs::read_to_string("/etc/machine-id") {
+                raw.push_str(id.trim());
+            }
+        }
+
+        if let Some(home) = dirs::home_dir() {
+            raw.push(':');
+            raw.push_str(&home.to_string_lossy());
+        }
+
+        hex_encode(&sha256_bytes(&[raw.as_bytes()]))
+    })
+}
+
+fn device_label() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Komma Desktop".to_string());
+    let os = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Desktop"
+    };
+    format!("{} ({})", host.trim(), os)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_machine_guid() -> Option<String> {
+    let out = Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("MachineGuid") {
+            if let Some(val) = line.split_whitespace().last() {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_platform_uuid() -> Option<String> {
+    let out = Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("IOPlatformUUID") {
+            let parts: Vec<&str> = line.split('"').collect();
+            if parts.len() >= 4 {
+                return Some(parts[3].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn derive_anchor_keys() -> ([u8; 32], [u8; 32]) {
+    let mid = machine_id().as_bytes();
+    let enc_key = sha256_bytes(&[b"komma:enc:v1:", mid, b":97567633-8b51-41a5-9259-55a928d0a294"]);
+    let mac_key = sha256_bytes(&[b"komma:mac:v1:", mid, b":97567633-8b51-41a5-9259-55a928d0a294"]);
+    (enc_key, mac_key)
+}
+
+fn encode_state_blob(state: &PersistedState) -> String {
+    let mut plain = String::new();
+    plain.push_str(&format!("started_at={}\n", state.started_at));
+    plain.push_str(&format!("high_water={}\n", state.high_water));
+    plain.push_str(&format!("server_anchored={}\n", if state.server_anchored { 1 } else { 0 }));
+    plain.push_str(&format!("prompt_dismissed={}\n", if state.prompt_dismissed { 1 } else { 0 }));
+    plain.push_str(&format!("license_verified_at={}\n", state.license_verified_at));
+    plain.push_str(&format!("tampered={}\n", if state.tampered { 1 } else { 0 }));
+    if let Some(ref k) = state.license_key {
+        plain.push_str(&format!("license_key={}\n", k.trim()));
+    }
+    if let Some(ref a) = state.activation_id {
+        plain.push_str(&format!("activation_id={}\n", a.trim()));
+    }
+
+    let (enc_key, mac_key) = derive_anchor_keys();
+    let nonce_hash = sha256_bytes(&[
+        &state.started_at.to_le_bytes(),
+        &state.high_water.to_le_bytes(),
+        plain.as_bytes(),
+    ]);
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&nonce_hash[..16]);
+
+    let ct = xor_stream(&enc_key, &nonce, plain.as_bytes());
+    let mut mac_input = Vec::with_capacity(16 + ct.len());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ct);
+    let mac = hmac_sha256(&mac_key, &mac_input);
+
+    format!(
+        "{}{}:{}:{}",
+        STATE_MAGIC_PREFIX,
+        hex_encode(&nonce),
+        hex_encode(&ct),
+        hex_encode(&mac)
+    )
+}
+
+fn decode_state_blob(raw: &str) -> Result<PersistedState, ()> {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix(STATE_MAGIC_PREFIX).ok_or(())?;
+    let mut parts = body.split(':');
+    let nonce_hex = parts.next().ok_or(())?;
+    let ct_hex = parts.next().ok_or(())?;
+    let mac_hex = parts.next().ok_or(())?;
+    if parts.next().is_some() {
+        return Err(());
+    }
+
+    let nonce_vec = hex_decode(nonce_hex).ok_or(())?;
+    let ct = hex_decode(ct_hex).ok_or(())?;
+    let mac = hex_decode(mac_hex).ok_or(())?;
+    if nonce_vec.len() != 16 || mac.len() != 32 {
+        return Err(());
+    }
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&nonce_vec);
+
+    let (enc_key, mac_key) = derive_anchor_keys();
+    let mut mac_input = Vec::with_capacity(16 + ct.len());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ct);
+    let expected_mac = hmac_sha256(&mac_key, &mac_input);
+    if !constant_time_eq(&mac, &expected_mac) {
+        return Err(());
+    }
+
+    let plain_bytes = xor_stream(&enc_key, &nonce, &ct);
+    let plain = String::from_utf8(plain_bytes).map_err(|_| ())?;
+
+    let mut st = PersistedState::default();
+    for line in plain.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "started_at" => st.started_at = v.parse().unwrap_or(0),
+                "high_water" => st.high_water = v.parse().unwrap_or(0),
+                "server_anchored" => st.server_anchored = v == "1",
+                "prompt_dismissed" => st.prompt_dismissed = v == "1",
+                "license_verified_at" => st.license_verified_at = v.parse().unwrap_or(0),
+                "tampered" => st.tampered = v == "1",
+                "license_key" if !v.trim().is_empty() => st.license_key = Some(v.trim().to_string()),
+                "activation_id" if !v.trim().is_empty() => st.activation_id = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    if st.started_at <= 0 {
+        return Err(());
+    }
+    Ok(st)
+}
+
+fn primary_anchor_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("komma").join(".license_state"))
+}
+
+fn secondary_anchor_path() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .or_else(dirs::config_dir)
+        .map(|d| d.join(".komma_hw_anchor"))
+}
+
+fn read_os_anchor() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("reg")
+            .args(["query", WIN_ANCHOR_REG_KEY, "/v", WIN_ANCHOR_REG_VAL])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if line.contains(WIN_ANCHOR_REG_VAL) {
+                if let Some(val) = line.split_whitespace().last() {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "so.komma.desktop.anchor",
+                "-a",
+                "state",
+                "-w",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn write_os_anchor(blob: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("reg")
+            .args([
+                "add",
+                WIN_ANCHOR_REG_KEY,
+                "/v",
+                WIN_ANCHOR_REG_VAL,
+                "/t",
+                "REG_SZ",
+                "/d",
+                blob,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                "so.komma.desktop.anchor",
+                "-a",
+                "state",
+                "-w",
+                blob,
+            ])
+            .output();
+    }
+}
+
+fn persist_all_anchors(state: &PersistedState) {
+    let blob = encode_state_blob(state);
+    if let Some(path) = primary_anchor_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&path, &blob);
+    }
+    if let Some(path) = secondary_anchor_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&path, &blob);
+    }
+    write_os_anchor(&blob);
+}
+
+fn load_and_reconcile() -> RuntimeLicense {
+    let now = unix_now();
+    let mut raw_blobs: Vec<String> = Vec::new();
+    if let Some(p) = primary_anchor_path() {
+        if let Ok(s) = fs::read_to_string(p) {
+            if !s.trim().is_empty() {
+                raw_blobs.push(s);
+            }
+        }
+    }
+    if let Some(p) = secondary_anchor_path() {
+        if let Ok(s) = fs::read_to_string(p) {
+            if !s.trim().is_empty() {
+                raw_blobs.push(s);
+            }
+        }
+    }
+    if let Some(s) = read_os_anchor() {
+        raw_blobs.push(s);
+    }
+
+    let mut valid_states: Vec<PersistedState> = Vec::new();
+    let mut saw_corrupt = false;
+    for blob in &raw_blobs {
+        match decode_state_blob(blob) {
+            Ok(st) => valid_states.push(st),
+            Err(()) => saw_corrupt = true,
+        }
+    }
+
+    let mut merged = if valid_states.is_empty() {
+        PersistedState {
+            started_at: now,
+            high_water: now,
+            server_anchored: false,
+            prompt_dismissed: false,
+            license_key: None,
+            activation_id: None,
+            license_verified_at: 0,
+            tampered: saw_corrupt,
+        }
+    } else {
+        let mut acc = valid_states[0].clone();
+        for st in &valid_states[1..] {
+            if st.started_at > 0 && (acc.started_at == 0 || st.started_at < acc.started_at) {
+                acc.started_at = st.started_at;
+            }
+            if st.high_water > acc.high_water {
+                acc.high_water = st.high_water;
+            }
+            acc.server_anchored |= st.server_anchored;
+            acc.prompt_dismissed |= st.prompt_dismissed;
+            acc.tampered |= st.tampered;
+            if st.license_key.is_some() && st.license_verified_at >= acc.license_verified_at {
+                acc.license_key = st.license_key.clone();
+                acc.activation_id = st.activation_id.clone();
+                acc.license_verified_at = st.license_verified_at;
+            }
+        }
+        if saw_corrupt {
+            acc.tampered = true;
+        }
+        acc
+    };
+
+    let clock_tampered = now + CLOCK_ROLLBACK_TOLERANCE_SECS < merged.high_water;
+    let effective_now = if clock_tampered {
+        merged.high_water
+    } else {
+        if now > merged.high_water {
+            merged.high_water = now;
+        }
+        now
+    };
+
+    persist_all_anchors(&merged);
+
+    let rt = RuntimeLicense {
+        state: merged,
+        boot_instant: Instant::now(),
+        boot_effective_now: effective_now,
+        clock_tampered,
+    };
+    update_fast_atomics(&rt);
+    rt
+}
+
+fn runtime_mutex() -> &'static Mutex<RuntimeLicense> {
+    RUNTIME.get_or_init(|| Mutex::new(load_and_reconcile()))
+}
+
+fn effective_now_for(rt: &RuntimeLicense) -> i64 {
+    let mono_elapsed = rt.boot_instant.elapsed().as_secs() as i64;
+    let mono_now = rt.boot_effective_now.saturating_add(mono_elapsed);
+    let wall_now = unix_now();
+    wall_now.max(mono_now).max(rt.state.high_water)
+}
+
+fn update_fast_atomics(rt: &RuntimeLicense) {
+    let licensed = rt.state.license_key.is_some() && rt.state.activation_id.is_some();
+    FAST_LICENSED.store(licensed, Ordering::SeqCst);
+    if licensed {
+        FAST_EXPIRES_AT.store(i64::MAX, Ordering::SeqCst);
+        FAST_UNLOCKED.store(true, Ordering::SeqCst);
+        return;
+    }
+    if rt.state.tampered {
+        FAST_EXPIRES_AT.store(0, Ordering::SeqCst);
+        FAST_UNLOCKED.store(false, Ordering::SeqCst);
+        return;
+    }
+    let expires_at = rt.state.started_at.saturating_add(TRIAL_DURATION_SECS);
+    let now = effective_now_for(rt);
+    FAST_EXPIRES_AT.store(expires_at, Ordering::SeqCst);
+    FAST_UNLOCKED.store(now < expires_at, Ordering::SeqCst);
+}
+
+/// Initialize the license & trial subsystem and kick off background server-side trial anchoring
+/// and silent license validation.
+pub fn init() {
+    let _ = runtime_mutex();
+    std::thread::spawn(|| {
+        sync_with_server_blocking();
+        validate_existing_license_blocking();
+    });
+}
+
+/// Fast, lock-free check used by recording, voice typing, shortcuts, and tray handlers.
+pub fn is_unlocked() -> bool {
+    let _ = runtime_mutex();
+    if FAST_LICENSED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if !FAST_UNLOCKED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let exp = FAST_EXPIRES_AT.load(Ordering::SeqCst);
+    if unix_now() >= exp {
+        FAST_UNLOCKED.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+pub fn format_countdown_short(remaining_secs: i64) -> String {
+    if remaining_secs <= 0 {
+        return "Trial ended".to_string();
+    }
+    let days = remaining_secs / 86_400;
+    let hours = (remaining_secs % 86_400) / 3_600;
+    let mins = (remaining_secs % 3_600) / 60;
+    let secs = remaining_secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h left")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m left")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s left")
+    } else {
+        format!("{secs}s left")
+    }
+}
+
+pub fn format_countdown_detailed(remaining_secs: i64) -> String {
+    if remaining_secs <= 0 {
+        return "Your 7-day free trial has ended.".to_string();
+    }
+    let days = remaining_secs / 86_400;
+    let hours = (remaining_secs % 86_400) / 3_600;
+    let mins = (remaining_secs % 3_600) / 60;
+    if days > 0 {
+        format!(
+            "{days} {} and {hours} {} remaining in your free trial",
+            if days == 1 { "day" } else { "days" },
+            if hours == 1 { "hour" } else { "hours" }
+        )
+    } else if hours > 0 {
+        format!(
+            "{hours} {} and {mins} {} remaining in your free trial",
+            if hours == 1 { "hour" } else { "hours" },
+            if mins == 1 { "minute" } else { "minutes" }
+        )
+    } else {
+        format!(
+            "{mins} {} remaining in your free trial",
+            if mins == 1 { "minute" } else { "minutes" }
+        )
+    }
+}
+
+fn mask_license_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() <= 10 {
+        return trimmed.to_string();
+    }
+    let prefix = &trimmed[..5];
+    let suffix = &trimmed[trimmed.len() - 4..];
+    format!("{prefix}••••••{suffix}")
+}
+
+pub fn snapshot() -> LicenseSnapshot {
+    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let now = effective_now_for(&rt);
+    if now > rt.state.high_water {
+        rt.state.high_water = now;
+    }
+    update_fast_atomics(&rt);
+
+    let licensed = rt.state.license_key.is_some() && rt.state.activation_id.is_some();
+    if licensed {
+        return LicenseSnapshot {
+            status: LicenseStatus::Licensed,
+            show_initial_prompt: false,
+            masked_key: rt.state.license_key.as_deref().map(mask_license_key),
+            activation_id: rt.state.activation_id.clone(),
+            clock_tampered: false,
+            countdown_short: "Licensed".to_string(),
+            countdown_detailed: "Komma is activated on this computer.".to_string(),
+        };
+    }
+
+    if rt.state.tampered {
+        return LicenseSnapshot {
+            status: LicenseStatus::Expired,
+            show_initial_prompt: false,
+            masked_key: None,
+            activation_id: None,
+            clock_tampered: true,
+            countdown_short: "License required".to_string(),
+            countdown_detailed: "Trial verification failed. Enter a license key to unlock Komma."
+                .to_string(),
+        };
+    }
+
+    let expires_at = rt.state.started_at.saturating_add(TRIAL_DURATION_SECS);
+    let remaining = expires_at.saturating_sub(now);
+    if remaining <= 0 {
+        LicenseSnapshot {
+            status: LicenseStatus::Expired,
+            show_initial_prompt: false,
+            masked_key: None,
+            activation_id: None,
+            clock_tampered: rt.clock_tampered,
+            countdown_short: "Trial ended".to_string(),
+            countdown_detailed: "Your 7-day free trial has ended.".to_string(),
+        }
+    } else {
+        LicenseSnapshot {
+            status: LicenseStatus::Trial {
+                remaining_secs: remaining,
+            },
+            show_initial_prompt: !rt.state.prompt_dismissed,
+            masked_key: None,
+            activation_id: None,
+            clock_tampered: rt.clock_tampered,
+            countdown_short: format_countdown_short(remaining),
+            countdown_detailed: format_countdown_detailed(remaining),
+        }
+    }
+}
+
+/// Dismiss the initial "Have a license key?" onboarding prompt and continue the 7-day trial.
+pub fn dismiss_initial_prompt() {
+    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    rt.state.prompt_dismissed = true;
+    persist_all_anchors(&rt.state);
+}
+
+/// Periodically persist the high-water clock mark so clock rollbacks across restarts are caught.
+pub fn touch_high_water() {
+    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let now = effective_now_for(&rt);
+    if now > rt.state.high_water.saturating_add(60) {
+        rt.state.high_water = now;
+        persist_all_anchors(&rt.state);
+    }
+    update_fast_atomics(&rt);
+}
+
+pub fn open_checkout_url() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", KOMMA_CHECKOUT_URL])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(KOMMA_CHECKOUT_URL).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(KOMMA_CHECKOUT_URL).spawn();
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = body.find(&needle)?;
+    let rest = &body[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after_colon[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_json_i64(body: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\"");
+    let idx = body.find(&needle)?;
+    let rest = &body[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let end = after_colon
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(after_colon.len());
+    after_colon[..end].parse::<i64>().ok()
+}
+
+fn sync_with_server_blocking() {
+    let payload = format!(r#"{{"machine_id":"{}"}}"#, json_escape(machine_id()));
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .new_agent();
+
+    let Ok(mut resp) = agent
+        .post(KOMMA_TRIAL_API)
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+    else {
+        return;
+    };
+
+    let Ok(body) = resp.body_mut().read_to_string() else {
+        return;
+    };
+
+    let Some(server_started) = extract_json_i64(&body, "started_at") else {
+        return;
+    };
+    let server_now = extract_json_i64(&body, "server_now").unwrap_or_else(unix_now);
+    if server_started <= 0 {
+        return;
+    }
+
+    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    if server_started < rt.state.started_at || rt.state.started_at <= 0 {
+        rt.state.started_at = server_started;
+    }
+    if server_now > rt.state.high_water {
+        rt.state.high_water = server_now;
+    }
+    rt.state.server_anchored = true;
+    // If the user previously failed local tamper checks, a clean server sync still respects earliest start.
+    persist_all_anchors(&rt.state);
+    update_fast_atomics(&rt);
+}
+
+fn validate_existing_license_blocking() {
+    let (key, activation_id) = {
+        let rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        match (&rt.state.license_key, &rt.state.activation_id) {
+            (Some(k), Some(a)) => (k.clone(), a.clone()),
+            _ => return,
+        }
+    };
+
+    let payload = format!(
+        r#"{{"key":"{}","organization_id":"{}","activation_id":"{}"}}"#,
+        json_escape(&key),
+        POLAR_ORGANIZATION_ID,
+        json_escape(&activation_id)
+    );
+    let url = format!("{POLAR_API_BASE}/validate");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let Ok(mut resp) = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+    else {
+        // Offline: keep locally verified license active.
+        return;
+    };
+
+    let status_code = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+
+    if status_code == 200 {
+        let status = extract_json_string(&body, "status").unwrap_or_default();
+        if status == "revoked" || status == "disabled" {
+            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            rt.state.license_key = None;
+            rt.state.activation_id = None;
+            persist_all_anchors(&rt.state);
+            update_fast_atomics(&rt);
+        } else {
+            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            rt.state.license_verified_at = unix_now();
+            persist_all_anchors(&rt.state);
+            update_fast_atomics(&rt);
+        }
+    } else if status_code == 404 || status_code == 403 {
+        // Activation no longer exists or key was revoked on Polar.
+        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        rt.state.license_key = None;
+        rt.state.activation_id = None;
+        persist_all_anchors(&rt.state);
+        update_fast_atomics(&rt);
+    }
+}
+
+/// Activate a Polar.sh license key on this computer (counts toward the 2-device limit).
+pub fn activate_license_key(raw_key: &str) -> Result<LicenseSnapshot, String> {
+    let key = raw_key.trim();
+    if key.len() < 8 {
+        return Err("Enter a valid Komma license key.".to_string());
+    }
+
+    let payload = format!(
+        r#"{{"key":"{}","organization_id":"{}","label":"{}","meta":{{"machine_id":"{}"}}}}"#,
+        json_escape(key),
+        POLAR_ORGANIZATION_ID,
+        json_escape(&device_label()),
+        json_escape(machine_id())
+    );
+
+    let url = format!("{POLAR_API_BASE}/activate");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let mut resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .map_err(|_| "Could not reach Polar. Check your internet connection and try again.".to_string())?;
+
+    let status_code = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+
+    if status_code == 200 || status_code == 201 {
+        let activation_id = extract_json_string(&body, "id")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Unexpected response from Polar activation server.".to_string())?;
+
+        let now = unix_now();
+        {
+            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            rt.state.license_key = Some(key.to_string());
+            rt.state.activation_id = Some(activation_id);
+            rt.state.license_verified_at = now;
+            rt.state.tampered = false;
+            rt.state.prompt_dismissed = true;
+            persist_all_anchors(&rt.state);
+            update_fast_atomics(&rt);
+        }
+        return Ok(snapshot());
+    }
+
+    if let Some(detail) = extract_json_string(&body, "detail") {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("limit") {
+            return Err(
+                "This license key is already active on 2 computers. Deactivate an old computer in Settings > Billing first."
+                    .to_string(),
+            );
+        }
+        return Err(detail);
+    }
+
+    match status_code {
+        404 => Err("License key not found. Double-check the key from your Polar email.".to_string()),
+        403 => Err("This license key is disabled or has reached its activation limit.".to_string()),
+        422 => Err("Invalid license key format.".to_string()),
+        _ => Err(format!("Polar rejected activation (HTTP {status_code}).")),
+    }
+}
+
+/// Deactivate this computer's seat in Polar so the license can be moved to another machine.
+pub fn deactivate_license_key() -> Result<LicenseSnapshot, String> {
+    let (key, activation_id) = {
+        let rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        match (&rt.state.license_key, &rt.state.activation_id) {
+            (Some(k), Some(a)) => (k.clone(), a.clone()),
+            _ => return Err("No active license on this computer.".to_string()),
+        }
+    };
+
+    let payload = format!(
+        r#"{{"key":"{}","organization_id":"{}","activation_id":"{}"}}"#,
+        json_escape(&key),
+        POLAR_ORGANIZATION_ID,
+        json_escape(&activation_id)
+    );
+
+    let url = format!("{POLAR_API_BASE}/deactivate");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .map_err(|_| "Could not reach Polar to deactivate this computer. Check your connection.".to_string())?;
+
+    let status_code = resp.status().as_u16();
+    if status_code == 204 || status_code == 200 || status_code == 404 {
+        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        rt.state.license_key = None;
+        rt.state.activation_id = None;
+        rt.state.license_verified_at = 0;
+        persist_all_anchors(&rt.state);
+        update_fast_atomics(&rt);
+        return Ok(snapshot());
+    }
+
+    Err(format!("Failed to deactivate license (HTTP {status_code})."))
+}

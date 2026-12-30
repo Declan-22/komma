@@ -9,6 +9,7 @@ mod enhance;
 mod events;
 mod filled_icons;
 mod icons;
+mod license;
 mod models;
 mod persist;
 mod reduced_motion;
