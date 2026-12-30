@@ -128,7 +128,7 @@ fn render_license_key_input_box(
             format!("{id}-inner"),
             t,
             field,
-            "KOMMA-XXXX-XXXX-XXXX",
+            "KOMMA-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX",
             12.5,
             focused,
             caret_visible,
@@ -718,6 +718,37 @@ pub fn render_billing_settings_panel(
                         .child(if busy { "Deactivating..." } else { "Deactivate" }),
                 ),
         );
+
+        if let Some(summary) = snap.activations_summary() {
+            card = card
+                .child(super::render_dashed_divider(t.border_color, 14.0, 0.0))
+                .child(
+                    div()
+                        .w_full()
+                        .px(rem(14.))
+                        .py(rem(10.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(rem(10.))
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(12.))
+                                .text_color(rgba(t.text_secondary))
+                                .child("Activations"),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(rem(12.))
+                                .text_color(rgba(t.text_muted))
+                                .child(summary),
+                        ),
+                );
+        }
     } else {
         // Row 1: Trial status + Purchase button
         card = card
@@ -859,7 +890,7 @@ pub fn render_billing_settings_panel(
                                 "settings-billing-license-input-inner",
                                 t,
                                 field,
-                                "License key",
+                                "KOMMA-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX",
                                 12.5,
                                 focused,
                                 caret_visible,

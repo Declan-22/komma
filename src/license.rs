@@ -53,6 +53,8 @@ pub struct LicenseSnapshot {
     pub show_initial_prompt: bool,
     pub masked_key: Option<String>,
     pub activation_id: Option<String>,
+    pub activations_used: u32,
+    pub activations_limit: u32,
     pub clock_tampered: bool,
     pub countdown_short: String,
     pub countdown_detailed: String,
@@ -66,6 +68,18 @@ impl LicenseSnapshot {
     pub fn is_licensed(&self) -> bool {
         matches!(self.status, LicenseStatus::Licensed)
     }
+
+    pub fn activations_summary(&self) -> Option<String> {
+        if !self.is_licensed() || self.activations_limit == 0 {
+            return None;
+        }
+        let used = self.activations_used.clamp(1, self.activations_limit);
+        let remaining = self.activations_limit.saturating_sub(used);
+        Some(format!(
+            "{used} of {} used · {remaining} remaining",
+            self.activations_limit
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,6 +90,8 @@ struct PersistedState {
     prompt_dismissed: bool,
     license_key: Option<String>,
     activation_id: Option<String>,
+    activations_used: u32,
+    activations_limit: u32,
     license_verified_at: i64,
     tampered: bool,
 }
@@ -288,6 +304,8 @@ fn encode_state_blob(state: &PersistedState) -> String {
     plain.push_str(&format!("server_anchored={}\n", if state.server_anchored { 1 } else { 0 }));
     plain.push_str(&format!("prompt_dismissed={}\n", if state.prompt_dismissed { 1 } else { 0 }));
     plain.push_str(&format!("license_verified_at={}\n", state.license_verified_at));
+    plain.push_str(&format!("activations_used={}\n", state.activations_used));
+    plain.push_str(&format!("activations_limit={}\n", state.activations_limit));
     plain.push_str(&format!("tampered={}\n", if state.tampered { 1 } else { 0 }));
     if let Some(ref k) = state.license_key {
         plain.push_str(&format!("license_key={}\n", k.trim()));
@@ -361,6 +379,8 @@ fn decode_state_blob(raw: &str) -> Result<PersistedState, ()> {
                 "server_anchored" => st.server_anchored = v == "1",
                 "prompt_dismissed" => st.prompt_dismissed = v == "1",
                 "license_verified_at" => st.license_verified_at = v.parse().unwrap_or(0),
+                "activations_used" => st.activations_used = v.parse().unwrap_or(0),
+                "activations_limit" => st.activations_limit = v.parse().unwrap_or(0),
                 "tampered" => st.tampered = v == "1",
                 "license_key" if !v.trim().is_empty() => st.license_key = Some(v.trim().to_string()),
                 "activation_id" if !v.trim().is_empty() => st.activation_id = Some(v.trim().to_string()),
@@ -576,6 +596,8 @@ fn load_and_reconcile() -> RuntimeLicense {
             prompt_dismissed: false,
             license_key: None,
             activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
             license_verified_at: 0,
             tampered: saw_corrupt,
         }
@@ -594,6 +616,8 @@ fn load_and_reconcile() -> RuntimeLicense {
             if st.license_key.is_some() && st.license_verified_at >= acc.license_verified_at {
                 acc.license_key = st.license_key.clone();
                 acc.activation_id = st.activation_id.clone();
+                acc.activations_used = st.activations_used;
+                acc.activations_limit = st.activations_limit;
                 acc.license_verified_at = st.license_verified_at;
             }
         }
@@ -730,12 +754,16 @@ pub fn format_countdown_detailed(remaining_secs: i64) -> String {
 
 fn mask_license_key(key: &str) -> String {
     let trimmed = key.trim();
-    if trimmed.len() <= 10 {
+    if trimmed.len() <= 12 {
         return trimmed.to_string();
     }
-    let prefix = &trimmed[..5];
+    let prefix = if trimmed.starts_with("KOMMA-") {
+        "KOMMA-"
+    } else {
+        &trimmed[..6]
+    };
     let suffix = &trimmed[trimmed.len() - 4..];
-    format!("{prefix}••••••{suffix}")
+    format!("{prefix}••••-••••-{suffix}")
 }
 
 pub fn snapshot() -> LicenseSnapshot {
@@ -748,11 +776,24 @@ pub fn snapshot() -> LicenseSnapshot {
 
     let licensed = rt.state.license_key.is_some() && rt.state.activation_id.is_some();
     if licensed {
+        let limit = if rt.state.activations_limit > 0 {
+            rt.state.activations_limit
+        } else {
+            2
+        };
+        let used = if rt.state.activations_used > 0 {
+            rt.state.activations_used
+        } else {
+            1
+        }
+        .min(limit);
         return LicenseSnapshot {
             status: LicenseStatus::Licensed,
             show_initial_prompt: false,
             masked_key: rt.state.license_key.as_deref().map(mask_license_key),
             activation_id: rt.state.activation_id.clone(),
+            activations_used: used,
+            activations_limit: limit,
             clock_tampered: false,
             countdown_short: "Licensed".to_string(),
             countdown_detailed: "Komma is activated on this computer.".to_string(),
@@ -765,6 +806,8 @@ pub fn snapshot() -> LicenseSnapshot {
             show_initial_prompt: false,
             masked_key: None,
             activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
             clock_tampered: true,
             countdown_short: "License required".to_string(),
             countdown_detailed: "Trial verification failed. Enter a license key to unlock Komma."
@@ -780,6 +823,8 @@ pub fn snapshot() -> LicenseSnapshot {
             show_initial_prompt: false,
             masked_key: None,
             activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
             clock_tampered: rt.clock_tampered,
             countdown_short: "Trial ended".to_string(),
             countdown_detailed: "Your 7-day free trial has ended.".to_string(),
@@ -792,6 +837,8 @@ pub fn snapshot() -> LicenseSnapshot {
             show_initial_prompt: !rt.state.prompt_dismissed,
             masked_key: None,
             activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
             clock_tampered: rt.clock_tampered,
             countdown_short: format_countdown_short(remaining),
             countdown_detailed: format_countdown_detailed(remaining),
@@ -894,6 +941,58 @@ fn extract_json_i64(body: &str, key: &str) -> Option<i64> {
     after_colon[..end].parse::<i64>().ok()
 }
 
+fn count_json_array_objects(body: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let idx = body.find(&needle)?;
+    let rest = &body[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut count = 0u32;
+    for ch in after_colon[1..].chars() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    count = count.saturating_add(1);
+                }
+                depth += 1;
+            }
+            '}' => depth -= 1,
+            ']' if depth == 0 => return Some(count),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_polar_activation_counts(body: &str, fallback_used: u32) -> (u32, u32) {
+    let limit = extract_json_i64(body, "limit_activations")
+        .filter(|&n| n > 0)
+        .map(|n| n as u32)
+        .unwrap_or(2);
+    let used = count_json_array_objects(body, "activations")
+        .filter(|&n| n > 0)
+        .unwrap_or(fallback_used.max(1))
+        .min(limit);
+    (used, limit)
+}
+
 fn sync_with_server_blocking() {
     let payload = format!(r#"{{"machine_id":"{}"}}"#, json_escape(machine_id()));
     let agent = ureq::Agent::config_builder()
@@ -974,10 +1073,15 @@ fn validate_existing_license_blocking() {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
             rt.state.license_key = None;
             rt.state.activation_id = None;
+            rt.state.activations_used = 0;
+            rt.state.activations_limit = 0;
             persist_all_anchors(&rt.state);
             update_fast_atomics(&rt);
         } else {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            let (used, limit) = parse_polar_activation_counts(&body, rt.state.activations_used.max(1));
+            rt.state.activations_used = used;
+            rt.state.activations_limit = limit;
             rt.state.license_verified_at = unix_now();
             persist_all_anchors(&rt.state);
             update_fast_atomics(&rt);
@@ -987,6 +1091,8 @@ fn validate_existing_license_blocking() {
         let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
         rt.state.license_key = None;
         rt.state.activation_id = None;
+        rt.state.activations_used = 0;
+        rt.state.activations_limit = 0;
         persist_all_anchors(&rt.state);
         update_fast_atomics(&rt);
     }
@@ -1028,11 +1134,14 @@ pub fn activate_license_key(raw_key: &str) -> Result<LicenseSnapshot, String> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Unexpected response from Polar activation server.".to_string())?;
 
+        let (used, limit) = parse_polar_activation_counts(&body, 1);
         let now = unix_now();
         {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
             rt.state.license_key = Some(key.to_string());
             rt.state.activation_id = Some(activation_id);
+            rt.state.activations_used = used;
+            rt.state.activations_limit = limit;
             rt.state.license_verified_at = now;
             rt.state.tampered = false;
             rt.state.prompt_dismissed = true;
@@ -1096,6 +1205,8 @@ pub fn deactivate_license_key() -> Result<LicenseSnapshot, String> {
         let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
         rt.state.license_key = None;
         rt.state.activation_id = None;
+        rt.state.activations_used = 0;
+        rt.state.activations_limit = 0;
         rt.state.license_verified_at = 0;
         persist_all_anchors(&rt.state);
         update_fast_atomics(&rt);
@@ -1193,6 +1304,8 @@ mod tests {
                 prompt_dismissed: true,
                 license_key: Some("KOMMA-INERT-PROOF-KEY-0001".to_string()),
                 activation_id: Some("act-inert-proof-0001".to_string()),
+                activations_used: 1,
+                activations_limit: 2,
                 license_verified_at: 1_700_000_100,
                 tampered: false,
             };
@@ -1302,6 +1415,8 @@ mod tests {
                 prompt_dismissed: true,
                 license_key: Some("KOMMA-LEGACY-UPGRADE-KEY-0002".to_string()),
                 activation_id: Some("act-legacy-0002".to_string()),
+                activations_used: 1,
+                activations_limit: 2,
                 license_verified_at: 1_700_000_100,
                 tampered: false,
             };
