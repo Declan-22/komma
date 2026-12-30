@@ -5,7 +5,7 @@
 //!    so editing or checking them from Home or the Calendar popup stays 100% in sync with the note.
 //! 2. As standalone events in SQLite (`standalone_events`), created via `+ New` on Home.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, Timelike};
 
@@ -932,12 +932,37 @@ pub fn extract_scheduled_items_for_meeting(
     out
 }
 
-/// Scan all meetings (`raw_notes` and `enhanced_notes`) plus standalone SQLite events,
-/// returning only scheduled events sorted chronologically.
-///
-/// Skips building and sorting unused `undated_todos` and uses `HashMap` lookups for
-/// folders and spaces instead of per-meeting linear scans.
-pub fn collect_scheduled_home_items(
+/// An external `.ics` calendar event whose `schedule_tag` has already been parsed once
+/// at load/sync time so Home schedule rebuilds avoid repeated string parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedExternalCalendarEvent {
+    pub id: i64,
+    pub feed_id: i64,
+    pub title: String,
+    pub schedule: EventSchedule,
+    pub linked_meeting_id: Option<i64>,
+}
+
+/// Parse each external calendar event's `schedule_tag` once and drop unparseable records.
+pub fn prepare_external_calendar_events(
+    events: impl IntoIterator<Item = ExternalCalendarEventSummary>,
+) -> Vec<PreparedExternalCalendarEvent> {
+    events
+        .into_iter()
+        .filter_map(|ev| {
+            let schedule = EventSchedule::parse(&ev.schedule_tag)?;
+            Some(PreparedExternalCalendarEvent {
+                id: ev.id,
+                feed_id: ev.feed_id,
+                title: ev.title,
+                schedule,
+                linked_meeting_id: ev.linked_meeting_id,
+            })
+        })
+        .collect()
+}
+
+fn collect_scheduled_home_items_unsorted(
     meetings: &[MeetingRecord],
     standalone: &[StandaloneEventRecord],
     spaces: &[SpaceRecord],
@@ -964,6 +989,94 @@ pub fn collect_scheduled_home_items(
         extract_scheduled_items_for_meeting_with_maps(m, &folder_map, &space_map, &mut scheduled);
     }
 
+    scheduled
+}
+
+/// Scan all meetings (`raw_notes` and `enhanced_notes`) plus standalone SQLite events,
+/// returning only scheduled events sorted chronologically.
+///
+/// Skips building and sorting unused `undated_todos` and uses `HashMap` lookups for
+/// folders and spaces instead of per-meeting linear scans.
+#[allow(dead_code)]
+pub fn collect_scheduled_home_items(
+    meetings: &[MeetingRecord],
+    standalone: &[StandaloneEventRecord],
+    spaces: &[SpaceRecord],
+    folders: &[FolderRecord],
+) -> Vec<HomeEventItem> {
+    let mut scheduled =
+        collect_scheduled_home_items_unsorted(meetings, standalone, spaces, folders);
+    sort_scheduled_items(&mut scheduled);
+    scheduled
+}
+
+fn append_prepared_external_calendar_items_unsorted(
+    feeds: &[CalendarFeedRecord],
+    external_events: &[PreparedExternalCalendarEvent],
+    meetings: &[MeetingRecord],
+    scheduled: &mut Vec<HomeEventItem>,
+) {
+    if external_events.is_empty() {
+        return;
+    }
+    let feed_map: HashMap<i64, (&str, u32)> = feeds
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| (f.id, (f.name.as_str(), f.color)))
+        .collect();
+    if feed_map.is_empty() {
+        return;
+    }
+    let meeting_ids: Option<HashSet<i64>> = (!meetings.is_empty()
+        && external_events
+            .iter()
+            .any(|ev| ev.linked_meeting_id.is_some()))
+    .then(|| meetings.iter().map(|m| m.id).collect());
+
+    for ev in external_events {
+        if let Some(mid) = ev.linked_meeting_id {
+            if meeting_ids.as_ref().is_some_and(|ids| ids.contains(&mid)) {
+                continue;
+            }
+        }
+        let Some(&(feed_name, feed_color)) = feed_map.get(&ev.feed_id) else {
+            continue;
+        };
+        scheduled.push(HomeEventItem {
+            source: EventSource::External {
+                event_id: ev.id,
+                feed_id: ev.feed_id,
+                linked_meeting_id: ev.linked_meeting_id,
+            },
+            title: ev.title.clone(),
+            schedule: Some(ev.schedule.clone()),
+            checkable: false,
+            checked: false,
+            meeting_title: None,
+            container_name: Some(feed_name.to_string()),
+            container_color: Some(feed_color),
+        });
+    }
+}
+
+/// Collect native scheduled items and pre-parsed external calendar items in a single
+/// sort pass using O(M + E) meeting-ID indexing.
+pub fn collect_scheduled_home_items_with_external(
+    meetings: &[MeetingRecord],
+    standalone: &[StandaloneEventRecord],
+    spaces: &[SpaceRecord],
+    folders: &[FolderRecord],
+    feeds: &[CalendarFeedRecord],
+    external_events: &[PreparedExternalCalendarEvent],
+) -> Vec<HomeEventItem> {
+    let mut scheduled =
+        collect_scheduled_home_items_unsorted(meetings, standalone, spaces, folders);
+    append_prepared_external_calendar_items_unsorted(
+        feeds,
+        external_events,
+        meetings,
+        &mut scheduled,
+    );
     sort_scheduled_items(&mut scheduled);
     scheduled
 }
@@ -971,6 +1084,7 @@ pub fn collect_scheduled_home_items(
 /// Append cached opt-in external `.ics` calendar events into `scheduled` and re-sort.
 /// Any external event already promoted into a live Komma note (`linked_meeting_id` present in
 /// `meetings`) is skipped here so Upcoming shows the real note-backed `@event` once with zero duplicates.
+#[allow(dead_code)]
 pub fn append_external_calendar_items(
     feeds: &[CalendarFeedRecord],
     external_events: &[ExternalCalendarEventSummary],
@@ -985,9 +1099,17 @@ pub fn append_external_calendar_items(
         .filter(|f| f.enabled)
         .map(|f| (f.id, (f.name.as_str(), f.color)))
         .collect();
+    if feed_map.is_empty() {
+        return;
+    }
+    let meeting_ids: Option<HashSet<i64>> = (!meetings.is_empty()
+        && external_events
+            .iter()
+            .any(|ev| ev.linked_meeting_id.is_some()))
+    .then(|| meetings.iter().map(|m| m.id).collect());
     for ev in external_events {
         if let Some(mid) = ev.linked_meeting_id {
-            if meetings.iter().any(|m| m.id == mid) {
+            if meeting_ids.as_ref().is_some_and(|ids| ids.contains(&mid)) {
                 continue;
             }
         }
@@ -3105,5 +3227,310 @@ mod tests {
         );
         assert_eq!(scheduled[0].container_name.as_deref(), Some("Work"));
         assert_eq!(scheduled[0].container_color, Some(2));
+    }
+
+    #[test]
+    fn collect_scheduled_home_items_with_external_matches_two_step_path_across_edge_cases() {
+        let spaces = vec![sample_space(1, "Work", 1)];
+        let folders = vec![FolderRecord {
+            id: 10,
+            space_id: 1,
+            name: "Projects".to_string(),
+            icon: "folder".to_string(),
+            color: 4,
+            description: String::new(),
+            default_template: String::new(),
+        }];
+        let feeds = vec![
+            CalendarFeedRecord {
+                id: 1,
+                name: "Work Cal".to_string(),
+                url: "https://example.com/work.ics".to_string(),
+                color: 2,
+                enabled: true,
+                last_synced_at: 0,
+                last_error: String::new(),
+                space_id: Some(1),
+            },
+            CalendarFeedRecord {
+                id: 2,
+                name: "Disabled Cal".to_string(),
+                url: "https://example.com/disabled.ics".to_string(),
+                color: 3,
+                enabled: false,
+                last_synced_at: 0,
+                last_error: String::new(),
+                space_id: None,
+            },
+        ];
+        let meetings = vec![
+            make_test_meeting(
+                42,
+                "Linked Sync",
+                "@event [2026-06-10 09:00-09:30] Linked Sync",
+                "",
+                1,
+                Some(10),
+            ),
+            make_test_meeting(
+                43,
+                "Same Slot",
+                "@event [2026-06-10 11:00-12:00] Equal Slot",
+                "",
+                1,
+                None,
+            ),
+        ];
+        let standalone = vec![StandaloneEventRecord {
+            id: 100,
+            title: "Equal Slot".to_string(),
+            schedule_tag: "2026-06-10 11:00-12:00".to_string(),
+            checkable: false,
+            checked: false,
+            created_at: 0,
+        }];
+        let raw_external = vec![
+            // Linked to live meeting 42 -> must be skipped
+            ExternalCalendarEventSummary {
+                id: 10,
+                feed_id: 1,
+                title: "Linked Sync".to_string(),
+                schedule_tag: "2026-06-10 09:00-09:30".to_string(),
+                linked_meeting_id: Some(42),
+            },
+            // Linked to deleted meeting 999 -> must still render
+            ExternalCalendarEventSummary {
+                id: 11,
+                feed_id: 1,
+                title: "Deleted Link Event".to_string(),
+                schedule_tag: "2026-06-10 10:00-10:30".to_string(),
+                linked_meeting_id: Some(999),
+            },
+            // Unlinked on enabled feed -> must render
+            ExternalCalendarEventSummary {
+                id: 12,
+                feed_id: 1,
+                title: "Morning Standup".to_string(),
+                schedule_tag: "2026-06-10 08:30-09:00".to_string(),
+                linked_meeting_id: None,
+            },
+            // Disabled feed -> must be skipped
+            ExternalCalendarEventSummary {
+                id: 13,
+                feed_id: 2,
+                title: "Disabled Feed Event".to_string(),
+                schedule_tag: "2026-06-10 08:00-08:30".to_string(),
+                linked_meeting_id: None,
+            },
+            // Invalid schedule_tag -> must be skipped
+            ExternalCalendarEventSummary {
+                id: 14,
+                feed_id: 1,
+                title: "Broken Schedule".to_string(),
+                schedule_tag: "not-a-valid-date".to_string(),
+                linked_meeting_id: None,
+            },
+            // Equal timestamp & title to native items -> must preserve stable tie-breaking order
+            ExternalCalendarEventSummary {
+                id: 15,
+                feed_id: 1,
+                title: "Equal Slot".to_string(),
+                schedule_tag: "2026-06-10 11:00-12:00".to_string(),
+                linked_meeting_id: None,
+            },
+            ExternalCalendarEventSummary {
+                id: 16,
+                feed_id: 1,
+                title: "Equal Slot".to_string(),
+                schedule_tag: "2026-06-10 11:00-12:00".to_string(),
+                linked_meeting_id: None,
+            },
+        ];
+
+        let mut baseline = collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+        append_external_calendar_items(&feeds, &raw_external, &meetings, &mut baseline);
+
+        let prepared = prepare_external_calendar_events(raw_external);
+        // Invalid schedule record must be dropped at preparation time.
+        assert_eq!(prepared.len(), 6);
+        let single_sort = collect_scheduled_home_items_with_external(
+            &meetings,
+            &standalone,
+            &spaces,
+            &folders,
+            &feeds,
+            &prepared,
+        );
+
+        assert_eq!(single_sort, baseline);
+        // Verify equal-timestamp/title order: standalone -> meeting -> external 15 -> external 16
+        let equal_sources: Vec<&EventSource> = single_sort
+            .iter()
+            .filter(|item| item.title == "Equal Slot")
+            .map(|item| &item.source)
+            .collect();
+        assert_eq!(
+            equal_sources,
+            vec![
+                &EventSource::Standalone(100),
+                &EventSource::NoteBlock {
+                    meeting_id: 43,
+                    is_enhanced: false,
+                    block_idx: 0,
+                },
+                &EventSource::External {
+                    event_id: 15,
+                    feed_id: 1,
+                    linked_meeting_id: None,
+                },
+                &EventSource::External {
+                    event_id: 16,
+                    feed_id: 1,
+                    linked_meeting_id: None,
+                },
+            ]
+        );
+        // Verify deleted-meeting linked event rendered
+        assert!(single_sort.iter().any(|item| matches!(
+            item.source,
+            EventSource::External {
+                event_id: 11,
+                linked_meeting_id: Some(999),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn collect_scheduled_home_items_with_external_handles_empty_and_disabled_feeds() {
+        let spaces = vec![sample_space(1, "Work", 1)];
+        let meetings = vec![make_test_meeting(
+            1,
+            "Standup",
+            "@event [2026-06-10 09:00-09:30] Standup",
+            "",
+            1,
+            None,
+        )];
+        let disabled_feeds = vec![CalendarFeedRecord {
+            id: 1,
+            name: "Disabled".to_string(),
+            url: "https://example.com/disabled.ics".to_string(),
+            color: 1,
+            enabled: false,
+            last_synced_at: 0,
+            last_error: String::new(),
+            space_id: None,
+        }];
+        let prepared = prepare_external_calendar_events(vec![ExternalCalendarEventSummary {
+            id: 10,
+            feed_id: 1,
+            title: "Hidden".to_string(),
+            schedule_tag: "2026-06-10 10:00-11:00".to_string(),
+            linked_meeting_id: Some(1),
+        }]);
+
+        let native_only = collect_scheduled_home_items(&meetings, &[], &spaces, &[]);
+        assert_eq!(
+            collect_scheduled_home_items_with_external(
+                &meetings,
+                &[],
+                &spaces,
+                &[],
+                &disabled_feeds,
+                &[],
+            ),
+            native_only
+        );
+        assert_eq!(
+            collect_scheduled_home_items_with_external(
+                &meetings,
+                &[],
+                &spaces,
+                &[],
+                &disabled_feeds,
+                &prepared,
+            ),
+            native_only
+        );
+    }
+
+    #[test]
+    fn collect_scheduled_home_items_with_external_scales_at_2k_meetings_5k_external() {
+        let spaces = vec![sample_space(1, "Work", 1)];
+        let feeds = vec![CalendarFeedRecord {
+            id: 1,
+            name: "Work Cal".to_string(),
+            url: "https://example.com/work.ics".to_string(),
+            color: 2,
+            enabled: true,
+            last_synced_at: 0,
+            last_error: String::new(),
+            space_id: Some(1),
+        }];
+        let meetings: Vec<MeetingRecord> = (1..=2_000i64)
+            .map(|id| {
+                let day = ((id - 1) % 28) + 1;
+                let hour = (id % 12) + 8;
+                make_test_meeting(
+                    id,
+                    &format!("Meeting {id}"),
+                    &format!("@event [2026-06-{day:02} {hour:02}:00-{hour:02}:30] Meeting {id}"),
+                    "",
+                    1,
+                    None,
+                )
+            })
+            .collect();
+        let raw_external: Vec<ExternalCalendarEventSummary> = (1..=5_000i64)
+            .map(|id| {
+                let day = ((id - 1) % 28) + 1;
+                let hour = (id % 12) + 8;
+                let linked_meeting_id = if id <= 1_000 {
+                    Some(id) // live meeting -> deduped
+                } else if id <= 1_500 {
+                    Some(100_000 + id) // deleted meeting -> kept
+                } else {
+                    None
+                };
+                ExternalCalendarEventSummary {
+                    id,
+                    feed_id: 1,
+                    title: format!("External {id}"),
+                    schedule_tag: format!("2026-06-{day:02} {hour:02}:15-{hour:02}:45"),
+                    linked_meeting_id,
+                }
+            })
+            .collect();
+        let prepared = prepare_external_calendar_events(raw_external);
+
+        let started = std::time::Instant::now();
+        let items = collect_scheduled_home_items_with_external(
+            &meetings,
+            &[],
+            &spaces,
+            &[],
+            &feeds,
+            &prepared,
+        );
+        let elapsed = started.elapsed();
+
+        // 2,000 native meeting events + 4,000 unlinked/deleted-link external events
+        assert_eq!(items.len(), 6_000);
+        assert!(
+            items
+                .windows(2)
+                .all(|w| scheduled_item_sort_cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater),
+            "merged scheduled items must be sorted"
+        );
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_millis(25)
+        };
+        assert!(
+            elapsed < budget,
+            "rebuild at 2k meetings + 5k external events took {elapsed:?}, expected < {budget:?}"
+        );
     }
 }
