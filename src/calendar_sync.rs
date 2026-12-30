@@ -5,6 +5,7 @@
 //!   so Coming Up continues working seamlessly offline.
 
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -503,7 +504,364 @@ pub fn parse_ics(raw: &str) -> FetchedIcsFeed {
     FetchedIcsFeed { cal_name, events }
 }
 
-/// Fetch an `.ics` feed from an `https://`, `http://`, `webcal://`, or local file path.
+const MAX_ICS_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    if ip.is_unspecified()
+        || a == 0 // 0.0.0.0/8 ("this network", RFC 1122)
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+        || ip.is_link_local() // 169.254.0.0/16
+        || ip.is_multicast() // 224.0.0.0/4
+        || ip.is_broadcast() // 255.255.255.255
+        || ip.is_documentation() // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
+        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT / Shared Address Space)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF Protocol Assignments)
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 (Benchmarking)
+        || a >= 240
+    // 240.0.0.0/4 (Reserved for future use)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    if ip.to_ipv4().is_some() {
+        // Covers ::, ::1, and deprecated IPv4-compatible ::/96.
+        return false;
+    }
+    let segs = ip.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the last 32 bits.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unique_local() // fc00::/7
+        || ip.is_unicast_link_local() // fe80::/10
+        || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (deprecated site-local)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+    // 2001:db8::/32 (documentation)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+#[derive(Debug, Default)]
+struct PublicIpResolver {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+}
+
+impl ureq::unversioned::resolver::Resolver for PublicIpResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.inner.resolve(uri, config, timeout)?;
+        for addr in addrs.iter() {
+            if !is_public_ip(addr.ip()) {
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked non-public IP address: {}", addr.ip()),
+                )));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = input.split_at(prefix.len());
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+fn validate_https_url(raw_url: &str) -> Result<ureq::http::Uri, String> {
+    let without_fragment = raw_url.split('#').next().unwrap_or(raw_url);
+    if strip_ascii_prefix_ignore_case(without_fragment, "https://").is_none() {
+        return Err("Only https:// calendar feed URLs are allowed".to_string());
+    }
+    let uri: ureq::http::Uri = without_fragment
+        .parse()
+        .map_err(|_| "Invalid calendar feed URL".to_string())?;
+
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| "Calendar feed URL must use https://".to_string())?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("Only https:// calendar feed URLs are allowed".to_string());
+    }
+
+    let host = uri
+        .host()
+        .ok_or_else(|| "Calendar feed URL is missing a host".to_string())?;
+    if host.is_empty() {
+        return Err("Calendar feed URL is missing a host".to_string());
+    }
+
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip_candidate = unbracketed.split('%').next().unwrap_or(unbracketed);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>()
+        && !is_public_ip(ip)
+    {
+        return Err(format!(
+            "Calendar feed host resolves to a non-public IP address ({ip})"
+        ));
+    }
+
+    Ok(uri)
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some(colon_idx) = s.find(':') else {
+        return false;
+    };
+    if colon_idx == 0 {
+        return false;
+    }
+    let scheme = &s[..colon_idx];
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn resolve_redirect_url(current: &ureq::http::Uri, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("Redirect response missing Location header".to_string());
+    }
+    let loc = loc.split('#').next().unwrap_or(loc);
+
+    let candidate = if loc.starts_with("//") {
+        format!("https:{loc}")
+    } else if has_uri_scheme(loc) {
+        loc.to_string()
+    } else {
+        let authority = current
+            .authority()
+            .ok_or_else(|| "Current calendar feed URL is missing a host".to_string())?;
+        if loc.starts_with('/') {
+            format!("https://{authority}{loc}")
+        } else if loc.starts_with('?') {
+            format!("https://{authority}{}{loc}", current.path())
+        } else {
+            let base_path = current.path();
+            let dir = match base_path.rfind('/') {
+                Some(idx) => &base_path[..=idx],
+                None => "/",
+            };
+            format!("https://{authority}{dir}{loc}")
+        }
+    };
+
+    let validated = validate_https_url(&candidate)?;
+    Ok(validated.to_string())
+}
+
+enum FetchStepResponse {
+    Redirect(String),
+    Body(String),
+}
+
+fn fetch_https_with_redirects<F>(initial_url: &str, mut fetch_once: F) -> Result<String, String>
+where
+    F: FnMut(&str) -> Result<FetchStepResponse, String>,
+{
+    let mut current_uri = validate_https_url(initial_url)?;
+    let mut current_url = current_uri.to_string();
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        match fetch_once(&current_url)? {
+            FetchStepResponse::Body(body) => return Ok(body),
+            FetchStepResponse::Redirect(location) => {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err("Too many redirects while fetching calendar feed".to_string());
+                }
+                current_url = resolve_redirect_url(&current_uri, &location)?;
+                current_uri = validate_https_url(&current_url)?;
+            }
+        }
+    }
+
+    Err("Too many redirects while fetching calendar feed".to_string())
+}
+
+fn fetch_https_ics_body(initial_url: &str) -> Result<String, String> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .https_only(true)
+        .max_redirects(0)
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicIpResolver::default(),
+    );
+
+    fetch_https_with_redirects(initial_url, |url| {
+        let mut resp = agent
+            .get(url)
+            .header("User-Agent", "Komma/1.0 (iCalendar)")
+            .call()
+            .map_err(|e| format!("Could not fetch feed: {e}"))?;
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Redirect response missing valid Location header".to_string())?
+                .to_string();
+            return Ok(FetchStepResponse::Redirect(location));
+        }
+
+        let mut bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_ICS_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed reading calendar feed: {e}"))?;
+
+        if bytes.len() as u64 > MAX_ICS_BYTES {
+            return Err("Calendar feed exceeds 8 MiB size limit".to_string());
+        }
+
+        let body = String::from_utf8(bytes)
+            .map_err(|e| format!("Failed reading calendar feed: {e}"))?;
+        Ok(FetchStepResponse::Body(body))
+    })
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn file_uri_to_path(uri: &str) -> Result<PathBuf, String> {
+    let rest = strip_ascii_prefix_ignore_case(uri, "file://")
+        .ok_or_else(|| "Invalid file:// URI".to_string())?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+
+    let raw_path = if let Some(after_localhost) = strip_ascii_prefix_ignore_case(rest, "localhost/")
+    {
+        format!("/{after_localhost}")
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else if is_windows_drive_prefix(rest) {
+        rest.to_string()
+    } else {
+        return Err("Remote hosts are not supported in file:// URIs".to_string());
+    };
+
+    let decoded = percent_decode_utf8(&raw_path);
+    let normalized = if let Some(stripped) = decoded.strip_prefix('/')
+        && is_windows_drive_prefix(stripped)
+    {
+        stripped
+    } else {
+        decoded.as_str()
+    };
+
+    if normalized.is_empty() {
+        return Err("Local .ics file path is empty".to_string());
+    }
+    Ok(PathBuf::from(normalized))
+}
+
+fn read_local_ics_file(path: &Path) -> Result<String, String> {
+    // Check metadata before opening so special files like Unix FIFOs do not block on open().
+    let pre_meta = std::fs::metadata(path)
+        .map_err(|e| format!("Could not read local .ics file: {e}"))?;
+    if !pre_meta.is_file() {
+        return Err("Local .ics path must be a regular file".to_string());
+    }
+    if pre_meta.len() > MAX_ICS_BYTES {
+        return Err("Local .ics file exceeds 8 MiB size limit".to_string());
+    }
+
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Could not read local .ics file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not read local .ics file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Local .ics path must be a regular file".to_string());
+    }
+    if meta.len() > MAX_ICS_BYTES {
+        return Err("Local .ics file exceeds 8 MiB size limit".to_string());
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_ICS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read local .ics file: {e}"))?;
+
+    if bytes.len() as u64 > MAX_ICS_BYTES {
+        return Err("Local .ics file exceeds 8 MiB size limit".to_string());
+    }
+
+    String::from_utf8(bytes).map_err(|e| format!("Could not read local .ics file: {e}"))
+}
+
+/// Fetch an `.ics` feed from an `https://`, `webcal://`, `webcals://`, or local file path.
 pub fn fetch_ics_feed(raw_url: &str) -> Result<FetchedIcsFeed, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -511,45 +869,27 @@ pub fn fetch_ics_feed(raw_url: &str) -> Result<FetchedIcsFeed, String> {
     }
 
     // Local file path or file:// URL (100% offline!)
-    if let Some(file_path) = trimmed.strip_prefix("file://") {
-        let p = file_path.trim_start_matches('/');
-        let text = std::fs::read_to_string(p)
-            .or_else(|_| std::fs::read_to_string(file_path))
-            .map_err(|e| format!("Could not read local .ics file: {e}"))?;
+    if strip_ascii_prefix_ignore_case(trimmed, "file://").is_some() {
+        let path = file_uri_to_path(trimmed)?;
+        let text = read_local_ics_file(&path)?;
         return Ok(parse_ics(&text));
     }
     if Path::new(trimmed).exists() {
-        let text = std::fs::read_to_string(trimmed)
-            .map_err(|e| format!("Could not read local .ics file: {e}"))?;
+        let text = read_local_ics_file(Path::new(trimmed))?;
         return Ok(parse_ics(&text));
     }
 
-    let url = if let Some(rest) = trimmed.strip_prefix("webcal://") {
+    let url = if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "webcal://") {
         format!("https://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("webcals://") {
+    } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "webcals://") {
         format!("https://{rest}")
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
+    } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "https://") {
+        format!("https://{rest}")
     } else {
         return Err("Enter an https://, webcal://, or local .ics file path".to_string());
     };
 
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build();
-    let agent: ureq::Agent = config.into();
-    let mut resp = agent
-        .get(&url)
-        .header("User-Agent", "Komma/1.0 (iCalendar)")
-        .call()
-        .map_err(|e| format!("Could not fetch feed: {e}"))?;
-
-    let mut body = String::new();
-    resp.body_mut()
-        .as_reader()
-        .take(8 * 1024 * 1024)
-        .read_to_string(&mut body)
-        .map_err(|e| format!("Failed reading calendar feed: {e}"))?;
+    let body = fetch_https_ics_body(&url)?;
 
     if !body.contains("BEGIN:VCALENDAR") {
         return Err("Response is not a valid iCalendar (.ics) feed".to_string());
@@ -619,4 +959,285 @@ pub fn open_with_os(target: &str) -> Result<(), String> {
             .map_err(|e| format!("Could not open target: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_path(suffix: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "komma_cal_sync_test_{}_{}_{}",
+            std::process::id(),
+            id,
+            suffix
+        ))
+    }
+
+    const SAMPLE_ICS: &str = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+X-WR-CALNAME:Test Calendar\r\n\
+BEGIN:VEVENT\r\n\
+UID:evt-1@example.com\r\n\
+DTSTART:20260501T100000Z\r\n\
+DTEND:20260501T110000Z\r\n\
+SUMMARY:Team Sync\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    #[test]
+    fn rejects_cleartext_http_urls() {
+        for url in [
+            "http://example.com/calendar.ics",
+            "HTTP://example.com/calendar.ics",
+            "http://127.0.0.1:8080/calendar.ics",
+            "ftp://example.com/calendar.ics",
+        ] {
+            let err = fetch_ics_feed(url).expect_err(&format!("expected {url} to be rejected"));
+            assert!(
+                err.contains("https://"),
+                "expected clear https:// guidance for {url}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_loopback_private_link_local_and_mapped_ips() {
+        let blocked = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+        ];
+        for ip_str in blocked {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected {ip_str} to be blocked");
+        }
+
+        let allowed = [
+            "93.184.216.34",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "::ffff:93.184.216.34",
+            "64:ff9b::93.184.216.34",
+        ];
+        for ip_str in allowed {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_public_ip(ip), "expected {ip_str} to be allowed");
+        }
+    }
+
+    #[test]
+    fn fetch_ics_feed_rejects_loopback_and_private_ip_urls() {
+        for url in [
+            "https://127.0.0.1/cal.ics",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/cal.ics",
+            "https://[::1]/cal.ics",
+            "https://[::ffff:127.0.0.1]/cal.ics",
+            "https://[::ffff:169.254.169.254]/cal.ics",
+            "webcal://127.0.0.1/cal.ics",
+            "webcals://10.0.0.1/cal.ics",
+        ] {
+            let err = fetch_ics_feed(url).expect_err(&format!("expected {url} to be rejected"));
+            assert!(
+                err.contains("non-public IP"),
+                "expected non-public IP error for {url}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_https_to_http_and_private_ip_redirects() {
+        let err = fetch_https_with_redirects("https://example.com/feed.ics", |url| {
+            assert_eq!(url, "https://example.com/feed.ics");
+            Ok(FetchStepResponse::Redirect(
+                "http://example.com/downgraded.ics".to_string(),
+            ))
+        })
+        .expect_err("expected https -> http redirect to be rejected");
+        assert!(err.contains("https://"), "unexpected error: {err}");
+
+        let err = fetch_https_with_redirects("https://example.com/feed.ics", |_| {
+            Ok(FetchStepResponse::Redirect(
+                "https://169.254.169.254/latest/meta-data/".to_string(),
+            ))
+        })
+        .expect_err("expected redirect to metadata IP to be rejected");
+        assert!(err.contains("non-public IP"), "unexpected error: {err}");
+
+        let err = fetch_https_with_redirects("https://example.com/feed.ics", |_| {
+            Ok(FetchStepResponse::Redirect(
+                "https://[::1]/secret.ics".to_string(),
+            ))
+        })
+        .expect_err("expected redirect to IPv6 loopback to be rejected");
+        assert!(err.contains("non-public IP"), "unexpected error: {err}");
+
+        let err = fetch_https_with_redirects("https://example.com/feed.ics", |_| {
+            Ok(FetchStepResponse::Redirect("file:///etc/passwd".to_string()))
+        })
+        .expect_err("expected redirect to file:// to be rejected");
+        assert!(err.contains("https://"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn follows_valid_https_and_relative_redirects_up_to_hop_limit() {
+        let mut seen = Vec::new();
+        let body = fetch_https_with_redirects("https://example.com/calendars/a.ics", |url| {
+            seen.push(url.to_string());
+            match seen.len() {
+                1 => Ok(FetchStepResponse::Redirect("/v2/b.ics".to_string())),
+                2 => Ok(FetchStepResponse::Redirect("c.ics".to_string())),
+                3 => Ok(FetchStepResponse::Redirect(
+                    "//cdn.example.com/final.ics".to_string(),
+                )),
+                _ => Ok(FetchStepResponse::Body(SAMPLE_ICS.to_string())),
+            }
+        })
+        .expect("expected valid HTTPS redirects to succeed");
+
+        assert_eq!(body, SAMPLE_ICS);
+        assert_eq!(
+            seen,
+            vec![
+                "https://example.com/calendars/a.ics",
+                "https://example.com/v2/b.ics",
+                "https://example.com/v2/c.ics",
+                "https://cdn.example.com/final.ics",
+            ]
+        );
+
+        let err = fetch_https_with_redirects("https://example.com/loop.ics", |_| {
+            Ok(FetchStepResponse::Redirect("/loop.ics".to_string()))
+        })
+        .expect_err("expected redirect loop to fail after MAX_REDIRECT_HOPS");
+        assert!(err.contains("Too many redirects"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn local_file_reads_succeed_within_limit_and_reject_oversized_or_non_regular() {
+        // Valid regular file (both raw path and file:// URI)
+        let valid_path = unique_temp_path("valid.ics");
+        std::fs::write(&valid_path, SAMPLE_ICS).unwrap();
+
+        let feed = fetch_ics_feed(valid_path.to_str().unwrap())
+            .expect("expected valid local .ics file to succeed");
+        assert_eq!(feed.cal_name.as_deref(), Some("Test Calendar"));
+        assert_eq!(feed.events.len(), 1);
+        assert_eq!(feed.events[0].title, "Team Sync");
+
+        let file_uri = if cfg!(windows) {
+            format!("file:///{}", valid_path.to_string_lossy().replace('\\', "/"))
+        } else {
+            format!("file://{}", valid_path.to_string_lossy())
+        };
+        let feed_via_uri =
+            fetch_ics_feed(&file_uri).expect("expected valid file:// URI to succeed");
+        assert_eq!(feed_via_uri.events.len(), 1);
+        let _ = std::fs::remove_file(&valid_path);
+
+        // Oversized regular file (> 8 MiB)
+        let oversized_path = unique_temp_path("oversized.ics");
+        {
+            let mut f = std::fs::File::create(&oversized_path).unwrap();
+            let chunk = vec![b'A'; 64 * 1024];
+            for _ in 0..128 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"X").unwrap(); // 8 MiB + 1 byte
+        }
+        let err = fetch_ics_feed(oversized_path.to_str().unwrap())
+            .expect_err("expected > 8 MiB local file to be rejected");
+        assert!(err.contains("8 MiB"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&oversized_path);
+
+        // Directory (non-regular file)
+        let dir_path = unique_temp_path("dir");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let err = fetch_ics_feed(dir_path.to_str().unwrap())
+            .expect_err("expected directory to be rejected");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir(&dir_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unix_fifo_without_blocking() {
+        let fifo_path = unique_temp_path("pipe.ics");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success());
+
+        let err = fetch_ics_feed(fifo_path.to_str().unwrap())
+            .expect_err("expected FIFO to be rejected");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_file(&fifo_path);
+    }
+
+    #[test]
+    fn public_ip_resolver_blocks_localhost_resolution() {
+        use ureq::unversioned::resolver::Resolver;
+        use ureq::unversioned::transport::NextTimeout;
+
+        let uri: ureq::http::Uri = "https://localhost/cal.ics".parse().unwrap();
+        let config = ureq::config::Config::default();
+        let err = PublicIpResolver::default()
+            .resolve(&uri, &config, NextTimeout::default())
+            .expect_err("expected localhost resolution to be blocked");
+        assert!(
+            err.to_string().contains("Blocked non-public IP address"),
+            "unexpected resolver error: {err}"
+        );
+
+        let fetch_err = fetch_ics_feed("https://localhost/cal.ics")
+            .expect_err("expected https://localhost/cal.ics to be blocked");
+        assert!(
+            fetch_err.contains("Blocked non-public IP address"),
+            "unexpected fetch_ics_feed error: {fetch_err}"
+        );
+    }
+
+    #[test]
+    fn normalizes_file_uris_for_unix_and_windows() {
+        assert_eq!(
+            file_uri_to_path("file:///tmp/my%20cal.ics").unwrap(),
+            PathBuf::from("/tmp/my cal.ics")
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/tmp/cal.ics").unwrap(),
+            PathBuf::from("/tmp/cal.ics")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///C:/Users/Alice/cal.ics").unwrap(),
+            PathBuf::from("C:/Users/Alice/cal.ics")
+        );
+        assert!(file_uri_to_path("file://evil.example/share/cal.ics").is_err());
+    }
 }
