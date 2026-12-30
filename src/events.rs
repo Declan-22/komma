@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, Timelike};
 
 use crate::persist::{
-    CalendarFeedRecord, ExternalCalendarEventRecord, FolderRecord, MeetingRecord, SpaceRecord,
+    CalendarFeedRecord, ExternalCalendarEventSummary, FolderRecord, MeetingRecord, SpaceRecord,
     StandaloneEventRecord,
 };
 
@@ -973,7 +973,7 @@ pub fn collect_scheduled_home_items(
 /// `meetings`) is skipped here so Upcoming shows the real note-backed `@event` once with zero duplicates.
 pub fn append_external_calendar_items(
     feeds: &[CalendarFeedRecord],
-    external_events: &[ExternalCalendarEventRecord],
+    external_events: &[ExternalCalendarEventSummary],
     meetings: &[MeetingRecord],
     scheduled: &mut Vec<HomeEventItem>,
 ) {
@@ -3025,5 +3025,85 @@ mod tests {
         meetings[1].raw_notes = "No longer an event".to_string();
         upsert_scheduled_items_for_meeting(&mut cache, &mut index, &meetings[1], &spaces, &folders);
         assert_parity(&cache, &index, &meetings, &standalone);
+    }
+
+    #[test]
+    fn append_external_calendar_items_dedups_linked_meetings_and_preserves_sort_order() {
+        let feeds = vec![
+            CalendarFeedRecord {
+                id: 1,
+                name: "Work".to_string(),
+                url: "https://example.com/work.ics".to_string(),
+                color: 2,
+                enabled: true,
+                last_synced_at: 0,
+                last_error: String::new(),
+                space_id: Some(1),
+            },
+            CalendarFeedRecord {
+                id: 2,
+                name: "Disabled".to_string(),
+                url: "https://example.com/disabled.ics".to_string(),
+                color: 3,
+                enabled: false,
+                last_synced_at: 0,
+                last_error: String::new(),
+                space_id: None,
+            },
+        ];
+        let meetings = vec![make_test_meeting(
+            42,
+            "Linked Sync",
+            "@event [2026-06-10 09:00-09:30] Linked Sync",
+            "",
+            1,
+            None,
+        )];
+        let external_events = vec![
+            ExternalCalendarEventSummary {
+                id: 10,
+                feed_id: 1,
+                title: "Afternoon Review".to_string(),
+                schedule_tag: "2026-06-10 14:00-15:00".to_string(),
+                linked_meeting_id: None,
+            },
+            ExternalCalendarEventSummary {
+                id: 11,
+                feed_id: 1,
+                title: "Linked Sync".to_string(),
+                schedule_tag: "2026-06-10 09:00-09:30".to_string(),
+                linked_meeting_id: Some(42),
+            },
+            ExternalCalendarEventSummary {
+                id: 12,
+                feed_id: 1,
+                title: "Morning Standup".to_string(),
+                schedule_tag: "2026-06-10 08:30-09:00".to_string(),
+                linked_meeting_id: None,
+            },
+            ExternalCalendarEventSummary {
+                id: 13,
+                feed_id: 2,
+                title: "Disabled Feed Event".to_string(),
+                schedule_tag: "2026-06-10 08:00-08:30".to_string(),
+                linked_meeting_id: None,
+            },
+        ];
+
+        let mut scheduled = Vec::new();
+        append_external_calendar_items(&feeds, &external_events, &meetings, &mut scheduled);
+
+        let titles: Vec<&str> = scheduled.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["Morning Standup", "Afternoon Review"]);
+        assert_eq!(
+            scheduled[0].source,
+            EventSource::External {
+                event_id: 12,
+                feed_id: 1,
+                linked_meeting_id: None,
+            }
+        );
+        assert_eq!(scheduled[0].container_name.as_deref(), Some("Work"));
+        assert_eq!(scheduled[0].container_color, Some(2));
     }
 }

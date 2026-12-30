@@ -58,7 +58,7 @@ use super::settings_modal::{
 use super::voice_typing_hud::{VoiceTypingHudMode, VoiceTypingHudView};
 use crate::calendar_sync;
 use crate::persist::{
-    CalendarFeedRecord, ExternalCalendarEventRecord, VoiceTypingHistoryEntry,
+    CalendarFeedRecord, ExternalCalendarEventSummary, VoiceTypingHistoryEntry,
     VoiceTypingReplacement,
 };
 use crate::voice_typing::{
@@ -847,7 +847,7 @@ pub struct RootView {
     rep_value_input: TextFieldState,
     rep_focus_field: RepField,
     calendar_feeds: Vec<CalendarFeedRecord>,
-    external_calendar_events: Vec<ExternalCalendarEventRecord>,
+    external_calendar_events: Vec<ExternalCalendarEventSummary>,
     cal_feed_name_input: TextFieldState,
     cal_feed_url_input: TextFieldState,
     cal_feed_focus: CalFeedField,
@@ -935,6 +935,19 @@ pub struct RootView {
     license_error: Option<String>,
     license_last_error: Option<String>,
     license_timer_task: Option<gpui::Task<()>>,
+}
+
+fn link_external_event_in_memory(
+    events: &mut [ExternalCalendarEventSummary],
+    event_id: i64,
+    meeting_id: i64,
+) -> bool {
+    if let Some(ev) = events.iter_mut().find(|ev| ev.id == event_id) {
+        ev.linked_meeting_id = Some(meeting_id);
+        true
+    } else {
+        false
+    }
 }
 
 impl RootView {
@@ -7621,7 +7634,11 @@ impl RootView {
         if let Some(f) = self.calendar_feeds.iter_mut().find(|f| f.id == id) {
             f.enabled = enabled;
         }
-        self.external_calendar_events = self.store.list_external_calendar_events();
+        if enabled {
+            self.external_calendar_events = self.store.list_external_calendar_events();
+        } else {
+            self.external_calendar_events.retain(|ev| ev.feed_id != id);
+        }
         self.mark_home_events_dirty();
         cx.notify();
     }
@@ -7629,7 +7646,7 @@ impl RootView {
     pub fn delete_calendar_feed(&mut self, id: i64, cx: &mut Context<Self>) {
         self.store.delete_calendar_feed(id);
         self.calendar_feeds.retain(|f| f.id != id);
-        self.external_calendar_events = self.store.list_external_calendar_events();
+        self.external_calendar_events.retain(|ev| ev.feed_id != id);
         self.mark_home_events_dirty();
         cx.notify();
     }
@@ -7802,7 +7819,7 @@ impl RootView {
         );
         self.meetings = self.store.meetings();
         self.store.link_external_event_to_meeting(event_id, mid);
-        self.external_calendar_events = self.store.list_external_calendar_events();
+        link_external_event_in_memory(&mut self.external_calendar_events, event_id, mid);
         self.mark_home_events_dirty();
         self.open_or_focus(TabTarget::Meeting(mid), cx);
     }
@@ -22300,6 +22317,188 @@ mod tests {
             })
             .detach();
         });
+    }
+
+    #[test]
+    fn regression_external_calendar_incremental_updates_avoid_full_reload() {
+        let src = include_str!("root.rs");
+        let tests_start = src
+            .find("#[cfg(test)]")
+            .expect("test module must exist in root.rs");
+        let prod = &src[..tests_start];
+
+        let extract_fn = |sig: &str| -> &str {
+            let start = prod
+                .find(sig)
+                .unwrap_or_else(|| panic!("missing function signature: {sig}"));
+            let rest = &prod[start..];
+            let end = rest[1..]
+                .find("\n    pub fn ")
+                .or_else(|| rest[1..].find("\n    fn "))
+                .map(|i| i + 1)
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+
+        let link_fn = extract_fn("pub fn open_or_create_note_for_external_event(");
+        assert!(
+            !link_fn.contains("list_external_calendar_events"),
+            "Regression: open_or_create_note_for_external_event must update linked_meeting_id in memory instead of calling list_external_calendar_events"
+        );
+        assert!(
+            link_fn.contains("link_external_event_in_memory("),
+            "open_or_create_note_for_external_event should update self.external_calendar_events in memory"
+        );
+
+        let delete_fn = extract_fn("pub fn delete_calendar_feed(");
+        assert!(
+            !delete_fn.contains("list_external_calendar_events"),
+            "Regression: delete_calendar_feed must use retain instead of calling list_external_calendar_events"
+        );
+        assert!(
+            delete_fn.contains("self.external_calendar_events.retain("),
+            "delete_calendar_feed must retain non-matching feed_id entries in memory"
+        );
+
+        let toggle_fn = extract_fn("pub fn toggle_calendar_feed_enabled(");
+        assert!(
+            toggle_fn.contains("if enabled")
+                && toggle_fn.contains("self.external_calendar_events.retain("),
+            "toggle_calendar_feed_enabled must reload only when enabling and use retain when disabling"
+        );
+    }
+
+    #[test]
+    fn external_calendar_incremental_link_toggle_and_delete_behavior() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+            let feed_a = store.create_calendar_feed("Work", "https://example.com/a.ics", 1);
+            let feed_b = store.create_calendar_feed("Personal", "https://example.com/b.ics", 2);
+            store.replace_external_events_for_feed(
+                feed_a.id,
+                &[
+                    (
+                        "uid-a1".into(),
+                        "Design Review".into(),
+                        "2026-06-15 10:00-11:00".into(),
+                        "Room A".into(),
+                        "Long description A".into(),
+                    ),
+                    (
+                        "uid-a2".into(),
+                        "Sprint Demo".into(),
+                        "2026-06-15 15:00-16:00".into(),
+                        "Room B".into(),
+                        "Long description B".into(),
+                    ),
+                ],
+            );
+            store.replace_external_events_for_feed(
+                feed_b.id,
+                &[(
+                    "uid-b1".into(),
+                    "Dentist".into(),
+                    "2026-06-16 09:00-09:30".into(),
+                    "Clinic".into(),
+                    "Bring card".into(),
+                )],
+            );
+
+            let view = cx.new(|cx| RootView::new(cx, store));
+            view.update(cx, |root, cx| {
+                assert_eq!(root.external_calendar_events.len(), 3);
+
+                // 1) Link single external event to a new note -> updates in memory without full reload
+                let ev = root
+                    .external_calendar_events
+                    .iter()
+                    .find(|e| e.title == "Design Review")
+                    .cloned()
+                    .expect("Design Review event");
+                root.open_or_create_note_for_external_event(
+                    ev.id,
+                    ev.feed_id,
+                    None,
+                    ev.title.clone(),
+                    EventSchedule::parse(&ev.schedule_tag),
+                    cx,
+                );
+                let updated = root
+                    .external_calendar_events
+                    .iter()
+                    .find(|e| e.id == ev.id)
+                    .expect("linked event still present");
+                let linked_mid = updated
+                    .linked_meeting_id
+                    .expect("linked_meeting_id updated in memory");
+                // Rebuilding Home schedule must hide the duplicate external row
+                root.rebuild_home_scheduled_cache();
+                assert!(
+                    !root.home_scheduled_cache.iter().any(|item| matches!(
+                        item.source,
+                        EventSource::External { event_id, .. } if event_id == ev.id
+                    )),
+                    "linked external event should be hidden from Home schedule"
+                );
+                assert!(
+                    root.meetings.iter().any(|m| m.id == linked_mid),
+                    "linked meeting must exist in root.meetings"
+                );
+
+                // 2) Disabling feed_a removes its events in memory while keeping feed_b
+                root.toggle_calendar_feed_enabled(feed_a.id, false, cx);
+                assert_eq!(root.external_calendar_events.len(), 1);
+                assert_eq!(root.external_calendar_events[0].feed_id, feed_b.id);
+
+                // 3) Re-enabling feed_a reloads its events including the persisted link
+                root.toggle_calendar_feed_enabled(feed_a.id, true, cx);
+                assert_eq!(root.external_calendar_events.len(), 3);
+                let reloaded = root
+                    .external_calendar_events
+                    .iter()
+                    .find(|e| e.id == ev.id)
+                    .expect("reloaded event");
+                assert_eq!(reloaded.linked_meeting_id, Some(linked_mid));
+
+                // 4) Deleting feed_b removes its events in memory while keeping feed_a
+                root.delete_calendar_feed(feed_b.id, cx);
+                assert_eq!(root.external_calendar_events.len(), 2);
+                assert!(root
+                    .external_calendar_events
+                    .iter()
+                    .all(|e| e.feed_id == feed_a.id));
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn link_external_event_in_memory_under_1ms_at_10k_events() {
+        let mut events: Vec<ExternalCalendarEventSummary> = (1..=10_000i64)
+            .map(|id| ExternalCalendarEventSummary {
+                id,
+                feed_id: (id % 5) + 1,
+                title: format!("Event {id}"),
+                schedule_tag: "2026-06-15 10:00-11:00".to_string(),
+                linked_meeting_id: None,
+            })
+            .collect();
+
+        let started = Instant::now();
+        let found = link_external_event_in_memory(&mut events, 9_999, 777);
+        let elapsed = started.elapsed();
+
+        assert!(found);
+        assert_eq!(events[9_998].linked_meeting_id, Some(777));
+        assert!(
+            elapsed < Duration::from_millis(1),
+            "in-memory link update at 10k events took {elapsed:?}, expected < 1ms"
+        );
     }
 }
 
