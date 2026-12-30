@@ -197,16 +197,20 @@ pub struct CalendarFeedRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalCalendarEventRecord {
+pub struct ExternalCalendarEventSummary {
     pub id: i64,
     pub feed_id: i64,
-    pub uid: String,
     pub title: String,
     pub schedule_tag: String,
-    pub location: String,
-    pub description: String,
     pub linked_meeting_id: Option<i64>,
 }
+
+const LIST_EXTERNAL_CALENDAR_EVENTS_SQL: &str =
+    "SELECT e.id, e.feed_id, e.title, e.schedule_tag, e.linked_meeting_id
+     FROM external_calendar_events e
+     INNER JOIN calendar_feeds f ON f.id = e.feed_id
+     WHERE f.enabled != 0
+     ORDER BY e.id ASC";
 
 const STARTUP_VACUUM_PAGES: usize = 200;
 const SHUTDOWN_VACUUM_PAGES: usize = 200;
@@ -569,7 +573,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_meetings_folder_id
                  ON meetings(folder_id);
              CREATE INDEX IF NOT EXISTS idx_folders_space_id
-                 ON folders(space_id);",
+                 ON folders(space_id);
+             CREATE INDEX IF NOT EXISTS idx_external_calendar_events_list
+                 ON external_calendar_events(id, feed_id, title, schedule_tag, linked_meeting_id);",
         )
         .expect("init komma db indexes");
 
@@ -1592,26 +1598,17 @@ impl Store {
             .execute("DELETE FROM calendar_feeds WHERE id = ?1", [id]);
     }
 
-    pub fn list_external_calendar_events(&self) -> Vec<ExternalCalendarEventRecord> {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT e.id, e.feed_id, e.uid, e.title, e.schedule_tag, e.location, e.description, e.linked_meeting_id
-             FROM external_calendar_events e
-             INNER JOIN calendar_feeds f ON f.id = e.feed_id
-             WHERE f.enabled != 0
-             ORDER BY e.id ASC",
-        ) else {
+    pub fn list_external_calendar_events(&self) -> Vec<ExternalCalendarEventSummary> {
+        let Ok(mut stmt) = self.conn.prepare(LIST_EXTERNAL_CALENDAR_EVENTS_SQL) else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map([], |r| {
-            Ok(ExternalCalendarEventRecord {
+            Ok(ExternalCalendarEventSummary {
                 id: r.get(0)?,
                 feed_id: r.get(1)?,
-                uid: r.get(2)?,
-                title: r.get(3)?,
-                schedule_tag: r.get(4)?,
-                location: r.get(5)?,
-                description: r.get(6)?,
-                linked_meeting_id: r.get(7)?,
+                title: r.get(2)?,
+                schedule_tag: r.get(3)?,
+                linked_meeting_id: r.get(4)?,
             })
         }) else {
             return Vec::new();
@@ -2000,6 +1997,7 @@ mod tests {
                 "idx_meetings_space_id",
                 "idx_meetings_folder_id",
                 "idx_folders_space_id",
+                "idx_external_calendar_events_list",
             ];
             let mut stmt = store
                 .conn
@@ -2543,6 +2541,90 @@ mod tests {
 
         assert_eq!(rec1.speaker_names, vec!["Carol", "Bob", "Alice"]);
         assert_eq!(rec2.speaker_names, vec!["Alice", "Bob"]);
+    }
+
+    #[test]
+    fn list_external_calendar_events_uses_slim_projection_and_covering_index() {
+        // Regression guard: query must not project unused uid, location, or description columns.
+        let sql_lower = LIST_EXTERNAL_CALENDAR_EVENTS_SQL.to_ascii_lowercase();
+        for forbidden in ["uid", "location", "description"] {
+            assert!(
+                !sql_lower.contains(forbidden),
+                "LIST_EXTERNAL_CALENDAR_EVENTS_SQL must not query unused column `{forbidden}`:\n{LIST_EXTERNAL_CALENDAR_EVENTS_SQL}"
+            );
+        }
+
+        let tmp = TempDb::new("ext_cal_covering");
+        let store = Store::open_at(&tmp.path);
+
+        let feed_enabled = store.create_calendar_feed("Work", "https://example.com/work.ics", 1);
+        let feed_disabled = store.create_calendar_feed("Old", "https://example.com/old.ics", 2);
+        store.set_calendar_feed_enabled(feed_disabled.id, false);
+
+        let large_desc = "D".repeat(2048);
+        let enabled_events: Vec<(String, String, String, String, String)> = (0..200)
+            .map(|i| {
+                (
+                    format!("uid-work-{i}@example.com"),
+                    format!("Work Event {i}"),
+                    format!("2026-06-{:02} 10:00-10:30", (i % 28) + 1),
+                    format!("Conference Room {i}"),
+                    large_desc.clone(),
+                )
+            })
+            .collect();
+        let disabled_events = vec![(
+            "uid-old-0@example.com".to_string(),
+            "Disabled Event".to_string(),
+            "2026-06-01 09:00-09:30".to_string(),
+            "Hidden Room".to_string(),
+            large_desc.clone(),
+        )];
+        store.replace_external_events_for_feed(feed_enabled.id, &enabled_events);
+        store.replace_external_events_for_feed(feed_disabled.id, &disabled_events);
+
+        // Verify EXPLAIN QUERY PLAN uses covering index without table scan or temp B-tree sort.
+        let plan = explain_plan(&store.conn, LIST_EXTERNAL_CALENDAR_EVENTS_SQL);
+        let plan_str = plan.join("\n");
+        assert!(
+            plan_str.contains("COVERING INDEX idx_external_calendar_events_list"),
+            "list_external_calendar_events must scan COVERING INDEX idx_external_calendar_events_list; got:\n{plan_str}"
+        );
+        assert!(
+            !plan_str.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "list_external_calendar_events must not use a temp B-tree for ORDER BY; got:\n{plan_str}"
+        );
+
+        // Verify returned rows only include enabled feeds in id ASC order.
+        let listed = store.list_external_calendar_events();
+        assert_eq!(listed.len(), 200);
+        assert!(listed.iter().all(|e| e.feed_id == feed_enabled.id));
+        assert!(listed.windows(2).all(|w| w[0].id < w[1].id));
+
+        // Verify uid, location, and description remain persisted and uid matching preserves linked_meeting_id.
+        let space_id = store.spaces()[0].id;
+        let mid = store.create_meeting(space_id, None, "Linked", 1700000000, "", 0, "", "");
+        store.link_external_event_to_meeting(listed[0].id, mid);
+
+        let (stored_uid, stored_loc, stored_desc): (String, String, String) = store
+            .conn
+            .query_row(
+                "SELECT uid, location, description FROM external_calendar_events WHERE id = ?1",
+                [listed[0].id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("read full row columns");
+        assert_eq!(stored_uid, "uid-work-0@example.com");
+        assert_eq!(stored_loc, "Conference Room 0");
+        assert_eq!(stored_desc.len(), 2048);
+
+        // Re-syncing the feed must preserve linked_meeting_id via uid match.
+        store.replace_external_events_for_feed(feed_enabled.id, &enabled_events[..2]);
+        let resynced = store.list_external_calendar_events();
+        assert_eq!(resynced.len(), 2);
+        assert_eq!(resynced[0].title, "Work Event 0");
+        assert_eq!(resynced[0].linked_meeting_id, Some(mid));
+        assert_eq!(resynced[1].linked_meeting_id, None);
     }
 
     #[cfg(unix)]
