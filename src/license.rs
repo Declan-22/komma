@@ -435,6 +435,22 @@ fn read_os_anchor() -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_security_stdin_cmd(blob: &str) -> String {
+    let mut escaped = String::with_capacity(blob.len());
+    for ch in blob.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            c => escaped.push(c),
+        }
+    }
+    format!(
+        "add-generic-password -U -s \"so.komma.desktop.anchor\" -a \"state\" -w \"{escaped}\"\n"
+    )
+}
+
 fn write_os_anchor(blob: &str) {
     #[cfg(target_os = "windows")]
     {
@@ -456,40 +472,74 @@ fn write_os_anchor(blob: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                "so.komma.desktop.anchor",
-                "-a",
-                "state",
-                "-w",
-                blob,
-            ])
-            .output();
+        use std::io::Write;
+        use std::process::Stdio;
+
+        if let Ok(mut child) = Command::new("security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let cmd = format_macos_security_stdin_cmd(blob);
+                let _ = stdin.write_all(cmd.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = blob;
+    }
+}
+
+fn persist_file_anchors(blob: &str) {
+    if let Some(path) = primary_anchor_path() {
+        if let Some(parent) = path.parent() {
+            let _ = crate::persist::ensure_private_dir(parent);
+        }
+        let _ = crate::persist::write_private_file(&path, blob.as_bytes());
+    }
+    if let Some(path) = secondary_anchor_path() {
+        // Do not tighten permissions on the shared parent directory (e.g. ~/.local/share);
+        // only enforce owner-only 0o600 permissions on the anchor file itself.
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = crate::persist::write_private_file(&path, blob.as_bytes());
     }
 }
 
 fn persist_all_anchors(state: &PersistedState) {
     let blob = encode_state_blob(state);
-    if let Some(path) = primary_anchor_path() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&path, &blob);
-    }
-    if let Some(path) = secondary_anchor_path() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&path, &blob);
-    }
+    persist_file_anchors(&blob);
     write_os_anchor(&blob);
+}
+
+fn harden_existing_file_anchors() {
+    if let Some(p) = primary_anchor_path() {
+        if let Some(parent) = p.parent() {
+            if parent.exists() {
+                crate::persist::harden_dir_permissions(parent);
+            }
+        }
+        if p.exists() {
+            crate::persist::harden_file_permissions(&p);
+        }
+    }
+    if let Some(p) = secondary_anchor_path() {
+        if p.exists() {
+            crate::persist::harden_file_permissions(&p);
+        }
+    }
 }
 
 fn load_and_reconcile() -> RuntimeLicense {
     let now = unix_now();
+    harden_existing_file_anchors();
     let mut raw_blobs: Vec<String> = Vec::new();
     if let Some(p) = primary_anchor_path() {
         if let Ok(s) = fs::read_to_string(p) {
@@ -1053,4 +1103,270 @@ pub fn deactivate_license_key() -> Result<LicenseSnapshot, String> {
     }
 
     Err(format!("Failed to deactivate license (HTTP {status_code})."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn with_isolated_xdg_and_umask<F: FnOnce(&std::path::Path)>(label: &str, f: F) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[cfg(target_os = "macos")]
+        type ModeT = u16;
+        #[cfg(not(target_os = "macos"))]
+        type ModeT = u32;
+
+        unsafe extern "C" {
+            fn umask(mask: ModeT) -> ModeT;
+        }
+
+        struct UmaskGuard(ModeT);
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    umask(self.0);
+                }
+            }
+        }
+
+        static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let _guard = crate::models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_umask = unsafe { umask(0o022) };
+        let _umask_guard = UmaskGuard(prev_umask);
+
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        let prev_home = std::env::var_os("HOME");
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_base = std::env::temp_dir().join(format!(
+            "komma_license_perm_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            n
+        ));
+        let tmp_home = tmp_base.join("home");
+        let tmp_xdg = tmp_base.join("xdg_data");
+        let _ = fs::remove_dir_all(&tmp_base);
+        fs::create_dir_all(&tmp_home).expect("create temp HOME");
+        fs::create_dir_all(&tmp_xdg).expect("create temp XDG_DATA_HOME");
+        fs::set_permissions(&tmp_xdg, fs::Permissions::from_mode(0o755))
+            .expect("set temp XDG_DATA_HOME to 0755");
+
+        // SAFETY: serialized by TEST_ENV_LOCK across all tests modifying XDG_DATA_HOME/HOME.
+        unsafe {
+            std::env::set_var("HOME", &tmp_home);
+            std::env::set_var("XDG_DATA_HOME", &tmp_xdg);
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&tmp_xdg)));
+
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_base);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_all_anchors_enforces_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_isolated_xdg_and_umask("fresh", |xdg_root| {
+            let state = PersistedState {
+                started_at: 1_700_000_000,
+                high_water: 1_700_000_100,
+                server_anchored: true,
+                prompt_dismissed: true,
+                license_key: Some("KOMMA-INERT-PROOF-KEY-0001".to_string()),
+                activation_id: Some("act-inert-proof-0001".to_string()),
+                license_verified_at: 1_700_000_100,
+                tampered: false,
+            };
+
+            #[cfg(not(target_os = "macos"))]
+            persist_all_anchors(&state);
+            #[cfg(target_os = "macos")]
+            persist_file_anchors(&encode_state_blob(&state));
+
+            let primary = primary_anchor_path().expect("primary anchor path");
+            let secondary = secondary_anchor_path().expect("secondary anchor path");
+            let komma_dir = primary.parent().expect("komma dir");
+
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(komma_dir, xdg_root.join("komma"));
+                assert_eq!(primary, xdg_root.join("komma").join(".license_state"));
+                assert_eq!(secondary, xdg_root.join(".komma_hw_anchor"));
+            }
+
+            let dir_mode = fs::metadata(komma_dir)
+                .expect("stat komma dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            let primary_mode = fs::metadata(&primary)
+                .expect("stat .license_state")
+                .permissions()
+                .mode()
+                & 0o777;
+            let secondary_mode = fs::metadata(&secondary)
+                .expect("stat .komma_hw_anchor")
+                .permissions()
+                .mode()
+                & 0o777;
+
+            assert_eq!(
+                dir_mode, 0o700,
+                "komma dir should be 0700, got {dir_mode:o}"
+            );
+            assert_eq!(
+                primary_mode, 0o600,
+                ".license_state should be 0600, got {primary_mode:o}"
+            );
+            assert_eq!(
+                secondary_mode, 0o600,
+                ".komma_hw_anchor should be 0600, got {secondary_mode:o}"
+            );
+            assert_eq!(primary_mode & 0o077, 0);
+            assert_eq!(secondary_mode & 0o077, 0);
+
+            // Shared parent directory (XDG_DATA_HOME) must NOT have its permissions tightened.
+            let xdg_mode = fs::metadata(xdg_root)
+                .expect("stat XDG_DATA_HOME")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                xdg_mode, 0o755,
+                "shared XDG_DATA_HOME should remain 0755, got {xdg_mode:o}"
+            );
+
+            // Verify persisted blobs decode back cleanly.
+            let decoded_primary =
+                decode_state_blob(&fs::read_to_string(&primary).expect("read primary"))
+                    .expect("decode primary");
+            let decoded_secondary =
+                decode_state_blob(&fs::read_to_string(&secondary).expect("read secondary"))
+                    .expect("decode secondary");
+            assert_eq!(
+                decoded_primary.license_key.as_deref(),
+                Some("KOMMA-INERT-PROOF-KEY-0001")
+            );
+            assert_eq!(
+                decoded_primary.activation_id.as_deref(),
+                Some("act-inert-proof-0001")
+            );
+            assert_eq!(
+                decoded_secondary.license_key.as_deref(),
+                Some("KOMMA-INERT-PROOF-KEY-0001")
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_reconcile_tightens_existing_world_readable_anchors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_isolated_xdg_and_umask("upgrade_tighten", |xdg_root| {
+            let primary = primary_anchor_path().expect("primary anchor path");
+            let secondary = secondary_anchor_path().expect("secondary anchor path");
+            let komma_dir = primary.parent().expect("komma dir");
+
+            // Simulate legacy build that created 0755 komma/ dir and 0644 anchor files.
+            fs::create_dir_all(komma_dir).expect("create legacy komma dir");
+            fs::set_permissions(komma_dir, fs::Permissions::from_mode(0o755))
+                .expect("set legacy komma dir 0755");
+            if let Some(sec_parent) = secondary.parent() {
+                fs::create_dir_all(sec_parent).expect("create secondary parent");
+            }
+
+            let state = PersistedState {
+                started_at: 1_700_000_000,
+                high_water: 1_700_000_100,
+                server_anchored: false,
+                prompt_dismissed: true,
+                license_key: Some("KOMMA-LEGACY-UPGRADE-KEY-0002".to_string()),
+                activation_id: Some("act-legacy-0002".to_string()),
+                license_verified_at: 1_700_000_100,
+                tampered: false,
+            };
+            let blob = encode_state_blob(&state);
+            fs::write(&primary, &blob).expect("write legacy primary");
+            fs::write(&secondary, &blob).expect("write legacy secondary");
+            fs::set_permissions(&primary, fs::Permissions::from_mode(0o644))
+                .expect("set legacy primary 0644");
+            fs::set_permissions(&secondary, fs::Permissions::from_mode(0o644))
+                .expect("set legacy secondary 0644");
+
+            #[cfg(not(target_os = "macos"))]
+            let _ = load_and_reconcile();
+            #[cfg(target_os = "macos")]
+            harden_existing_file_anchors();
+
+            let dir_mode = fs::metadata(komma_dir)
+                .expect("stat komma dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            let primary_mode = fs::metadata(&primary)
+                .expect("stat .license_state")
+                .permissions()
+                .mode()
+                & 0o777;
+            let secondary_mode = fs::metadata(&secondary)
+                .expect("stat .komma_hw_anchor")
+                .permissions()
+                .mode()
+                & 0o777;
+            let xdg_mode = fs::metadata(xdg_root)
+                .expect("stat XDG_DATA_HOME")
+                .permissions()
+                .mode()
+                & 0o777;
+
+            assert_eq!(dir_mode, 0o700, "komma dir should be tightened to 0700");
+            assert_eq!(
+                primary_mode, 0o600,
+                ".license_state should be tightened to 0600"
+            );
+            assert_eq!(
+                secondary_mode, 0o600,
+                ".komma_hw_anchor should be tightened to 0600"
+            );
+            assert_eq!(
+                xdg_mode, 0o755,
+                "shared XDG_DATA_HOME should remain 0755, got {xdg_mode:o}"
+            );
+        });
+    }
+
+    #[test]
+    fn macos_security_stdin_cmd_formats_single_line_and_escapes_special_chars() {
+        let cmd = format_macos_security_stdin_cmd("km1:deadbeef:cafebabe:01234567");
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"so.komma.desktop.anchor\" -a \"state\" -w \"km1:deadbeef:cafebabe:01234567\"\n"
+        );
+
+        let cmd_escaped = format_macos_security_stdin_cmd("km1:a\"b\\c\n\rd");
+        assert_eq!(
+            cmd_escaped,
+            "add-generic-password -U -s \"so.komma.desktop.anchor\" -a \"state\" -w \"km1:a\\\"b\\\\cd\"\n"
+        );
+    }
 }
