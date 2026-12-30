@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn all_smooth_scroll_ids_enqueue_animate_and_cancel_independently() {
-        const ALL_IDS: [SmoothScrollId; 17] = [
+        const ALL_IDS: [SmoothScrollId; 18] = [
             SmoothScrollId::Meeting,
             SmoothScrollId::Page,
             SmoothScrollId::Sidebar,
