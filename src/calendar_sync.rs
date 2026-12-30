@@ -322,6 +322,8 @@ fn parse_ics_datetime(params: &str, value: &str) -> Option<IcsDateTime> {
     }
 }
 
+const MAX_ICS_DURATION_SECS: i64 = 100 * 365 * 86_400;
+
 fn parse_ics_duration_secs(raw: &str) -> Option<i64> {
     let s = raw.trim().to_ascii_uppercase();
     let s = s.strip_prefix('+').unwrap_or(&s);
@@ -336,15 +338,19 @@ fn parse_ics_duration_secs(raw: &str) -> Option<i64> {
         if ch == 'T' {
             in_time = true;
         } else if let Some(d) = ch.to_digit(10) {
-            num = num.saturating_mul(10).saturating_add(d as i64);
+            num = num.checked_mul(10)?.checked_add(i64::from(d))?;
         } else {
-            match (in_time, ch) {
-                (false, 'W') => total = total.saturating_add(num * 7 * 86400),
-                (false, 'D') => total = total.saturating_add(num * 86400),
-                (true, 'H') => total = total.saturating_add(num * 3600),
-                (true, 'M') => total = total.saturating_add(num * 60),
-                (true, 'S') => total = total.saturating_add(num),
-                _ => {}
+            let unit_secs = match (in_time, ch) {
+                (false, 'W') => num.checked_mul(7 * 86_400)?,
+                (false, 'D') => num.checked_mul(86_400)?,
+                (true, 'H') => num.checked_mul(3_600)?,
+                (true, 'M') => num.checked_mul(60)?,
+                (true, 'S') => num,
+                _ => 0,
+            };
+            total = total.checked_add(unit_secs)?;
+            if total > MAX_ICS_DURATION_SECS {
+                return None;
             }
             num = 0;
         }
@@ -427,9 +433,12 @@ pub fn parse_ics(raw: &str) -> FetchedIcsFeed {
                             }
                             Some(IcsDateTime::DateOnly(end_d)) => ((end_d > sd).then_some(end_d), None),
                             None => {
-                                if let Some(secs) = duration_secs {
-                                    let start_dt = NaiveDateTime::new(sd, st);
-                                    let end_dt = start_dt + chrono::Duration::seconds(secs);
+                                if let Some(end_dt) = duration_secs
+                                    .and_then(chrono::TimeDelta::try_seconds)
+                                    .and_then(|delta| {
+                                        NaiveDateTime::new(sd, st).checked_add_signed(delta)
+                                    })
+                                {
                                     (
                                         (end_dt.date() > sd).then_some(end_dt.date()),
                                         NaiveTime::from_hms_opt(
@@ -1239,5 +1248,105 @@ END:VCALENDAR\r\n";
             PathBuf::from("C:/Users/Alice/cal.ics")
         );
         assert!(file_uri_to_path("file://evil.example/share/cal.ics").is_err());
+    }
+
+    #[test]
+    fn parse_ics_duration_secs_handles_valid_and_overflow_inputs() {
+        // Valid RFC 5545 durations
+        assert_eq!(parse_ics_duration_secs("PT1H30M"), Some(5_400));
+        assert_eq!(parse_ics_duration_secs("P2D"), Some(2 * 86_400));
+        assert_eq!(parse_ics_duration_secs("P1W"), Some(7 * 86_400));
+        assert_eq!(parse_ics_duration_secs("+PT45M"), Some(2_700));
+        assert_eq!(
+            parse_ics_duration_secs("P1DT2H3M4S"),
+            Some(86_400 + 2 * 3_600 + 3 * 60 + 4)
+        );
+        assert_eq!(
+            parse_ics_duration_secs(&format!("PT{MAX_ICS_DURATION_SECS}S")),
+            Some(MAX_ICS_DURATION_SECS)
+        );
+
+        // Exceeds cap, multiplication overflow, digit overflow, chrono/NaiveDate bounds
+        assert_eq!(
+            parse_ics_duration_secs(&format!("PT{}S", MAX_ICS_DURATION_SECS + 1)),
+            None
+        );
+        assert_eq!(parse_ics_duration_secs("P100000000000000W"), None);
+        assert_eq!(parse_ics_duration_secs("PT999999999999999999H"), None);
+        assert_eq!(parse_ics_duration_secs("P1000000000000000D"), None);
+        assert_eq!(parse_ics_duration_secs("PT999999999999999999M"), None);
+        assert_eq!(parse_ics_duration_secs("PT9999999999999999999S"), None);
+        assert_eq!(parse_ics_duration_secs("PT10000000000000S"), None);
+
+        // Negative, zero, and malformed durations
+        assert_eq!(parse_ics_duration_secs("-PT1H"), None);
+        assert_eq!(parse_ics_duration_secs("PT0S"), None);
+        assert_eq!(parse_ics_duration_secs("P"), None);
+        assert_eq!(parse_ics_duration_secs("PT"), None);
+        assert_eq!(parse_ics_duration_secs("P123"), None);
+        assert_eq!(parse_ics_duration_secs("P99999999999999999999999X"), None);
+    }
+
+    #[test]
+    fn parse_ics_duration_is_panic_free_for_valid_and_extreme_values() {
+        let make_ics = |dtstart: &str, duration: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\n\
+                 VERSION:2.0\r\n\
+                 BEGIN:VEVENT\r\n\
+                 UID:dur-test@example.com\r\n\
+                 DTSTART:{dtstart}\r\n\
+                 DURATION:{duration}\r\n\
+                 SUMMARY:Duration Test\r\n\
+                 END:VEVENT\r\n\
+                 END:VCALENDAR\r\n"
+            )
+        };
+
+        // Normal LocalDateTime + PT1H30M
+        let feed = parse_ics(&make_ics("20260101T100000", "PT1H30M"));
+        assert_eq!(feed.events.len(), 1);
+        let sched = &feed.events[0].schedule;
+        assert_eq!(sched.start_date, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        assert_eq!(sched.start_time, NaiveTime::from_hms_opt(10, 0, 0));
+        assert_eq!(sched.end_date, None);
+        assert_eq!(sched.end_time, NaiveTime::from_hms_opt(11, 30, 0));
+
+        // Multi-day LocalDateTime + P2D
+        let feed = parse_ics(&make_ics("20260101T100000", "P2D"));
+        assert_eq!(feed.events.len(), 1);
+        let sched = &feed.events[0].schedule;
+        assert_eq!(sched.end_date, NaiveDate::from_ymd_opt(2026, 1, 3));
+        assert_eq!(sched.end_time, NaiveTime::from_hms_opt(10, 0, 0));
+
+        // Extreme durations fall back cleanly to (None, None) without panicking
+        for bad_duration in [
+            "PT10000000000000S",
+            "P100000000000000W",
+            "PT999999999999999999H",
+            "PT9999999999999999999S",
+            "-PT1H",
+            "PT0S",
+        ] {
+            let feed = parse_ics(&make_ics("20260101T100000", bad_duration));
+            assert_eq!(feed.events.len(), 1, "expected event for {bad_duration}");
+            let sched = &feed.events[0].schedule;
+            assert_eq!(sched.start_date, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+            assert_eq!(sched.start_time, NaiveTime::from_hms_opt(10, 0, 0));
+            assert_eq!(sched.end_date, None, "unexpected end_date for {bad_duration}");
+            assert_eq!(sched.end_time, None, "unexpected end_time for {bad_duration}");
+        }
+
+        // DTSTART near year 9999 with a positive duration does not panic
+        let feed = parse_ics(&make_ics("99991231T235900", "PT1H"));
+        assert_eq!(feed.events.len(), 1);
+        let sched = &feed.events[0].schedule;
+        assert_eq!(
+            sched.start_date,
+            NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()
+        );
+        assert_eq!(sched.start_time, NaiveTime::from_hms_opt(23, 59, 0));
+        assert_eq!(sched.end_date, NaiveDate::from_ymd_opt(10000, 1, 1));
+        assert_eq!(sched.end_time, NaiveTime::from_hms_opt(0, 59, 0));
     }
 }
