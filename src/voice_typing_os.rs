@@ -7,7 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -862,6 +862,240 @@ pub(crate) fn hud_regions_hit_test_physical(
         .any(|r| hud_region_contains_point(r, logical_x, logical_y))
 }
 
+/// Cached physical screen-space AABB and window DPI for the visible HUD hit-test regions.
+/// When `left >= right || top >= bottom`, the bounds are empty (no visible regions).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HudScreenBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub dpi: f32,
+}
+
+#[allow(dead_code)]
+impl HudScreenBounds {
+    pub(crate) const fn empty(dpi: f32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            dpi,
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.left >= self.right || self.top >= self.bottom
+    }
+}
+
+/// Compute the union physical screen-space AABB from client origin `(client_origin_x, client_origin_y)`,
+/// window `dpi`, and active logical `HudRegionRect` entries with a 1-pixel rounding margin on every
+/// edge so fractional DPI rounding never clips valid edge hover events.
+#[allow(dead_code)]
+pub(crate) fn compute_hud_screen_bounds(
+    client_origin_x: i32,
+    client_origin_y: i32,
+    dpi: f32,
+    rects: &[HudRegionRect],
+) -> HudScreenBounds {
+    let dpi = if dpi.is_finite() && dpi >= 96.0 {
+        dpi
+    } else {
+        96.0
+    };
+    let scale = dpi / 96.0;
+    let mut left = i32::MAX;
+    let mut top = i32::MAX;
+    let mut right = i32::MIN;
+    let mut bottom = i32::MIN;
+    let mut any_valid = false;
+
+    for r in rects {
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.width <= 0.0
+            || r.height <= 0.0
+        {
+            continue;
+        }
+        let rect_left = client_origin_x
+            .saturating_add((r.x * scale).floor() as i32)
+            .saturating_sub(1);
+        let rect_top = client_origin_y
+            .saturating_add((r.y * scale).floor() as i32)
+            .saturating_sub(1);
+        let rect_right = client_origin_x
+            .saturating_add(((r.x + r.width) * scale).ceil() as i32)
+            .saturating_add(1);
+        let rect_bottom = client_origin_y
+            .saturating_add(((r.y + r.height) * scale).ceil() as i32)
+            .saturating_add(1);
+
+        if !any_valid {
+            left = rect_left;
+            top = rect_top;
+            right = rect_right;
+            bottom = rect_bottom;
+            any_valid = true;
+        } else {
+            left = left.min(rect_left);
+            top = top.min(rect_top);
+            right = right.max(rect_right);
+            bottom = bottom.max(rect_bottom);
+        }
+    }
+
+    if !any_valid {
+        return HudScreenBounds::empty(dpi);
+    }
+
+    HudScreenBounds {
+        left,
+        top,
+        right,
+        bottom,
+        dpi,
+    }
+}
+
+/// Pure screen-space AABB containment predicate. Returns `false` when `bounds` are empty or when
+/// `(screen_x, screen_y)` falls outside the inclusive physical bounding box.
+#[allow(dead_code)]
+pub(crate) fn hud_screen_bounds_contains_point(
+    bounds: HudScreenBounds,
+    screen_x: i32,
+    screen_y: i32,
+) -> bool {
+    if bounds.is_empty() {
+        return false;
+    }
+    screen_x >= bounds.left
+        && screen_x <= bounds.right
+        && screen_y >= bounds.top
+        && screen_y <= bounds.bottom
+}
+
+/// Lock-free even-odd seqlock storing the HUD's cached physical screen-space AABB, client origin,
+/// and window DPI. Single-writer (UI thread), non-blocking reader (`WH_MOUSE_LL` hook thread):
+/// readers never spin and return `None` if uninitialized or if a write is in progress.
+#[allow(dead_code)]
+pub(crate) struct AtomicHudScreenBounds {
+    seq: AtomicU32,
+    valid: AtomicBool,
+    left: AtomicI32,
+    top: AtomicI32,
+    right: AtomicI32,
+    bottom: AtomicI32,
+    origin_x: AtomicI32,
+    origin_y: AtomicI32,
+    dpi_bits: AtomicU32,
+}
+
+#[allow(dead_code)]
+impl AtomicHudScreenBounds {
+    pub(crate) const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            valid: AtomicBool::new(false),
+            left: AtomicI32::new(0),
+            top: AtomicI32::new(0),
+            right: AtomicI32::new(0),
+            bottom: AtomicI32::new(0),
+            origin_x: AtomicI32::new(0),
+            origin_y: AtomicI32::new(0),
+            dpi_bits: AtomicU32::new(0),
+        }
+    }
+
+    /// Non-blocking tear-free snapshot of the cached AABB and DPI for the hook thread.
+    #[inline]
+    pub(crate) fn load(&self) -> Option<HudScreenBounds> {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            return None;
+        }
+        let valid = self.valid.load(Ordering::Relaxed);
+        let left = self.left.load(Ordering::Relaxed);
+        let top = self.top.load(Ordering::Relaxed);
+        let right = self.right.load(Ordering::Relaxed);
+        let bottom = self.bottom.load(Ordering::Relaxed);
+        let dpi_bits = self.dpi_bits.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let seq2 = self.seq.load(Ordering::Relaxed);
+        if seq1 != seq2 || !valid {
+            return None;
+        }
+        Some(HudScreenBounds {
+            left,
+            top,
+            right,
+            bottom,
+            dpi: f32::from_bits(dpi_bits),
+        })
+    }
+
+    /// Read the cached physical client origin and DPI (used on the UI thread when hit-test
+    /// regions change without the window moving).
+    pub(crate) fn origin_and_dpi(&self) -> Option<(i32, i32, f32)> {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            return None;
+        }
+        let valid = self.valid.load(Ordering::Relaxed);
+        let origin_x = self.origin_x.load(Ordering::Relaxed);
+        let origin_y = self.origin_y.load(Ordering::Relaxed);
+        let dpi_bits = self.dpi_bits.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let seq2 = self.seq.load(Ordering::Relaxed);
+        if seq1 != seq2 || !valid {
+            return None;
+        }
+        Some((origin_x, origin_y, f32::from_bits(dpi_bits)))
+    }
+
+    /// Publish updated client origin, DPI, and screen-space AABB under an odd->even sequence
+    /// transition.
+    pub(crate) fn store(&self, origin_x: i32, origin_y: i32, bounds: HudScreenBounds) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        let odd = seq.wrapping_add(1) | 1;
+        let even = odd.wrapping_add(1);
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.left.store(bounds.left, Ordering::Relaxed);
+        self.top.store(bounds.top, Ordering::Relaxed);
+        self.right.store(bounds.right, Ordering::Relaxed);
+        self.bottom.store(bounds.bottom, Ordering::Relaxed);
+        self.origin_x.store(origin_x, Ordering::Relaxed);
+        self.origin_y.store(origin_y, Ordering::Relaxed);
+        self.dpi_bits.store(bounds.dpi.to_bits(), Ordering::Relaxed);
+        self.valid.store(true, Ordering::Relaxed);
+        self.seq.store(even, Ordering::Release);
+    }
+
+    /// Mark the cached bounds uninitialized without resetting the monotonic sequence counter.
+    pub(crate) fn reset(&self) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        let odd = seq.wrapping_add(1) | 1;
+        let even = odd.wrapping_add(1);
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.valid.store(false, Ordering::Relaxed);
+        self.left.store(0, Ordering::Relaxed);
+        self.top.store(0, Ordering::Relaxed);
+        self.right.store(0, Ordering::Relaxed);
+        self.bottom.store(0, Ordering::Relaxed);
+        self.origin_x.store(0, Ordering::Relaxed);
+        self.origin_y.store(0, Ordering::Relaxed);
+        self.dpi_bits.store(0, Ordering::Relaxed);
+        self.seq.store(even, Ordering::Release);
+    }
+}
+
 /// Pure click-through decision helper: returns `true` when `WS_EX_TRANSPARENT` should be set
 /// (cross-process click-through) and `false` when the cursor is inside a visible rounded HUD
 /// container and the HUD is not closing.
@@ -1259,14 +1493,15 @@ mod win {
     use std::time::{Duration, Instant};
 
     use super::{
-        DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HookState, HudClickThroughState,
-        HudPointerHookAction, HudRegionRect, UIA_COMBO_BOX_CONTROL_TYPE_ID,
+        AtomicHudScreenBounds, DICTATION_ACTIVE, HOOK_ENABLED, HOOK_PAUSED, HookState,
+        HudClickThroughState, HudPointerHookAction, HudRegionRect, UIA_COMBO_BOX_CONTROL_TYPE_ID,
         UIA_EDIT_CONTROL_TYPE_ID, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RMENU, VK_RSHIFT, VK_RWIN,
-        hud_pointer_hook_sync_action, is_matching_active_hud_hwnd, logical_window_rect_to_physical,
-        pack_mouse_lparam, pack_set_cursor_lparam, queue, shared_shortcuts,
-        should_hud_be_click_through, should_hud_be_click_through_physical,
-        should_hud_pointer_hook_be_installed, should_post_synthetic_mouse_sync,
-        should_trigger_hud_pointer_entry, uia_props_indicate_editable, work_area_rect_to_logical,
+        compute_hud_screen_bounds, hud_pointer_hook_sync_action, hud_screen_bounds_contains_point,
+        is_matching_active_hud_hwnd, logical_window_rect_to_physical, pack_mouse_lparam,
+        pack_set_cursor_lparam, queue, shared_shortcuts, should_hud_be_click_through,
+        should_hud_be_click_through_physical, should_hud_pointer_hook_be_installed,
+        should_post_synthetic_mouse_sync, should_trigger_hud_pointer_entry,
+        uia_props_indicate_editable, work_area_rect_to_logical,
     };
 
     type HHOOK = *mut c_void;
@@ -1479,6 +1714,7 @@ mod win {
         fn EmptyClipboard() -> BOOL;
         fn SetClipboardData(u_format: UINT, h_mem: HGLOBAL) -> HGLOBAL;
         fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+        fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> BOOL;
         fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> BOOL;
         fn MonitorFromPoint(pt: POINT, dw_flags: DWORD) -> HMONITOR;
         fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
@@ -1696,13 +1932,22 @@ mod win {
             return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
         }
 
-        let hwnd = hwnd_raw as HWND;
         let ms = unsafe { &*(l_param as *const MSLLHOOKSTRUCT) };
+        let cached_bounds = HUD_SCREEN_BOUNDS.load();
+        if let Some(bounds) = cached_bounds {
+            if !hud_screen_bounds_contains_point(bounds, ms.pt.x, ms.pt.y) {
+                return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+            }
+        }
+
+        let hwnd = hwnd_raw as HWND;
         let mut pt = ms.pt;
         if unsafe { ScreenToClient(hwnd, &mut pt) } == 0 {
             return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
         }
-        let dpi = unsafe { hud_window_dpi(hwnd) };
+        let dpi = cached_bounds
+            .map(|b| b.dpi)
+            .unwrap_or_else(|| unsafe { hud_window_dpi(hwnd) });
 
         let hit = match hud_hit_test_rects().try_read() {
             Ok(rects) => should_trigger_hud_pointer_entry(
@@ -2292,6 +2537,7 @@ mod win {
     static HUD_REVEAL_WAITING_FOR_POSITION: AtomicBool = AtomicBool::new(false);
     static HUD_POINTER_ENTRY_PENDING: AtomicBool = AtomicBool::new(false);
     static HUD_MOUSE_HOOK_WANTED_LAST: AtomicBool = AtomicBool::new(false);
+    static HUD_SCREEN_BOUNDS: AtomicHudScreenBounds = AtomicHudScreenBounds::new();
     static HUD_HIT_TEST_RECTS: OnceLock<RwLock<Vec<HudRegionRect>>> = OnceLock::new();
     static HUD_ANIM_WAKEUP: OnceLock<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
 
@@ -2520,6 +2766,20 @@ mod win {
                 );
             }
         }
+
+        let mut origin = POINT { x: 0, y: 0 };
+        let (origin_x, origin_y) = if unsafe { ClientToScreen(hwnd, &mut origin) } != 0 {
+            (origin.x, origin.y)
+        } else {
+            (phys_x, phys_y)
+        };
+        let actual_dpi = unsafe { hud_window_dpi(hwnd) };
+        if let Ok(rects) = hud_hit_test_rects().read() {
+            let bounds = compute_hud_screen_bounds(origin_x, origin_y, actual_dpi, &rects);
+            HUD_SCREEN_BOUNDS.store(origin_x, origin_y, bounds);
+        } else {
+            HUD_SCREEN_BOUNDS.reset();
+        }
     }
 
     pub fn configure_hud_window_hidden_win32(hwnd_raw: usize) {
@@ -2537,6 +2797,7 @@ mod win {
             HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
             HUD_CLOSING.store(false, Ordering::Release);
             HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+            HUD_SCREEN_BOUNDS.reset();
             gpui_windows::set_transparent_pointer_enter_handler(Some(
                 handle_hud_pointer_enter_on_ui_thread,
             ));
@@ -2758,6 +3019,10 @@ mod win {
             if let Ok(mut guard) = hud_hit_test_rects().write() {
                 *guard = filtered_rects.clone();
             }
+            if let Some((origin_x, origin_y, dpi)) = HUD_SCREEN_BOUNDS.origin_and_dpi() {
+                let bounds = compute_hud_screen_bounds(origin_x, origin_y, dpi, &filtered_rects);
+                HUD_SCREEN_BOUNDS.store(origin_x, origin_y, bounds);
+            }
         }
 
         let converted = filtered_rects
@@ -2789,6 +3054,7 @@ mod win {
         HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
         HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
         HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        HUD_SCREEN_BOUNDS.reset();
         if let Ok(mut guard) = hud_hit_test_rects().write() {
             guard.clear();
         }
@@ -3672,6 +3938,219 @@ mod tests {
                 dpi,
             ));
         }
+    }
+
+    #[test]
+    fn hud_screen_bounds_covers_multi_dpi_regions_and_rejects_off_hud_points() {
+        let rects = [
+            HudRegionRect {
+                x: 100.0,
+                y: 234.0,
+                width: 144.0,
+                height: 30.0,
+                corner_radius: 12.0,
+            },
+            HudRegionRect {
+                x: 12.0,
+                y: 44.0,
+                width: 320.0,
+                height: 180.0,
+                corner_radius: 12.0,
+            },
+        ];
+        let origin_x = 1200;
+        let origin_y = 700;
+
+        for dpi in [96.0_f32, 120.0, 144.0, 192.0] {
+            let bounds = compute_hud_screen_bounds(origin_x, origin_y, dpi, &rects);
+            assert!(!bounds.is_empty());
+            assert_eq!(bounds.dpi, dpi);
+
+            let scale = dpi / 96.0;
+            // Union logical extent is x: [12, 332], y: [44, 264] with 1px padding.
+            assert_eq!(bounds.left, origin_x + (12.0 * scale).floor() as i32 - 1);
+            assert_eq!(bounds.top, origin_y + (44.0 * scale).floor() as i32 - 1);
+            assert_eq!(bounds.right, origin_x + (332.0 * scale).ceil() as i32 + 1);
+            assert_eq!(bounds.bottom, origin_y + (264.0 * scale).ceil() as i32 + 1);
+
+            // Every point inside either HUD region must be accepted by the screen AABB.
+            let inside_pill_client = (
+                (172.0 * scale).round() as i32,
+                (249.0 * scale).round() as i32,
+            );
+            let inside_history_client = (
+                (160.0 * scale).round() as i32,
+                (120.0 * scale).round() as i32,
+            );
+            assert!(hud_regions_hit_test_physical(
+                &rects,
+                inside_pill_client.0,
+                inside_pill_client.1,
+                dpi,
+            ));
+            assert!(hud_screen_bounds_contains_point(
+                bounds,
+                origin_x + inside_pill_client.0,
+                origin_y + inside_pill_client.1,
+            ));
+            assert!(hud_screen_bounds_contains_point(
+                bounds,
+                origin_x + inside_history_client.0,
+                origin_y + inside_history_client.1,
+            ));
+
+            // Off-HUD points outside the padded AABB are rejected immediately.
+            assert!(!hud_screen_bounds_contains_point(
+                bounds,
+                bounds.left - 1,
+                bounds.top,
+            ));
+            assert!(!hud_screen_bounds_contains_point(
+                bounds,
+                bounds.right + 1,
+                bounds.bottom,
+            ));
+            assert!(!hud_screen_bounds_contains_point(
+                bounds,
+                bounds.left,
+                bounds.top - 1,
+            ));
+            assert!(!hud_screen_bounds_contains_point(
+                bounds,
+                bounds.right,
+                bounds.bottom + 1,
+            ));
+            assert!(!hud_screen_bounds_contains_point(bounds, 0, 0));
+        }
+    }
+
+    #[test]
+    fn hud_screen_bounds_handles_negative_multi_monitor_coordinates() {
+        let rects = [HudRegionRect {
+            x: 100.0,
+            y: 234.0,
+            width: 144.0,
+            height: 30.0,
+            corner_radius: 12.0,
+        }];
+        let origin_x = -1920;
+        let origin_y = -600;
+        let dpi = 120.0; // 1.25x
+
+        let bounds = compute_hud_screen_bounds(origin_x, origin_y, dpi, &rects);
+        assert!(!bounds.is_empty());
+        assert_eq!(bounds.left, -1920 + 125 - 1);
+        assert_eq!(bounds.top, -600 + 292 - 1);
+        assert_eq!(bounds.right, -1920 + 305 + 1);
+        assert_eq!(bounds.bottom, -600 + 330 + 1);
+
+        assert!(hud_screen_bounds_contains_point(bounds, -1700, -290));
+        assert!(!hud_screen_bounds_contains_point(bounds, -1920, -600));
+        assert!(!hud_screen_bounds_contains_point(bounds, 100, 100));
+    }
+
+    #[test]
+    fn hud_screen_bounds_empty_and_invalid_regions_reject_all_points() {
+        let empty = compute_hud_screen_bounds(500, 500, 144.0, &[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.dpi, 144.0);
+        assert!(!hud_screen_bounds_contains_point(empty, 0, 0));
+        assert!(!hud_screen_bounds_contains_point(empty, 500, 500));
+
+        let invalid = [
+            HudRegionRect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 100.0,
+                height: 50.0,
+                corner_radius: 0.0,
+            },
+            HudRegionRect {
+                x: 10.0,
+                y: 10.0,
+                width: 0.0,
+                height: 50.0,
+                corner_radius: 0.0,
+            },
+        ];
+        let invalid_bounds = compute_hud_screen_bounds(100, 200, 96.0, &invalid);
+        assert!(invalid_bounds.is_empty());
+        assert!(!hud_screen_bounds_contains_point(invalid_bounds, 100, 200));
+    }
+
+    #[test]
+    fn hud_screen_bounds_one_pixel_margin_prevents_fractional_dpi_edge_clipping() {
+        // Fractional logical edges at 125% (120 DPI) and 150% (144 DPI):
+        // x=10.3 * 1.25 = 12.875, right=20.7 * 1.25 = 25.875.
+        let rect = HudRegionRect {
+            x: 10.3,
+            y: 20.3,
+            width: 10.4,
+            height: 10.4,
+            corner_radius: 0.0,
+        };
+        let origin_x = 300;
+        let origin_y = 400;
+
+        for dpi in [120.0_f32, 144.0, 168.0] {
+            let bounds = compute_hud_screen_bounds(origin_x, origin_y, dpi, &[rect]);
+            // Exhaustively scan physical client pixels around the rect: every pixel that
+            // passes exact `hud_regions_hit_test_physical` MUST pass `hud_screen_bounds_contains_point`.
+            for cy in 20..=70 {
+                for cx in 10..=50 {
+                    if hud_regions_hit_test_physical(&[rect], cx, cy, dpi) {
+                        assert!(
+                            hud_screen_bounds_contains_point(
+                                bounds,
+                                origin_x + cx,
+                                origin_y + cy,
+                            ),
+                            "screen bounds clipped valid hit-test point ({cx}, {cy}) at dpi={dpi}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_hud_screen_bounds_seqlock_lifecycle_and_non_blocking_writer_guard() {
+        let cache = AtomicHudScreenBounds::new();
+        assert_eq!(cache.load(), None);
+        assert_eq!(cache.origin_and_dpi(), None);
+
+        let rect = HudRegionRect {
+            x: 100.0,
+            y: 234.0,
+            width: 144.0,
+            height: 30.0,
+            corner_radius: 12.0,
+        };
+        let bounds = compute_hud_screen_bounds(1000, 500, 144.0, &[rect]);
+        cache.store(1000, 500, bounds);
+        assert_eq!(cache.load(), Some(bounds));
+        assert_eq!(cache.origin_and_dpi(), Some((1000, 500, 144.0)));
+
+        // Region update with empty rects keeps origin+DPI valid while publishing an empty AABB.
+        let (ox, oy, dpi) = cache.origin_and_dpi().unwrap();
+        let empty = compute_hud_screen_bounds(ox, oy, dpi, &[]);
+        cache.store(ox, oy, empty);
+        let loaded = cache.load().unwrap();
+        assert!(loaded.is_empty());
+        assert!(!hud_screen_bounds_contains_point(loaded, 1150, 850));
+
+        // Simulated concurrent writer (odd sequence number) returns None without blocking.
+        cache.seq.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(cache.load(), None);
+        assert_eq!(cache.origin_and_dpi(), None);
+        cache.seq.fetch_add(1, Ordering::AcqRel);
+        assert!(cache.load().is_some());
+
+        // Reset invalidates cache without resetting sequence counter to 0 (no ABA).
+        cache.reset();
+        assert_eq!(cache.load(), None);
+        assert_eq!(cache.origin_and_dpi(), None);
+        assert!(cache.seq.load(Ordering::Acquire) > 0);
     }
 
     #[test]
