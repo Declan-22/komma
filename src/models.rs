@@ -91,6 +91,22 @@ const WESPEAKER_RESNET34_FILES: &[ModelFileSpec] = &[
     },
 ];
 
+const KOMMA_JOT_0_6B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "komma-jot-0.6b-q4.gguf",
+    url: "https://releases.komma.so/models/komma-jot-0.6b-q4.gguf",
+    approx_bytes: 396_711_360,
+    exact_bytes: Some(396_711_360),
+    sha256: "45fd0efbbcc37b4866003650bfcc3efb54a2d2460230ca801db48d4c4a5181f9",
+}];
+
+const KOMMA_BRIEF_1_7B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "komma-brief-1.7b-q8.gguf",
+    url: "https://releases.komma.so/models/komma-brief-1.7b-q8.gguf",
+    approx_bytes: 1_834_426_976,
+    exact_bytes: Some(1_834_426_976),
+    sha256: "f1683e30c365c0b0a9b3a60bad81bdf27c60115b2700469f66c6f9a910f8e137",
+}];
+
 const QWEN3_0_6B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "Qwen3-0.6B-Q4_K_M.gguf",
     url: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf",
@@ -631,6 +647,8 @@ pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
         COHERE_NANO_Q8_ID => COHERE_NANO_Q8_FILES,
         COHERE_NANO_Q4_ID => COHERE_NANO_Q4_FILES,
         WESPEAKER_RESNET34_ID => WESPEAKER_RESNET34_FILES,
+        KOMMA_JOT_0_6B_ID => KOMMA_JOT_0_6B_FILES,
+        KOMMA_BRIEF_1_7B_ID => KOMMA_BRIEF_1_7B_FILES,
         QWEN3_0_6B_ID => QWEN3_0_6B_FILES,
         QWEN3_1_7B_ID => QWEN3_1_7B_FILES,
         QWEN3_4B_ID => QWEN3_4B_FILES,
@@ -1321,14 +1339,10 @@ mod tests {
             assert!(diarize_onnx_path(WESPEAKER_RESNET34_ID).is_none());
             assert!(diarize_segmentation_onnx_path(WESPEAKER_RESNET34_ID).is_none());
 
-            // Local user-supplied GGUF support for KOMMA_JOT_0_6B_ID and KOMMA_BRIEF_1_7B_ID remains intact.
-            for local_id in [KOMMA_JOT_0_6B_ID, KOMMA_BRIEF_1_7B_ID] {
-                let dir = model_dir(local_id);
-                fs::create_dir_all(&dir).unwrap();
-                let local_gguf = dir.join("user-custom.gguf");
-                fs::write(&local_gguf, b"local-user-gguf").unwrap();
-                assert!(is_model_downloaded(local_id));
-                assert_eq!(llm_gguf_path(local_id), Some(local_gguf));
+            // Custom Komma fine-tuned models now have verified R2 specs too.
+            for custom_id in [KOMMA_JOT_0_6B_ID, KOMMA_BRIEF_1_7B_ID] {
+                assert!(!files_for_model(custom_id).is_empty());
+                assert!(!is_model_downloaded(custom_id));
             }
         });
     }
