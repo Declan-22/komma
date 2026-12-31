@@ -71,6 +71,7 @@ pub fn run() {
                         crate::tray::hide_main_window();
                         false
                     } else {
+                        crate::license::flush_pending_persist(std::time::Duration::from_secs(2));
                         crate::voice_typing_os::shutdown_global_hook();
                         crate::tray::shutdown();
                         true
@@ -110,6 +111,7 @@ fn with_root(cx: &mut App, f: impl FnOnce(&mut RootView, &mut gpui::Context<Root
 fn register_action_handlers(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| {
         with_root(cx, |root, _| root.flush_pending_saves());
+        crate::license::flush_pending_persist(std::time::Duration::from_secs(2));
         crate::voice_typing_os::shutdown_global_hook();
         crate::tray::shutdown();
         cx.quit();
