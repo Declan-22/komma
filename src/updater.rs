@@ -615,13 +615,71 @@ fn fetch_manifest(url: &str) -> Result<ReleaseManifest, String> {
     parse_manifest_json(body)
 }
 
-fn staged_filename(version: &str, platform: &str) -> String {
-    let clean_ver = version.trim().trim_start_matches('v');
-    if platform.starts_with("windows-") {
-        format!("Komma-Setup-{platform}-v{clean_ver}.exe")
-    } else {
-        format!("Komma-{platform}-v{clean_ver}.tar.gz")
+fn validate_single_filename(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        return Err(format!("Invalid staged update filename: {name:?}"));
     }
+
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!(
+            "Staged update filename must be a single path component: {name:?}"
+        )),
+    }
+}
+
+fn staged_filename(version: &str, platform: &str) -> Result<String, String> {
+    let parsed = SemVer::parse(version)
+        .ok_or_else(|| format!("Invalid update version for staged filename: {version:?}"))?;
+    if platform.is_empty()
+        || !platform
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "Invalid platform identifier for staged filename: {platform:?}"
+        ));
+    }
+
+    let canonical_ver = parsed.canonical_string();
+    let filename = if platform.starts_with("windows-") {
+        format!("Komma-Setup-{platform}-v{canonical_ver}.exe")
+    } else {
+        format!("Komma-{platform}-v{canonical_ver}.tar.gz")
+    };
+    validate_single_filename(&filename)?;
+    Ok(filename)
+}
+
+fn resolve_staged_paths(
+    dir: &Path,
+    version: &str,
+    platform: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let filename = staged_filename(version, platform)?;
+    let part_filename = format!("{filename}.part");
+    validate_single_filename(&filename)?;
+    validate_single_filename(&part_filename)?;
+
+    let final_path = dir.join(&filename);
+    let part_path = dir.join(&part_filename);
+
+    if final_path.parent() != Some(dir)
+        || final_path.file_name().and_then(|n| n.to_str()) != Some(filename.as_str())
+        || part_path.parent() != Some(dir)
+        || part_path.file_name().and_then(|n| n.to_str()) != Some(part_filename.as_str())
+    {
+        return Err("Resolved staged update path escaped updates directory.".into());
+    }
+
+    Ok((final_path, part_path))
 }
 
 fn download_and_verify_asset(
@@ -632,9 +690,9 @@ fn download_and_verify_asset(
     validate_update_url(&asset.url, "update asset URL")?;
 
     let dir = updates_dir();
+    let (final_path, part_path) = resolve_staged_paths(&dir, version, platform)?;
     fs::create_dir_all(&dir).map_err(|e| format!("Failed creating updates folder: {e}"))?;
 
-    let final_path = dir.join(staged_filename(version, platform));
     let expected_sha = asset.sha256.to_ascii_lowercase();
 
     // Fast path: already downloaded and verified on disk.
@@ -647,7 +705,6 @@ fn download_and_verify_asset(
         let _ = fs::remove_file(&final_path);
     }
 
-    let part_path = dir.join(format!("{}.part", staged_filename(version, platform)));
     let _ = fs::remove_file(&part_path);
 
     set_status(UpdateStatus::Downloading {
@@ -1545,18 +1602,55 @@ struct SemVer {
     pre: Option<String>,
 }
 
+fn is_valid_semver_identifiers(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_semver_numeric_part(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
 impl SemVer {
     fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-        let without_build = trimmed.split('+').next()?;
+        if raw.is_empty()
+            || raw
+                .chars()
+                .any(|c| !c.is_ascii() || c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let stripped = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+        let without_build = match stripped.split_once('+') {
+            Some((before, build)) => {
+                if !is_valid_semver_identifiers(build) {
+                    return None;
+                }
+                before
+            }
+            None => stripped,
+        };
         let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
-            _ => (without_build, None),
+            Some((c, p)) => {
+                if !is_valid_semver_identifiers(p) {
+                    return None;
+                }
+                (c, Some(p.to_string()))
+            }
+            None => (without_build, None),
         };
         let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let major = parse_semver_numeric_part(parts.next()?)?;
+        let minor = parse_semver_numeric_part(parts.next()?)?;
+        let patch = parse_semver_numeric_part(parts.next().unwrap_or("0"))?;
         if parts.next().is_some() {
             return None;
         }
@@ -1566,6 +1660,13 @@ impl SemVer {
             patch,
             pre,
         })
+    }
+
+    fn canonical_string(&self) -> String {
+        match &self.pre {
+            Some(pre) => format!("{}.{}.{}-{pre}", self.major, self.minor, self.patch),
+            None => format!("{}.{}.{}", self.major, self.minor, self.patch),
+        }
     }
 }
 
@@ -1814,6 +1915,9 @@ fn parse_manifest_json(body: &str) -> Result<ReleaseManifest, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Manifest missing 'version'".to_string())?
         .to_string();
+    if SemVer::parse(&version).is_none() {
+        return Err(format!("Manifest has invalid 'version': {version}"));
+    }
     let pub_date = obj
         .get("pub_date")
         .and_then(|v| v.as_str())
@@ -1868,12 +1972,136 @@ mod tests {
     fn semver_ordering() {
         assert!(SemVer::parse("0.2.0").unwrap() > SemVer::parse("0.1.0").unwrap());
         assert!(SemVer::parse("v1.0.0").unwrap() > SemVer::parse("0.9.9").unwrap());
+        assert!(SemVer::parse("V1.0.0").unwrap() > SemVer::parse("0.9.9").unwrap());
         assert!(SemVer::parse("0.2.0").unwrap() > SemVer::parse("0.2.0-beta.1").unwrap());
         assert_eq!(
             SemVer::parse("v0.1.0").unwrap(),
             SemVer::parse("0.1.0+build.42").unwrap()
         );
+        assert!(SemVer::parse("1.2.3-rc-1.2+exp.sha.5114f85").is_some());
         assert!(SemVer::parse("not-a-ver").is_none());
+    }
+
+    #[test]
+    fn semver_rejects_path_traversal_and_malformed_segments() {
+        for version in [
+            r"99.0.0+\..\..\benign-traversal-test",
+            "99.0.0+/../../benign-traversal-test",
+            "99.0.0-alpha/../../benign-traversal-test",
+            r"99.0.0-alpha\..\evil",
+            r"99.0.0+foo/bar\baz",
+            "1.0.0+",
+            "1.0.0-",
+            "1.0.0+a..b",
+            "1.0.0-a..b",
+            "1.0.0+.a",
+            "1.0.0+a.",
+            "1.0.0-.a",
+            "1.0.0-a.",
+            "1.0.0+a+b",
+            "1.0.0+C:evil",
+            "1.0.0-C:evil",
+            "C:1.0.0",
+            " 1.0.0",
+            "1.0.0 ",
+            "1.0.0-beta 1",
+            "1.0.0+build\t1",
+            "1.0.0+build\n1",
+            "1.0.0+build\0",
+            "1.0.0-α",
+            "+1.0.0",
+            "1.0.",
+            "vv1.0.0",
+        ] {
+            assert!(
+                SemVer::parse(version).is_none(),
+                "expected SemVer::parse to reject {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_filename_and_paths_reject_traversal_and_preserve_valid_versions() {
+        assert_eq!(
+            staged_filename("0.2.0-beta.1", "windows-x86_64").unwrap(),
+            "Komma-Setup-windows-x86_64-v0.2.0-beta.1.exe"
+        );
+        assert_eq!(
+            staged_filename("v0.1.0+build.42", "macos-aarch64").unwrap(),
+            "Komma-macos-aarch64-v0.1.0.tar.gz"
+        );
+        assert_eq!(
+            staged_filename("V1.2.3", "linux-x86_64").unwrap(),
+            "Komma-linux-x86_64-v1.2.3.tar.gz"
+        );
+
+        let updates = Path::new("/tmp/komma-updates-test");
+        let (final_path, part_path) =
+            resolve_staged_paths(updates, "0.2.0-beta.1+build.42", "linux-x86_64").unwrap();
+        assert_eq!(final_path.parent(), Some(updates));
+        assert_eq!(part_path.parent(), Some(updates));
+        assert_eq!(
+            final_path.file_name().and_then(|n| n.to_str()),
+            Some("Komma-linux-x86_64-v0.2.0-beta.1.tar.gz")
+        );
+        assert_eq!(
+            part_path.file_name().and_then(|n| n.to_str()),
+            Some("Komma-linux-x86_64-v0.2.0-beta.1.tar.gz.part")
+        );
+
+        for bad_version in [
+            r"99.0.0+\..\..\benign-traversal-test",
+            "99.0.0+/../../benign-traversal-test",
+            "99.0.0-alpha/../../benign-traversal-test",
+            "1.0.0+",
+            "1.0.0-",
+            "1.0.0+a..b",
+            "1.0.0+C:evil",
+        ] {
+            assert!(staged_filename(bad_version, "windows-x86_64").is_err());
+            assert!(resolve_staged_paths(updates, bad_version, "linux-x86_64").is_err());
+        }
+
+        for bad_platform in ["", "../linux", r"windows\..\x64", "C:windows", "linux/x64"] {
+            assert!(staged_filename("1.0.0", bad_platform).is_err());
+            assert!(resolve_staged_paths(updates, "1.0.0", bad_platform).is_err());
+        }
+
+        let dummy_asset = PlatformAsset {
+            url: "https://releases.komma.so/v99.0.0/Komma.tar.gz".into(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            size: 10,
+        };
+        assert!(
+            download_and_verify_asset(
+                "99.0.0+/../../benign-traversal-test",
+                "linux-x86_64",
+                &dummy_asset
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_manifest_json_rejects_malformed_versions() {
+        for bad_version in [
+            r"99.0.0+\\..\\..\\benign-traversal-test",
+            "99.0.0+/../../benign-traversal-test",
+            "99.0.0-alpha/../../benign-traversal-test",
+            "1.0.0+",
+            "1.0.0-",
+        ] {
+            let json = format!(
+                r#"{{
+                    "version": "{bad_version}",
+                    "platforms": {{}}
+                }}"#
+            );
+            assert!(
+                parse_manifest_json(&json).is_err(),
+                "expected parse_manifest_json to reject version {bad_version}"
+            );
+        }
     }
 
     #[test]
@@ -1915,6 +2143,14 @@ mod tests {
         assert_eq!(
             extract_version_from_filename("Komma-macos-aarch64-v1.3.0.tar.gz"),
             SemVer::parse("1.3.0")
+        );
+        assert_eq!(
+            extract_version_from_filename("Komma-linux-x86_64-v0.2.0-beta.1.tar.gz"),
+            SemVer::parse("0.2.0-beta.1")
+        );
+        assert_eq!(
+            extract_version_from_filename("Komma-Setup-windows-x86_64-v0.1.0+build.42.exe"),
+            SemVer::parse("0.1.0+build.42")
         );
     }
 
@@ -2254,6 +2490,106 @@ TeamIdentifier=ABC123DEF4
             "tampered manifest must be rejected even if JSON is valid"
         );
 
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = server_handle.join();
+    }
+
+    #[test]
+    fn e2e_signed_traversal_version_rejected_before_download() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.status = UpdateStatus::Idle;
+            rt.staged_sha256 = None;
+        }
+
+        let (kp, pub_bytes) = generate_test_ed25519_keypair();
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(vec![pub_bytes]);
+
+        let fake_archive = b"traversal-archive-payload".to_vec();
+        let archive_sha = hex_encode(&Sha256::digest(&fake_archive));
+        let platform = current_platform_key();
+
+        let manifest_json = format!(
+            r#"{{
+  "version": "99.0.0+/../../benign-traversal-test",
+  "pub_date": "2026-12-31T00:00:00Z",
+  "notes": "Traversal test",
+  "platforms": {{
+    "{platform}": {{
+      "url": "http://127.0.0.1:9/should-not-be-fetched.tar.gz",
+      "sha256": "{archive_sha}",
+      "size": {}
+    }}
+  }}
+}}"#,
+            fake_archive.len()
+        );
+        let manifest_bytes = manifest_json.into_bytes();
+        let sig_b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(kp.sign(&manifest_bytes).as_ref())
+        );
+
+        let mut routes: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+        routes.insert("/latest.json".to_string(), (200, manifest_bytes));
+        routes.insert("/latest.json.sig".to_string(), (200, sig_b64.into_bytes()));
+        let (base_url, server_handle) = spawn_mock_http_server(routes, 2);
+
+        let prev_url = std::env::var("KOMMA_UPDATE_URL").ok();
+        let prev_allow = std::env::var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG").ok();
+        unsafe {
+            std::env::set_var("KOMMA_UPDATE_URL", format!("{base_url}/latest.json"));
+            std::env::remove_var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG");
+        }
+
+        check_now();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = snapshot();
+            if !matches!(
+                snap.status,
+                UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+            ) {
+                match snap.status {
+                    UpdateStatus::Error(msg) => {
+                        assert!(
+                            msg.contains("invalid 'version'"),
+                            "expected invalid version error, got: {msg}"
+                        );
+                        break;
+                    }
+                    other => panic!("traversal version must fail with Error, got: {other:?}"),
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for check_now()"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        unsafe {
+            match prev_url {
+                Some(v) => std::env::set_var("KOMMA_UPDATE_URL", v),
+                None => std::env::remove_var("KOMMA_UPDATE_URL"),
+            }
+            match prev_allow {
+                Some(v) => std::env::set_var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG", v),
+                None => std::env::remove_var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG"),
+            }
+        }
         *TEST_TRUSTED_KEYS_OVERRIDE
             .get_or_init(|| Mutex::new(None))
             .lock()
