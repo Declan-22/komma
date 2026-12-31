@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MANIFEST_URL: &str = "https://releases.komma.so/latest.json";
+const ALLOWED_UPDATE_HOSTS: &[&str] = &["releases.komma.so"];
 
 /// Pinned Ed25519 release public keys (32 raw bytes each) used to verify `latest.json.sig`.
 ///
@@ -44,8 +45,10 @@ const TRUSTED_MANIFEST_PUBLIC_KEYS: &[[u8; 32]] = &[[
     0xd9, 0xa2, 0x9d, 0x81, 0x2d, 0xcc, 0x30, 0xe0, 0xf1, 0xd2, 0x97, 0x5c, 0xe2, 0xe3, 0x5b, 0x52,
 ]];
 
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4096;
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 
 #[cfg(target_os = "macos")]
 const EXPECTED_MACOS_TEAM_ID: Option<&str> = option_env!("KOMMA_APPLE_TEAM_ID");
@@ -135,6 +138,20 @@ static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 static TEST_TRUSTED_KEYS_OVERRIDE: OnceLock<Mutex<Option<Vec<[u8; 32]>>>> = OnceLock::new();
+
+#[cfg(test)]
+static TEST_FORCE_STRICT_POLICY: AtomicBool = AtomicBool::new(false);
+
+fn strict_url_policy() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FORCE_STRICT_POLICY.load(Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
 
 fn runtime() -> &'static Mutex<UpdaterRuntime> {
     RUNTIME.get_or_init(|| {
@@ -539,40 +556,301 @@ fn run_check_and_stage(user_initiated: bool) {
     }
 }
 
-fn validate_update_url(url: &str, label: &str) -> Result<(), String> {
-    validate_update_url_with_policy(url, label, !cfg!(debug_assertions))
+fn is_allowed_update_host(host: &str) -> bool {
+    ALLOWED_UPDATE_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+#[cfg(test)]
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn validate_asset_size(size: u64) -> Result<(), String> {
+    if size == 0 {
+        return Err("Update asset has invalid size (must be greater than 0 bytes).".into());
+    }
+    if size > MAX_UPDATE_BYTES {
+        return Err(format!(
+            "Update asset size ({size} bytes) exceeds maximum allowed size ({MAX_UPDATE_BYTES} bytes)."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_update_url(url: &str, label: &str) -> Result<ureq::http::Uri, String> {
+    validate_update_url_with_policy(url, label, strict_url_policy())
 }
 
 fn validate_update_url_with_policy(
     url: &str,
     label: &str,
     require_https: bool,
-) -> Result<(), String> {
+) -> Result<ureq::http::Uri, String> {
     let trimmed = url.trim();
-    if trimmed != url || trimmed.is_empty() {
-        return Err(format!("Invalid {label}: URL must not be empty or have surrounding whitespace."));
+    if trimmed != url
+        || trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "Invalid {label}: URL must not be empty or contain whitespace/control characters."
+        ));
     }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if !rest.is_empty() && !rest.starts_with('/') {
-            return Ok(());
+
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let uri: ureq::http::Uri = without_fragment
+        .parse()
+        .map_err(|_| format!("Invalid {label}: malformed URL."))?;
+
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("Invalid {label}: missing host."))?;
+    if authority.as_str().contains('@') {
+        return Err(format!(
+            "Refusing {label}: userinfo in URL authority is not allowed."
+        ));
+    }
+
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| format!("Invalid {label}: missing URL scheme."))?;
+    let host = uri
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("Invalid {label}: missing host."))?;
+
+    if scheme.eq_ignore_ascii_case("https") {
+        if !matches!(uri.port_u16(), None | Some(443)) {
+            return Err(format!(
+                "Refusing {label}: non-standard HTTPS port is not allowed."
+            ));
         }
-        return Err(format!("Invalid {label}: missing host in HTTPS URL."));
+        let unbracketed = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let ip_candidate = unbracketed.split('%').next().unwrap_or(unbracketed);
+        if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>()
+            && !crate::calendar_sync::is_public_ip(ip)
+        {
+            return Err(format!(
+                "Refusing {label}: host resolves to a non-public IP address ({ip})."
+            ));
+        }
+        if !is_allowed_update_host(host) {
+            return Err(format!(
+                "Refusing {label}: host '{host}' is not in the updater allowlist."
+            ));
+        }
+        return Ok(uri);
     }
-    if !require_https {
-        if let Some(rest) = trimmed.strip_prefix("http://") {
-            let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let is_loopback = host_port == "localhost"
-                || host_port.starts_with("localhost:")
-                || host_port == "127.0.0.1"
-                || host_port.starts_with("127.0.0.1:")
-                || host_port == "[::1]"
-                || host_port.starts_with("[::1]:");
-            if is_loopback {
-                return Ok(());
+
+    #[cfg(test)]
+    if !require_https && scheme.eq_ignore_ascii_case("http") && is_loopback_host(host) {
+        return Ok(uri);
+    }
+
+    let _ = require_https;
+    Err(format!(
+        "Refusing insecure {label}: HTTPS to an allowlisted host is required."
+    ))
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some(colon_idx) = s.find(':') else {
+        return false;
+    };
+    if colon_idx == 0 {
+        return false;
+    }
+    let scheme = &s[..colon_idx];
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn resolve_redirect_url(
+    current: &ureq::http::Uri,
+    location: &str,
+    label: &str,
+    strict: bool,
+) -> Result<ureq::http::Uri, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(format!(
+            "Redirect response for {label} missing Location header."
+        ));
+    }
+    let loc = loc.split('#').next().unwrap_or(loc);
+    let current_scheme = current.scheme_str().unwrap_or("https");
+
+    let candidate = if loc.starts_with("//") {
+        format!("{current_scheme}:{loc}")
+    } else if has_uri_scheme(loc) {
+        loc.to_string()
+    } else {
+        let authority = current
+            .authority()
+            .ok_or_else(|| format!("Current {label} is missing a host."))?;
+        if loc.starts_with('/') {
+            format!("{current_scheme}://{authority}{loc}")
+        } else if loc.starts_with('?') {
+            format!("{current_scheme}://{authority}{}{loc}", current.path())
+        } else {
+            let base_path = current.path();
+            let dir = match base_path.rfind('/') {
+                Some(idx) => &base_path[..=idx],
+                None => "/",
+            };
+            format!("{current_scheme}://{authority}{dir}{loc}")
+        }
+    };
+
+    let validated = validate_update_url_with_policy(&candidate, label, strict)?;
+    if current_scheme.eq_ignore_ascii_case("https")
+        && !validated
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return Err(format!(
+            "Refusing insecure redirect downgrade for {label}: HTTPS is required."
+        ));
+    }
+    Ok(validated)
+}
+
+fn build_updater_agent(timeout: Duration, strict: bool) -> ureq::Agent {
+    #[cfg(not(test))]
+    let _ = strict;
+
+    #[cfg(test)]
+    if !strict {
+        return ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .https_only(false)
+            .max_redirects(0)
+            .build()
+            .new_agent();
+    }
+
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .https_only(true)
+        .max_redirects(0)
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        crate::calendar_sync::PublicIpResolver::default(),
+    )
+}
+
+fn get_with_validated_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    label: &str,
+    no_cache: bool,
+    strict: bool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut current_uri = validate_update_url_with_policy(initial_url, label, strict)?;
+    let mut current_url = current_uri.to_string();
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let mut req = agent
+            .get(&current_url)
+            .header("User-Agent", &format!("Komma/{CURRENT_VERSION}"));
+        if no_cache {
+            req = req.header("Cache-Control", "no-cache");
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("Could not fetch {label}: {e}"))?;
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(format!("Too many redirects while fetching {label}."));
             }
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    format!("Redirect response for {label} missing valid Location header.")
+                })?;
+            current_uri = resolve_redirect_url(&current_uri, location, label, strict)?;
+            current_url = current_uri.to_string();
+            continue;
         }
+
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "Unexpected HTTP status {status} while fetching {label}."
+            ));
+        }
+
+        return Ok(resp);
     }
-    Err(format!("Refusing insecure {label}: HTTPS is required."))
+
+    Err(format!("Too many redirects while fetching {label}."))
+}
+
+fn parse_content_length_header(
+    resp: &ureq::http::Response<ureq::Body>,
+    label: &str,
+) -> Result<Option<u64>, String> {
+    let Some(raw) = resp.headers().get("content-length") else {
+        return Ok(None);
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| format!("Invalid Content-Length header for {label}."))?
+        .trim();
+    let len = s
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid Content-Length header for {label}: {s:?}."))?;
+    Ok(Some(len))
+}
+
+fn read_response_bytes_bounded(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = parse_content_length_header(resp, label)?
+        && len > max_bytes
+    {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({len} > {max_bytes} bytes)."
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading {label}: {e}"))?;
+
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    Ok(bytes)
 }
 
 fn manifest_signature_url(manifest_url: &str) -> String {
@@ -619,45 +897,29 @@ fn verify_manifest_signature(
 }
 
 fn fetch_manifest(url: &str) -> Result<ReleaseManifest, String> {
-    validate_update_url(url, "manifest URL")?;
+    let strict = strict_url_policy();
+    validate_update_url_with_policy(url, "manifest URL", strict)?;
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .new_agent();
+    let agent = build_updater_agent(HTTP_TIMEOUT, strict);
 
-    let mut resp = agent
-        .get(url)
-        .header("User-Agent", &format!("Komma/{CURRENT_VERSION}"))
-        .header("Cache-Control", "no-cache")
-        .call()
-        .map_err(|e| format!("Could not reach update server: {e}"))?;
-
-    let raw_bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_MANIFEST_BYTES)
-        .read_to_vec()
-        .map_err(|e| format!("Failed reading update manifest: {e}"))?;
+    let mut resp = get_with_validated_redirects(&agent, url, "update manifest", true, strict)?;
+    let raw_bytes = read_response_bytes_bounded(&mut resp, MAX_MANIFEST_BYTES, "update manifest")?;
 
     if !allow_unsigned_updates_debug() {
         let sig_url = manifest_signature_url(url);
-        let mut sig_resp = agent
-            .get(&sig_url)
-            .header("User-Agent", &format!("Komma/{CURRENT_VERSION}"))
-            .header("Cache-Control", "no-cache")
-            .call()
-            .map_err(|e| format!("Could not fetch update manifest signature ({sig_url}): {e}"))?;
-
-        let sig_text = sig_resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_SIGNATURE_BYTES)
-            .read_to_string()
-            .map_err(|e| format!("Failed reading update manifest signature: {e}"))?;
+        validate_update_url_with_policy(&sig_url, "manifest signature URL", strict)?;
+        let mut sig_resp =
+            get_with_validated_redirects(&agent, &sig_url, "update manifest signature", true, strict)?;
+        let sig_bytes = read_response_bytes_bounded(
+            &mut sig_resp,
+            MAX_SIGNATURE_BYTES,
+            "update manifest signature",
+        )?;
+        let sig_text = std::str::from_utf8(&sig_bytes)
+            .map_err(|e| format!("Update manifest signature is not valid UTF-8: {e}"))?;
 
         let trusted_keys = trusted_manifest_public_keys();
-        verify_manifest_signature(&raw_bytes, &sig_text, &trusted_keys)?;
+        verify_manifest_signature(&raw_bytes, sig_text, &trusted_keys)?;
     }
 
     let body = std::str::from_utf8(&raw_bytes)
@@ -738,7 +1000,10 @@ fn download_and_verify_asset(
     platform: &str,
     asset: &PlatformAsset,
 ) -> Result<PathBuf, String> {
-    validate_update_url(&asset.url, "update asset URL")?;
+    let strict = strict_url_policy();
+    validate_update_url_with_policy(&asset.url, "update asset URL", strict)?;
+    validate_asset_size(asset.size)?;
+    let max_bytes = asset.size.min(MAX_UPDATE_BYTES);
 
     let dir = updates_dir()?;
     let (final_path, part_path) = resolve_staged_paths(&dir, version, platform)?;
@@ -748,7 +1013,8 @@ fn download_and_verify_asset(
 
     // Fast path: already downloaded and verified on disk (rejecting symlinks).
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
-        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+        if !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() == asset.size
+        {
             if let Ok(actual) = file_sha256_hex(&final_path) {
                 if actual == expected_sha {
                     crate::persist::harden_file_permissions(&final_path);
@@ -767,24 +1033,21 @@ fn download_and_verify_asset(
         total_bytes: asset.size,
     });
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
-        .build()
-        .new_agent();
+    let agent = build_updater_agent(DOWNLOAD_TIMEOUT, strict);
+    let mut resp =
+        get_with_validated_redirects(&agent, &asset.url, "update asset", false, strict)?;
 
-    let mut resp = agent
-        .get(&asset.url)
-        .header("User-Agent", &format!("Komma/{CURRENT_VERSION}"))
-        .call()
-        .map_err(|e| format!("Update download failed: {e}"))?;
-
-    let header_len = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let total_bytes = if asset.size > 0 { asset.size } else { header_len };
+    if let Some(header_len) = parse_content_length_header(&resp, "update asset")? {
+        if header_len == 0 {
+            return Err("Update asset server reported empty Content-Length (0 bytes).".into());
+        }
+        if header_len > max_bytes {
+            return Err(format!(
+                "Update asset Content-Length ({header_len} bytes) exceeds maximum allowed size ({max_bytes} bytes)."
+            ));
+        }
+    }
+    let total_bytes = asset.size;
 
     let mut reader = resp.body_mut().as_reader();
     let mut file = create_private_staged_file(&part_path)?;
@@ -795,16 +1058,30 @@ fn download_and_verify_asset(
     let mut last_report: u64 = 0;
 
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Download interrupted: {e}"))?;
-        if n == 0 {
-            break;
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        };
+        let next_downloaded = downloaded.saturating_add(n as u64);
+        if next_downloaded > max_bytes {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "Update download exceeded maximum allowed size ({max_bytes} bytes)."
+            ));
         }
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("Failed writing update file: {e}"))?;
+        if let Err(e) = file.write_all(&buf[..n]) {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("Failed writing update file: {e}"));
+        }
         hasher.update(&buf[..n]);
-        downloaded += n as u64;
+        downloaded = next_downloaded;
 
         if downloaded.saturating_sub(last_report) >= 256 * 1024 || downloaded == total_bytes {
             last_report = downloaded;
@@ -816,11 +1093,14 @@ fn download_and_verify_asset(
         }
     }
 
-    file.flush()
-        .map_err(|e| format!("Failed flushing update file: {e}"))?;
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("Failed flushing update file: {e}"));
+    }
     drop(file);
 
-    if asset.size > 0 && downloaded != asset.size {
+    if downloaded != asset.size {
         let _ = fs::remove_file(&part_path);
         return Err(format!(
             "Downloaded size mismatch (expected {} bytes, got {downloaded})",
@@ -834,8 +1114,10 @@ fn download_and_verify_asset(
         return Err("Update integrity check failed (SHA-256 mismatch).".into());
     }
 
-    fs::rename(&part_path, &final_path)
-        .map_err(|e| format!("Failed finalizing staged update: {e}"))?;
+    if let Err(e) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("Failed finalizing staged update: {e}"));
+    }
     crate::persist::harden_file_permissions(&final_path);
 
     Ok(final_path)
@@ -1858,7 +2140,11 @@ impl JsonVal {
 
     fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonVal::Number(n) if *n >= 0.0 => Some(*n as u64),
+            JsonVal::Number(n)
+                if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= (u64::MAX as f64) =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -2083,7 +2369,12 @@ fn parse_manifest_json(body: &str) -> Result<ReleaseManifest, String> {
         let Some(sha256) = p_obj.get("sha256").and_then(|v| v.as_str()) else {
             continue;
         };
-        let size = p_obj.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        validate_update_url(url, "update asset URL")?;
+        let size = p_obj
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("Manifest asset for '{key}' is missing a valid 'size'"))?;
+        validate_asset_size(size)?;
         platforms.insert(
             key.clone(),
             PlatformAsset {
@@ -3116,5 +3407,498 @@ TeamIdentifier=ABC123DEF4
         assert!(resolve_tar_path_from(&[&missing]).is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    struct StrictPolicyGuard {
+        prev: bool,
+    }
+
+    impl StrictPolicyGuard {
+        fn enable() -> Self {
+            let prev = TEST_FORCE_STRICT_POLICY.swap(true, Ordering::SeqCst);
+            Self { prev }
+        }
+    }
+
+    impl Drop for StrictPolicyGuard {
+        fn drop(&mut self) {
+            TEST_FORCE_STRICT_POLICY.store(self.prev, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn url_validator_pins_allowlisted_https_hosts_and_blocks_ssrf() {
+        // Allowed production host (including explicit :443 and case-insensitive host)
+        assert!(
+            validate_update_url_with_policy("https://releases.komma.so/latest.json", "manifest", true)
+                .is_ok()
+        );
+        assert!(
+            validate_update_url_with_policy(
+                "https://RELEASES.KOMMA.SO:443/v0.2.0/Komma.tar.gz",
+                "asset",
+                true
+            )
+            .is_ok()
+        );
+
+        // Reject cleartext HTTP, non-allowlisted hosts, subdomains, userinfo spoofing,
+        // non-standard ports, and private/loopback IP literals under strict policy.
+        for bad_url in [
+            "http://releases.komma.so/latest.json",
+            "http://127.0.0.1:8080/latest.json",
+            "http://localhost:8080/latest.json",
+            "http://[::1]:8080/latest.json",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://evil.example.com/latest.json",
+            "https://releases.komma.so.evil.com/latest.json",
+            "https://sub.releases.komma.so/latest.json",
+            "https://releases.komma.so@evil.example.com/latest.json",
+            "https://releases.komma.so:8443/latest.json",
+            "https://127.0.0.1/latest.json",
+            "https://10.0.0.1/latest.json",
+            "https://192.168.1.1/latest.json",
+            "https://169.254.169.254/latest.json",
+            "https://[::1]/latest.json",
+            "file:///etc/passwd",
+            " https://releases.komma.so/latest.json",
+            "https://releases.komma.so/latest.json\n",
+        ] {
+            assert!(
+                validate_update_url_with_policy(bad_url, "manifest", true).is_err(),
+                "expected strict policy to reject {bad_url:?}"
+            );
+        }
+
+        // Even under test loopback policy, non-allowlisted HTTPS hosts and non-loopback HTTP are rejected.
+        assert!(
+            validate_update_url_with_policy("https://evil.example.com/latest.json", "manifest", false)
+                .is_err()
+        );
+        assert!(
+            validate_update_url_with_policy("http://10.0.0.1/latest.json", "manifest", false)
+                .is_err()
+        );
+        assert!(
+            validate_update_url_with_policy("http://169.254.169.254/latest.json", "manifest", false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn redirect_validation_blocks_downgrades_loopback_and_untrusted_hosts() {
+        let base: ureq::http::Uri = "https://releases.komma.so/v0.2.0/latest.json"
+            .parse()
+            .expect("valid base uri");
+
+        // Relative and same-host HTTPS redirects are permitted.
+        let rel = resolve_redirect_url(&base, "/v0.2.1/latest.json", "manifest", true)
+            .expect("relative redirect on allowlisted host should succeed");
+        assert_eq!(rel.to_string(), "https://releases.komma.so/v0.2.1/latest.json");
+
+        let proto_rel =
+            resolve_redirect_url(&base, "//releases.komma.so/v0.2.1/latest.json", "manifest", true)
+                .expect("protocol-relative redirect on allowlisted host should succeed");
+        assert_eq!(
+            proto_rel.to_string(),
+            "https://releases.komma.so/v0.2.1/latest.json"
+        );
+
+        // Downgrades, loopback, untrusted hosts, and empty locations must be rejected.
+        for bad_location in [
+            "",
+            "   ",
+            "http://releases.komma.so/v0.2.1/latest.json",
+            "http://127.0.0.1:8080/internal-asset.bin",
+            "https://127.0.0.1/internal-asset.bin",
+            "http://localhost:8080/internal-asset.bin",
+            "https://evil.example.com/Komma.tar.gz",
+            "//evil.example.com/Komma.tar.gz",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                resolve_redirect_url(&base, bad_location, "asset", true).is_err(),
+                "expected strict redirect validation to reject {bad_location:?}"
+            );
+        }
+
+        // HTTPS -> HTTP downgrade to loopback is rejected even when strict=false.
+        assert!(
+            resolve_redirect_url(&base, "http://127.0.0.1:8080/internal-asset.bin", "asset", false)
+                .is_err(),
+            "HTTPS-to-HTTP downgrade must be rejected even in test loopback mode"
+        );
+    }
+
+    #[test]
+    fn parse_manifest_json_rejects_zero_missing_oversized_and_untrusted_assets() {
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // size == 0
+        let zero_size = format!(
+            r#"{{
+                "version": "1.0.0",
+                "platforms": {{
+                    "linux-x86_64": {{
+                        "url": "https://releases.komma.so/v1.0.0/Komma.tar.gz",
+                        "sha256": "{valid_sha}",
+                        "size": 0
+                    }}
+                }}
+            }}"#
+        );
+        assert!(parse_manifest_json(&zero_size).is_err());
+
+        // missing size
+        let missing_size = format!(
+            r#"{{
+                "version": "1.0.0",
+                "platforms": {{
+                    "linux-x86_64": {{
+                        "url": "https://releases.komma.so/v1.0.0/Komma.tar.gz",
+                        "sha256": "{valid_sha}"
+                    }}
+                }}
+            }}"#
+        );
+        assert!(parse_manifest_json(&missing_size).is_err());
+
+        // size > MAX_UPDATE_BYTES
+        let huge_size = format!(
+            r#"{{
+                "version": "1.0.0",
+                "platforms": {{
+                    "linux-x86_64": {{
+                        "url": "https://releases.komma.so/v1.0.0/Komma.tar.gz",
+                        "sha256": "{valid_sha}",
+                        "size": {}
+                    }}
+                }}
+            }}"#,
+            MAX_UPDATE_BYTES + 1
+        );
+        assert!(parse_manifest_json(&huge_size).is_err());
+
+        // non-allowlisted host
+        let bad_host = format!(
+            r#"{{
+                "version": "1.0.0",
+                "platforms": {{
+                    "linux-x86_64": {{
+                        "url": "https://evil.example.com/v1.0.0/Komma.tar.gz",
+                        "sha256": "{valid_sha}",
+                        "size": 1024
+                    }}
+                }}
+            }}"#
+        );
+        assert!(parse_manifest_json(&bad_host).is_err());
+
+        // cleartext HTTP to remote host
+        let cleartext_http = format!(
+            r#"{{
+                "version": "1.0.0",
+                "platforms": {{
+                    "linux-x86_64": {{
+                        "url": "http://releases.komma.so/v1.0.0/Komma.tar.gz",
+                        "sha256": "{valid_sha}",
+                        "size": 1024
+                    }}
+                }}
+            }}"#
+        );
+        assert!(parse_manifest_json(&cleartext_http).is_err());
+    }
+
+    #[test]
+    fn fetch_manifest_enforces_size_cap_and_redirect_limits() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                match path.as_str() {
+                    "/oversized-manifest.json" => {
+                        // Send without Content-Length to exercise streaming take(MAX_MANIFEST_BYTES + 1)
+                        let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes());
+                        let chunk = vec![b' '; 8192];
+                        let total = (MAX_MANIFEST_BYTES as usize) + 16384;
+                        let mut sent = 0;
+                        while sent < total {
+                            if stream.write_all(&chunk).is_err() {
+                                break;
+                            }
+                            sent += chunk.len();
+                        }
+                    }
+                    "/redirect-evil" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    "/redirect-loop" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /redirect-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    _ => {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        // 1. Oversized manifest rejected
+        let oversized_err =
+            fetch_manifest(&format!("http://{addr}/oversized-manifest.json")).unwrap_err();
+        assert!(
+            oversized_err.contains("exceeds maximum allowed size"),
+            "expected manifest size cap error, got: {oversized_err}"
+        );
+
+        // 2. Redirect to non-allowlisted host rejected
+        let evil_redir_err =
+            fetch_manifest(&format!("http://{addr}/redirect-evil")).unwrap_err();
+        assert!(
+            evil_redir_err.contains("allowlist"),
+            "expected allowlist rejection on redirect, got: {evil_redir_err}"
+        );
+
+        // 3. Redirect loop exceeding MAX_REDIRECT_HOPS rejected
+        let loop_err = fetch_manifest(&format!("http://{addr}/redirect-loop")).unwrap_err();
+        assert!(
+            loop_err.contains("Too many redirects"),
+            "expected redirect hop cap error, got: {loop_err}"
+        );
+
+        let _ = server_handle.join();
+    }
+
+    #[test]
+    fn download_enforces_size_zero_content_length_and_streaming_cap_and_cleans_part_file() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let temp_cache = std::env::temp_dir().join(format!(
+            "komma-updater-size-cap-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        fs::create_dir_all(&temp_cache).expect("create temp cache");
+        let _cache_guard = EnvVarGuard::set("XDG_CACHE_HOME", &temp_cache);
+
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. size == 0 rejected before network
+        let zero_asset = PlatformAsset {
+            url: "http://127.0.0.1:9/asset.tar.gz".into(),
+            sha256: valid_sha.into(),
+            size: 0,
+        };
+        assert!(download_and_verify_asset("99.3.0", "linux-x86_64", &zero_asset).is_err());
+
+        // Start mock server for Content-Length and streaming overflow cases.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                match path.as_str() {
+                    "/oversized-content-length" => {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    "/streaming-overflow" => {
+                        // Omit Content-Length and stream 256 KiB when manifest declared 1024 bytes.
+                        let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes());
+                        let payload = vec![b'A'; 256 * 1024];
+                        let _ = stream.write_all(&payload);
+                    }
+                    _ => {}
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let updates = updates_dir().expect("updates dir");
+        let (final_path, part_path) =
+            resolve_staged_paths(&updates, "99.3.1", "linux-x86_64").expect("staged paths");
+
+        // 2. Oversized Content-Length rejected before writing part_path
+        let cl_asset = PlatformAsset {
+            url: format!("http://{addr}/oversized-content-length"),
+            sha256: valid_sha.into(),
+            size: 1024,
+        };
+        let cl_err = download_and_verify_asset("99.3.1", "linux-x86_64", &cl_asset).unwrap_err();
+        assert!(
+            cl_err.contains("Content-Length") && cl_err.contains("exceeds"),
+            "expected Content-Length cap error, got: {cl_err}"
+        );
+        assert!(!part_path.exists(), "part_path must not be created on oversized Content-Length");
+        assert!(!final_path.exists());
+
+        // 3. Streaming payload exceeding declared size aborts and deletes part_path
+        let stream_asset = PlatformAsset {
+            url: format!("http://{addr}/streaming-overflow"),
+            sha256: valid_sha.into(),
+            size: 1024,
+        };
+        let stream_err =
+            download_and_verify_asset("99.3.1", "linux-x86_64", &stream_asset).unwrap_err();
+        assert!(
+            stream_err.contains("exceeded maximum allowed size"),
+            "expected streaming cap error, got: {stream_err}"
+        );
+        assert!(
+            !part_path.exists(),
+            "part_path must be deleted after streaming size overflow"
+        );
+        assert!(!final_path.exists());
+
+        let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&temp_cache);
+    }
+
+    #[test]
+    fn e2e_strict_policy_blocks_loopback_update_url_with_zero_requests() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _strict_guard = StrictPolicyGuard::enable();
+
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.status = UpdateStatus::Idle;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let count_bg = Arc::clone(&request_count);
+        let stop_bg = Arc::clone(&stop);
+        let server_handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok(_) => {
+                        count_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let _url_guard = EnvVarGuard::set(
+            "KOMMA_UPDATE_URL",
+            format!("http://{addr}/latest.json"),
+        );
+
+        check_now();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = snapshot();
+            if !matches!(
+                snap.status,
+                UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+            ) {
+                assert!(
+                    matches!(snap.status, UpdateStatus::Error(_)),
+                    "strict policy must reject http://127.0.0.1 with UpdateStatus::Error, got: {:?}",
+                    snap.status
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for check_now()"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Also verify strict agent itself rejects cleartext/loopback requests.
+        let strict_agent = build_updater_agent(HTTP_TIMEOUT, true);
+        assert!(
+            strict_agent
+                .get(&format!("http://{addr}/latest.json"))
+                .call()
+                .is_err(),
+            "strict updater agent must refuse cleartext HTTP / loopback"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server_handle.join();
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            0,
+            "zero HTTP requests must be sent to http://127.0.0.1 under strict policy"
+        );
     }
 }

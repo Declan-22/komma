@@ -570,7 +570,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     true
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_ipv4(v4),
         IpAddr::V6(v6) => is_public_ipv6(v6),
@@ -578,7 +578,7 @@ fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 #[derive(Debug, Default)]
-struct PublicIpResolver {
+pub(crate) struct PublicIpResolver {
     inner: ureq::unversioned::resolver::DefaultResolver,
 }
 
