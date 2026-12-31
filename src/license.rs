@@ -13,11 +13,11 @@
 
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -215,10 +215,39 @@ struct RuntimeLicense {
     boot_instant: Instant,
     boot_effective_now: i64,
     clock_tampered: bool,
+    reconciled: bool,
+    deactivated_before_reconcile: bool,
+}
+
+impl RuntimeLicense {
+    fn new_pending() -> Self {
+        let now = unix_now();
+        Self {
+            state: PersistedState {
+                started_at: now,
+                high_water: now,
+                server_anchored: false,
+                prompt_dismissed: false,
+                license_key: None,
+                activation_id: None,
+                activations_used: 0,
+                activations_limit: 0,
+                license_verified_at: 0,
+                tampered: false,
+            },
+            boot_instant: Instant::now(),
+            boot_effective_now: now,
+            clock_tampered: false,
+            reconciled: false,
+            deactivated_before_reconcile: false,
+        }
+    }
 }
 
 static RUNTIME: OnceLock<Mutex<RuntimeLicense>> = OnceLock::new();
 static MACHINE_ID: OnceLock<String> = OnceLock::new();
+static INIT_STARTED: AtomicBool = AtomicBool::new(false);
+static RECONCILED: AtomicBool = AtomicBool::new(false);
 static FAST_UNLOCKED: AtomicBool = AtomicBool::new(true);
 static FAST_EXPIRES_AT: AtomicI64 = AtomicI64::new(i64::MAX);
 static FAST_LICENSED: AtomicBool = AtomicBool::new(false);
@@ -630,27 +659,269 @@ fn write_os_anchor(blob: &str) {
     }
 }
 
-fn persist_file_anchors(blob: &str) {
-    if let Some(path) = primary_anchor_path() {
+fn persist_file_anchors_to(blob: &str, primary: Option<&Path>, secondary: Option<&Path>) {
+    if let Some(path) = primary {
         if let Some(parent) = path.parent() {
             let _ = crate::persist::ensure_private_dir(parent);
         }
-        let _ = crate::persist::write_private_file(&path, blob.as_bytes());
+        let _ = crate::persist::write_private_file(path, blob.as_bytes());
     }
-    if let Some(path) = secondary_anchor_path() {
+    if let Some(path) = secondary {
         // Do not tighten permissions on the shared parent directory (e.g. ~/.local/share);
         // only enforce owner-only 0o600 permissions on the anchor file itself.
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = crate::persist::write_private_file(&path, blob.as_bytes());
+        let _ = crate::persist::write_private_file(path, blob.as_bytes());
     }
 }
 
-fn persist_all_anchors(state: &PersistedState) {
+#[cfg(all(target_os = "macos", test))]
+fn persist_file_anchors(blob: &str) {
+    persist_file_anchors_to(
+        blob,
+        primary_anchor_path().as_deref(),
+        secondary_anchor_path().as_deref(),
+    );
+}
+
+#[cfg(test)]
+type TestPersistHook = Arc<dyn Fn(&PersistedState) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_PERSIST_HOOK: OnceLock<Mutex<Option<TestPersistHook>>> = OnceLock::new();
+
+fn persist_all_anchors_to(
+    state: &PersistedState,
+    primary: Option<&Path>,
+    secondary: Option<&Path>,
+) {
+    #[cfg(test)]
+    if let Some(hook) = TEST_PERSIST_HOOK
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    {
+        hook(state);
+        return;
+    }
     let blob = encode_state_blob(state);
-    persist_file_anchors(&blob);
+    persist_file_anchors_to(&blob, primary, secondary);
     write_os_anchor(&blob);
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+#[allow(dead_code)]
+fn persist_all_anchors(state: &PersistedState) {
+    persist_all_anchors_to(
+        state,
+        primary_anchor_path().as_deref(),
+        secondary_anchor_path().as_deref(),
+    );
+}
+
+struct PersistRequest {
+    state: PersistedState,
+    primary_path: Option<PathBuf>,
+    secondary_path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct PersistQueueState {
+    pending: Option<PersistRequest>,
+    enqueued_gen: u64,
+    completed_gen: u64,
+    shutdown: bool,
+}
+
+struct PersistWorker {
+    inner: Arc<(Mutex<PersistQueueState>, Condvar)>,
+}
+
+impl PersistWorker {
+    fn spawn_default() -> Self {
+        Self::spawn_with(|req: PersistRequest| {
+            persist_all_anchors_to(
+                &req.state,
+                req.primary_path.as_deref(),
+                req.secondary_path.as_deref(),
+            );
+        })
+    }
+
+    fn spawn_with<F>(persist_fn: F) -> Self
+    where
+        F: Fn(PersistRequest) + Send + 'static,
+    {
+        let inner = Arc::new((Mutex::new(PersistQueueState::default()), Condvar::new()));
+        let worker_inner = Arc::clone(&inner);
+        let _ = std::thread::Builder::new()
+            .name("komma-license-persist".to_string())
+            .spawn(move || {
+                loop {
+                    let (req, target_gen) = {
+                        let (lock, cv) = &*worker_inner;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.pending.is_none() && !q.shutdown {
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(req) = q.pending.take() {
+                            (req, q.enqueued_gen)
+                        } else {
+                            break;
+                        }
+                    };
+
+                    // Run encoding, file I/O, and OS subprocesses completely outside locks.
+                    persist_fn(req);
+
+                    let (lock, cv) = &*worker_inner;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if target_gen > q.completed_gen {
+                        q.completed_gen = target_gen;
+                    }
+                    cv.notify_all();
+                }
+            });
+        Self { inner }
+    }
+
+    fn enqueue(&self, req: PersistRequest) {
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.enqueued_gen = q.enqueued_gen.wrapping_add(1);
+        q.pending = Some(req);
+        cv.notify_all();
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = q.enqueued_gen;
+        if q.completed_gen >= target {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while q.completed_gen < target {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = cv
+                .wait_timeout(q, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            q = guard;
+            if wait_res.timed_out() && q.completed_gen < target {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.shutdown = true;
+        cv.notify_all();
+    }
+}
+
+static PERSIST_WORKER: OnceLock<PersistWorker> = OnceLock::new();
+
+fn persist_worker() -> &'static PersistWorker {
+    PERSIST_WORKER.get_or_init(PersistWorker::spawn_default)
+}
+
+/// Non-blocking enqueue to the single dedicated persistence worker.
+/// Callers MUST release `RUNTIME` before invoking this function.
+fn enqueue_persist(state: PersistedState) {
+    let req = PersistRequest {
+        state,
+        primary_path: primary_anchor_path(),
+        secondary_path: secondary_anchor_path(),
+    };
+    persist_worker().enqueue(req);
+}
+
+#[derive(Default)]
+struct ReconcileGateState {
+    started: bool,
+    done: bool,
+}
+
+struct ReconcileGate {
+    state: Mutex<ReconcileGateState>,
+    cv: Condvar,
+}
+
+impl ReconcileGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReconcileGateState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn mark_started(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.started = true;
+    }
+
+    fn mark_done(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_if_started(&self, deadline: Instant) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.started || g.done {
+            return true;
+        }
+        while !g.done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = self
+                .cv
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if wait_res.timed_out() && !g.done {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static RECONCILE_GATE: OnceLock<ReconcileGate> = OnceLock::new();
+
+fn reconcile_gate() -> &'static ReconcileGate {
+    RECONCILE_GATE.get_or_init(ReconcileGate::new)
+}
+
+fn should_enqueue_persist(rt: &RuntimeLicense) -> bool {
+    // If background startup reconciliation is currently in flight, defer writing to disk until
+    // reconciliation finishes reading existing anchors and merges any early in-memory mutations.
+    rt.reconciled || !INIT_STARTED.load(Ordering::Acquire)
+}
+
+/// Wait up to `timeout` for any in-flight startup reconciliation and queued anchor persistence
+/// to complete. Never acquires `RUNTIME`. Returns `true` if all pending work finished.
+pub fn flush_pending_persist(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    if let Some(gate) = RECONCILE_GATE.get() {
+        if !gate.wait_if_started(deadline) {
+            return false;
+        }
+    }
+    let Some(worker) = PERSIST_WORKER.get() else {
+        return true;
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    worker.flush(remaining)
 }
 
 fn harden_existing_file_anchors() {
@@ -671,8 +942,20 @@ fn harden_existing_file_anchors() {
     }
 }
 
-fn load_and_reconcile() -> RuntimeLicense {
-    let now = unix_now();
+#[cfg(test)]
+type TestReadAnchorsHook = Arc<dyn Fn() -> (Option<PersistedState>, bool) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_READ_ANCHORS_HOOK: OnceLock<Mutex<Option<TestReadAnchorsHook>>> = OnceLock::new();
+
+fn read_anchors_from_storage() -> (Option<PersistedState>, bool) {
+    #[cfg(test)]
+    if let Some(hook) = TEST_READ_ANCHORS_HOOK
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    {
+        return hook();
+    }
     harden_existing_file_anchors();
     let mut raw_blobs: Vec<String> = Vec::new();
     if let Some(p) = primary_anchor_path() {
@@ -702,43 +985,90 @@ fn load_and_reconcile() -> RuntimeLicense {
         }
     }
 
-    let mut merged = if valid_states.is_empty() {
-        PersistedState {
-            started_at: now,
-            high_water: now,
-            server_anchored: false,
-            prompt_dismissed: false,
-            license_key: None,
-            activation_id: None,
-            activations_used: 0,
-            activations_limit: 0,
-            license_verified_at: 0,
-            tampered: saw_corrupt,
+    if valid_states.is_empty() {
+        return (None, saw_corrupt);
+    }
+
+    let mut acc = valid_states[0].clone();
+    for st in &valid_states[1..] {
+        if st.started_at > 0 && (acc.started_at == 0 || st.started_at < acc.started_at) {
+            acc.started_at = st.started_at;
         }
-    } else {
-        let mut acc = valid_states[0].clone();
-        for st in &valid_states[1..] {
-            if st.started_at > 0 && (acc.started_at == 0 || st.started_at < acc.started_at) {
-                acc.started_at = st.started_at;
-            }
-            if st.high_water > acc.high_water {
-                acc.high_water = st.high_water;
-            }
-            acc.server_anchored |= st.server_anchored;
-            acc.prompt_dismissed |= st.prompt_dismissed;
-            acc.tampered |= st.tampered;
-            if st.license_key.is_some() && st.license_verified_at >= acc.license_verified_at {
-                acc.license_key = st.license_key.clone();
-                acc.activation_id = st.activation_id.clone();
-                acc.activations_used = st.activations_used;
-                acc.activations_limit = st.activations_limit;
-                acc.license_verified_at = st.license_verified_at;
-            }
+        if st.high_water > acc.high_water {
+            acc.high_water = st.high_water;
         }
-        if saw_corrupt {
-            acc.tampered = true;
+        acc.server_anchored |= st.server_anchored;
+        acc.prompt_dismissed |= st.prompt_dismissed;
+        acc.tampered |= st.tampered;
+        if st.license_key.is_some() && st.license_verified_at >= acc.license_verified_at {
+            acc.license_key = st.license_key.clone();
+            acc.activation_id = st.activation_id.clone();
+            acc.activations_used = st.activations_used;
+            acc.activations_limit = st.activations_limit;
+            acc.license_verified_at = st.license_verified_at;
         }
-        acc
+    }
+    if saw_corrupt {
+        acc.tampered = true;
+    }
+    (Some(acc), saw_corrupt)
+}
+
+fn merge_reconciled_state(
+    disk: Option<PersistedState>,
+    saw_corrupt: bool,
+    current: &PersistedState,
+    deactivated_before_reconcile: bool,
+    now: i64,
+) -> (PersistedState, bool, i64) {
+    let mut merged = match disk {
+        None => {
+            let mut acc = current.clone();
+            if acc.started_at <= 0 {
+                acc.started_at = now;
+            }
+            if acc.high_water <= 0 {
+                acc.high_water = now;
+            }
+            if saw_corrupt {
+                acc.tampered = true;
+            }
+            acc
+        }
+        Some(d) => {
+            let mut acc = d;
+            if current.started_at > 0
+                && (acc.started_at <= 0 || current.started_at < acc.started_at)
+            {
+                acc.started_at = current.started_at;
+            }
+            if current.high_water > acc.high_water {
+                acc.high_water = current.high_water;
+            }
+            acc.server_anchored |= current.server_anchored;
+            acc.prompt_dismissed |= current.prompt_dismissed;
+            acc.tampered |= current.tampered | saw_corrupt;
+
+            if current.license_key.is_some()
+                && current.license_verified_at >= acc.license_verified_at
+            {
+                acc.license_key = current.license_key.clone();
+                acc.activation_id = current.activation_id.clone();
+                acc.activations_used = current.activations_used;
+                acc.activations_limit = current.activations_limit;
+                acc.license_verified_at = current.license_verified_at;
+                if current.license_verified_at > 0 {
+                    acc.tampered = false;
+                }
+            } else if deactivated_before_reconcile {
+                acc.license_key = None;
+                acc.activation_id = None;
+                acc.activations_used = 0;
+                acc.activations_limit = 0;
+                acc.license_verified_at = 0;
+            }
+            acc
+        }
     };
 
     let clock_tampered = now + CLOCK_ROLLBACK_TOLERANCE_SECS < merged.high_water;
@@ -751,20 +1081,79 @@ fn load_and_reconcile() -> RuntimeLicense {
         now
     };
 
-    persist_all_anchors(&merged);
+    (merged, clock_tampered, effective_now)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+#[allow(dead_code)]
+fn load_and_reconcile() -> RuntimeLicense {
+    let now = unix_now();
+    let (disk, saw_corrupt) = read_anchors_from_storage();
+    let empty = PersistedState {
+        started_at: now,
+        high_water: now,
+        ..PersistedState::default()
+    };
+    let (merged, clock_tampered, effective_now) =
+        merge_reconciled_state(disk, saw_corrupt, &empty, false, now);
+
+    enqueue_persist(merged.clone());
 
     let rt = RuntimeLicense {
         state: merged,
         boot_instant: Instant::now(),
         boot_effective_now: effective_now,
         clock_tampered,
+        reconciled: true,
+        deactivated_before_reconcile: false,
     };
     update_fast_atomics(&rt);
     rt
 }
 
+fn reconcile_startup() {
+    struct GateGuard;
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            reconcile_gate().mark_done();
+        }
+    }
+    let _gate_guard = GateGuard;
+
+    // Read anchor files and OS keychain/registry completely off-lock.
+    let (disk, saw_corrupt) = read_anchors_from_storage();
+    let now = unix_now();
+
+    let to_persist = {
+        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let (merged, clock_tampered, effective_now) = merge_reconciled_state(
+            disk,
+            saw_corrupt,
+            &rt.state,
+            rt.deactivated_before_reconcile,
+            now,
+        );
+        rt.state = merged;
+        rt.boot_instant = Instant::now();
+        rt.boot_effective_now = effective_now;
+        rt.clock_tampered = clock_tampered;
+        rt.reconciled = true;
+        rt.deactivated_before_reconcile = false;
+        RECONCILED.store(true, Ordering::Release);
+        update_fast_atomics(&rt);
+        rt.state.clone()
+    };
+
+    enqueue_persist(to_persist);
+    notify_change();
+}
+
 fn runtime_mutex() -> &'static Mutex<RuntimeLicense> {
-    RUNTIME.get_or_init(|| Mutex::new(load_and_reconcile()))
+    RUNTIME.get_or_init(|| {
+        let rt = RuntimeLicense::new_pending();
+        update_fast_atomics(&rt);
+        Mutex::new(rt)
+    })
 }
 
 fn effective_now_for(rt: &RuntimeLicense) -> i64 {
@@ -793,14 +1182,33 @@ fn update_fast_atomics(rt: &RuntimeLicense) {
     FAST_UNLOCKED.store(now < expires_at, Ordering::SeqCst);
 }
 
-/// Initialize the license & trial subsystem and kick off background server-side trial anchoring
-/// and silent license validation.
+#[cfg(test)]
+static TEST_SKIP_NETWORK_IN_INIT: AtomicBool = AtomicBool::new(false);
+
+/// Initialize the license & trial subsystem and kick off background anchor reconciliation,
+/// server-side trial anchoring, and silent license validation.
 pub fn init() {
     let _ = runtime_mutex();
-    std::thread::spawn(|| {
-        sync_with_server_blocking();
-        validate_existing_license_blocking();
-    });
+    if INIT_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    reconcile_gate().mark_started();
+    let _ = std::thread::Builder::new()
+        .name("komma-license-init".to_string())
+        .spawn(|| {
+            reconcile_startup();
+            #[cfg(test)]
+            if TEST_SKIP_NETWORK_IN_INIT.load(Ordering::Acquire) {
+                return;
+            }
+            sync_with_server_blocking();
+            validate_existing_license_blocking();
+        });
+}
+
+/// Returns `true` once background startup anchor reconciliation has completed.
+pub fn is_reconciled() -> bool {
+    RECONCILED.load(Ordering::Acquire)
 }
 
 /// Fast, lock-free check used by recording, voice typing, shortcuts, and tray handlers.
@@ -948,7 +1356,7 @@ pub fn snapshot() -> LicenseSnapshot {
             status: LicenseStatus::Trial {
                 remaining_secs: remaining,
             },
-            show_initial_prompt: !rt.state.prompt_dismissed,
+            show_initial_prompt: rt.reconciled && !rt.state.prompt_dismissed,
             masked_key: None,
             activation_id: None,
             activations_used: 0,
@@ -962,23 +1370,35 @@ pub fn snapshot() -> LicenseSnapshot {
 
 /// Dismiss the initial "Have a license key?" onboarding prompt and continue the 7-day trial.
 pub fn dismiss_initial_prompt() {
-    {
+    let to_persist = {
         let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
         rt.state.prompt_dismissed = true;
-        persist_all_anchors(&rt.state);
+        update_fast_atomics(&rt);
+        should_enqueue_persist(&rt).then(|| rt.state.clone())
+    };
+    if let Some(state) = to_persist {
+        enqueue_persist(state);
     }
     notify_change();
 }
 
 /// Periodically persist the high-water clock mark so clock rollbacks across restarts are caught.
 pub fn touch_high_water() {
-    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    let now = effective_now_for(&rt);
-    if now > rt.state.high_water.saturating_add(60) {
-        rt.state.high_water = now;
-        persist_all_anchors(&rt.state);
+    let to_persist = {
+        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let now = effective_now_for(&rt);
+        let persisted = if now > rt.state.high_water.saturating_add(60) {
+            rt.state.high_water = now;
+            should_enqueue_persist(&rt).then(|| rt.state.clone())
+        } else {
+            None
+        };
+        update_fast_atomics(&rt);
+        persisted
+    };
+    if let Some(state) = to_persist {
+        enqueue_persist(state);
     }
-    update_fast_atomics(&rt);
 }
 
 pub fn open_checkout_url() {
@@ -1137,7 +1557,7 @@ fn sync_with_server_blocking() {
         return;
     }
 
-    {
+    let to_persist = {
         let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
         if server_started < rt.state.started_at || rt.state.started_at <= 0 {
             rt.state.started_at = server_started;
@@ -1147,8 +1567,11 @@ fn sync_with_server_blocking() {
         }
         rt.state.server_anchored = true;
         // If the user previously failed local tamper checks, a clean server sync still respects earliest start.
-        persist_all_anchors(&rt.state);
         update_fast_atomics(&rt);
+        should_enqueue_persist(&rt).then(|| rt.state.clone())
+    };
+    if let Some(state) = to_persist {
+        enqueue_persist(state);
     }
     notify_change();
 }
@@ -1190,39 +1613,48 @@ fn validate_existing_license_blocking() {
     if status_code == 200 {
         let status = extract_json_string(&body, "status").unwrap_or_default();
         if status == "revoked" || status == "disabled" {
-            {
+            let to_persist = {
                 let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
                 rt.state.license_key = None;
                 rt.state.activation_id = None;
                 rt.state.activations_used = 0;
                 rt.state.activations_limit = 0;
-                persist_all_anchors(&rt.state);
                 update_fast_atomics(&rt);
+                should_enqueue_persist(&rt).then(|| rt.state.clone())
+            };
+            if let Some(state) = to_persist {
+                enqueue_persist(state);
             }
             notify_change();
         } else {
-            {
+            let to_persist = {
                 let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
                 let (used, limit) =
                     parse_polar_activation_counts(&body, rt.state.activations_used.max(1));
                 rt.state.activations_used = used;
                 rt.state.activations_limit = limit;
                 rt.state.license_verified_at = unix_now();
-                persist_all_anchors(&rt.state);
                 update_fast_atomics(&rt);
+                should_enqueue_persist(&rt).then(|| rt.state.clone())
+            };
+            if let Some(state) = to_persist {
+                enqueue_persist(state);
             }
             notify_change();
         }
     } else if status_code == 404 || status_code == 403 {
         // Activation no longer exists or key was revoked on Polar.
-        {
+        let to_persist = {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
             rt.state.license_key = None;
             rt.state.activation_id = None;
             rt.state.activations_used = 0;
             rt.state.activations_limit = 0;
-            persist_all_anchors(&rt.state);
             update_fast_atomics(&rt);
+            should_enqueue_persist(&rt).then(|| rt.state.clone())
+        };
+        if let Some(state) = to_persist {
+            enqueue_persist(state);
         }
         notify_change();
     }
@@ -1266,7 +1698,7 @@ pub fn activate_license_key(raw_key: &str) -> Result<LicenseSnapshot, String> {
 
         let (used, limit) = parse_polar_activation_counts(&body, 1);
         let now = unix_now();
-        {
+        let to_persist = {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
             rt.state.license_key = Some(key.to_string());
             rt.state.activation_id = Some(activation_id);
@@ -1275,8 +1707,12 @@ pub fn activate_license_key(raw_key: &str) -> Result<LicenseSnapshot, String> {
             rt.state.license_verified_at = now;
             rt.state.tampered = false;
             rt.state.prompt_dismissed = true;
-            persist_all_anchors(&rt.state);
+            rt.deactivated_before_reconcile = false;
             update_fast_atomics(&rt);
+            should_enqueue_persist(&rt).then(|| rt.state.clone())
+        };
+        if let Some(state) = to_persist {
+            enqueue_persist(state);
         }
         notify_change();
         return Ok(snapshot());
@@ -1333,15 +1769,21 @@ pub fn deactivate_license_key() -> Result<LicenseSnapshot, String> {
 
     let status_code = resp.status().as_u16();
     if status_code == 204 || status_code == 200 || status_code == 404 {
-        {
+        let to_persist = {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
             rt.state.license_key = None;
             rt.state.activation_id = None;
             rt.state.activations_used = 0;
             rt.state.activations_limit = 0;
             rt.state.license_verified_at = 0;
-            persist_all_anchors(&rt.state);
+            if !rt.reconciled {
+                rt.deactivated_before_reconcile = true;
+            }
             update_fast_atomics(&rt);
+            should_enqueue_persist(&rt).then(|| rt.state.clone())
+        };
+        if let Some(state) = to_persist {
+            enqueue_persist(state);
         }
         notify_change();
         return Ok(snapshot());
@@ -1842,5 +2284,550 @@ mod tests {
             0
         };
         assert_eq!(licensed_wakeups_per_hour, 0);
+    }
+
+    struct TestPersistHookGuard;
+    impl Drop for TestPersistHookGuard {
+        fn drop(&mut self) {
+            if let Some(slot) = TEST_PERSIST_HOOK.get() {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    struct TestReadHookGuard;
+    impl Drop for TestReadHookGuard {
+        fn drop(&mut self) {
+            if let Some(slot) = TEST_READ_ANCHORS_HOOK.get() {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    fn install_test_persist_hook(hook: TestPersistHook) -> TestPersistHookGuard {
+        let slot = TEST_PERSIST_HOOK.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        TestPersistHookGuard
+    }
+
+    fn install_test_read_hook(hook: TestReadAnchorsHook) -> TestReadHookGuard {
+        let slot = TEST_READ_ANCHORS_HOOK.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        TestReadHookGuard
+    }
+
+    #[test]
+    fn runtime_remains_lockable_while_anchor_io_is_stalled() {
+        use std::sync::mpsc;
+
+        let _env_guard = crate::models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = flush_pending_persist(Duration::from_secs(2));
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<PersistedState>::new()));
+
+        let gate_hook = Arc::clone(&gate);
+        let recorded_hook = Arc::clone(&recorded);
+        let _hook_guard = install_test_persist_hook(Arc::new(move |st: &PersistedState| {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate_hook;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+            }
+            recorded_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(st.clone());
+        }));
+
+        // Ensure runtime is in reconciled state so dismiss_initial_prompt enqueues immediately.
+        {
+            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            rt.reconciled = true;
+            rt.state.prompt_dismissed = false;
+            rt.state.high_water = unix_now().saturating_sub(120);
+        }
+
+        // Calling dismiss_initial_prompt on a helper thread with a bounded wait guarantees this
+        // test fails cleanly (instead of hanging) if synchronous persistence under RUNTIME is
+        // ever restored.
+        let (dismiss_done_tx, dismiss_done_rx) = mpsc::channel::<Duration>();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            dismiss_initial_prompt();
+            let _ = dismiss_done_tx.send(start.elapsed());
+        });
+
+        let dismiss_elapsed = dismiss_done_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("dismiss_initial_prompt() stalled on anchor I/O");
+        assert!(
+            dismiss_elapsed < Duration::from_millis(50),
+            "dismiss_initial_prompt() should be non-blocking, took {dismiss_elapsed:?}"
+        );
+
+        // Wait until the background persistence worker is actively stalled inside the hook.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("persistence worker did not enter hook");
+
+        // RUNTIME must remain immediately lockable while anchor I/O is stalled.
+        assert!(
+            runtime_mutex().try_lock().is_ok(),
+            "RUNTIME must not be held while persist_all_anchors is running"
+        );
+
+        let snap_start = Instant::now();
+        let snap = snapshot();
+        assert!(
+            snap_start.elapsed() < Duration::from_millis(50),
+            "snapshot() stalled while anchor I/O was in flight"
+        );
+        assert!(!snap.show_initial_prompt);
+
+        let hw_start = Instant::now();
+        touch_high_water();
+        assert!(
+            hw_start.elapsed() < Duration::from_millis(50),
+            "touch_high_water() stalled while anchor I/O was in flight"
+        );
+
+        // Release the stalled persistence hook and flush.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        assert!(
+            flush_pending_persist(Duration::from_secs(2)),
+            "flush_pending_persist() timed out after releasing hook"
+        );
+
+        let writes = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            writes.last().is_some_and(|st| st.prompt_dismissed),
+            "latest persisted state should preserve prompt_dismissed"
+        );
+    }
+
+    #[test]
+    fn persist_worker_coalesces_in_strict_order_preserving_deactivation_and_dismissal() {
+        use std::sync::mpsc;
+
+        let (first_started_tx, first_started_rx) = mpsc::channel::<()>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let writes = Arc::new(Mutex::new(Vec::<PersistedState>::new()));
+        let write_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let gate_worker = Arc::clone(&gate);
+        let writes_worker = Arc::clone(&writes);
+        let count_worker = Arc::clone(&write_count);
+
+        let worker = PersistWorker::spawn_with(move |req: PersistRequest| {
+            let idx = count_worker.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                let _ = first_started_tx.send(());
+                let (lock, cv) = &*gate_worker;
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*released {
+                    released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            writes_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(req.state);
+        });
+
+        let base = PersistedState {
+            started_at: 1_700_000_000,
+            high_water: 1_700_001_000,
+            server_anchored: true,
+            prompt_dismissed: false,
+            license_key: Some("KOMMA-TEST-KEY-0001".to_string()),
+            activation_id: Some("act-0001".to_string()),
+            activations_used: 1,
+            activations_limit: 2,
+            license_verified_at: 1_700_001_000,
+            tampered: false,
+        };
+
+        // 1. Enqueue an initial high-water write and wait until the worker starts it.
+        worker.enqueue(PersistRequest {
+            state: base.clone(),
+            primary_path: None,
+            secondary_path: None,
+        });
+        first_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not start first write");
+
+        // 2. While write #1 is stalled, enqueue rapid mutations: prompt dismissal, newer high-water,
+        //    and finally deactivation.
+        let mut s2 = base.clone();
+        s2.prompt_dismissed = true;
+        s2.high_water = 1_700_001_100;
+        worker.enqueue(PersistRequest {
+            state: s2.clone(),
+            primary_path: None,
+            secondary_path: None,
+        });
+
+        let mut s3 = s2.clone();
+        s3.high_water = 1_700_001_200;
+        worker.enqueue(PersistRequest {
+            state: s3.clone(),
+            primary_path: None,
+            secondary_path: None,
+        });
+
+        let mut s4 = s3;
+        s4.license_key = None;
+        s4.activation_id = None;
+        s4.activations_used = 0;
+        s4.activations_limit = 0;
+        s4.license_verified_at = 0;
+        worker.enqueue(PersistRequest {
+            state: s4,
+            primary_path: None,
+            secondary_path: None,
+        });
+
+        // Bounded flush must time out cleanly while write #1 is still blocked.
+        assert!(
+            !worker.flush(Duration::from_millis(20)),
+            "flush should return false when timeout expires during stalled write"
+        );
+
+        // Release write #1 and flush.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        assert!(
+            worker.flush(Duration::from_secs(2)),
+            "flush should succeed after releasing stalled write"
+        );
+        worker.shutdown();
+
+        let recorded = writes.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            recorded.len(),
+            2,
+            "rapid intermediate mutations should coalesce into a single follow-up write, got {}",
+            recorded.len()
+        );
+        assert_eq!(recorded[0].high_water, 1_700_001_000);
+        assert!(recorded[0].license_key.is_some());
+
+        let final_state = &recorded[1];
+        assert_eq!(final_state.high_water, 1_700_001_200);
+        assert!(final_state.prompt_dismissed);
+        assert!(
+            final_state.license_key.is_none() && final_state.activation_id.is_none(),
+            "deactivation must not be overwritten by older high-water updates"
+        );
+    }
+
+    #[test]
+    fn init_returns_before_slow_reconciliation_and_merges_early_mutations() {
+        use std::sync::mpsc;
+
+        // Part A: Verify merge_reconciled_state preserves monotonic rules and early mutations.
+        let now = 1_700_005_000;
+        let disk_trial = PersistedState {
+            started_at: 1_700_000_000,
+            high_water: 1_700_004_000,
+            server_anchored: true,
+            prompt_dismissed: false,
+            license_key: None,
+            activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
+            license_verified_at: 0,
+            tampered: false,
+        };
+        let early_dismiss = PersistedState {
+            started_at: now,
+            high_water: now,
+            prompt_dismissed: true,
+            ..PersistedState::default()
+        };
+        let (merged, clock_tampered, _) =
+            merge_reconciled_state(Some(disk_trial.clone()), false, &early_dismiss, false, now);
+        assert!(!clock_tampered);
+        assert_eq!(merged.started_at, 1_700_000_000, "earliest started_at wins");
+        assert_eq!(merged.high_water, now, "highest high_water wins");
+        assert!(merged.server_anchored, "server_anchored OR-ed");
+        assert!(merged.prompt_dismissed, "early prompt_dismissed preserved");
+
+        // Early deactivation must not be resurrected by a stale licensed disk anchor.
+        let disk_licensed = PersistedState {
+            license_key: Some("KOMMA-STALE-KEY-1234".to_string()),
+            activation_id: Some("act-stale".to_string()),
+            activations_used: 1,
+            activations_limit: 2,
+            license_verified_at: 1_700_003_000,
+            ..disk_trial.clone()
+        };
+        let (merged_deact, _, _) = merge_reconciled_state(
+            Some(disk_licensed),
+            false,
+            &early_dismiss,
+            true,
+            now,
+        );
+        assert!(
+            merged_deact.license_key.is_none() && merged_deact.activation_id.is_none(),
+            "deactivation before reconcile must not be overwritten by stale disk license"
+        );
+
+        // Part B: Verify background startup reconciliation does not block the caller thread and
+        // transitions show_initial_prompt from false (pending) to true (reconciled).
+        let _env_guard = crate::models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = flush_pending_persist(Duration::from_secs(2));
+
+        let (read_entered_tx, read_entered_rx) = mpsc::channel::<()>();
+        let read_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let read_gate_hook = Arc::clone(&read_gate);
+        let fresh_now = unix_now();
+        let disk_state = PersistedState {
+            started_at: fresh_now - 3_600,
+            high_water: fresh_now - 10,
+            server_anchored: false,
+            prompt_dismissed: false,
+            license_key: None,
+            activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
+            license_verified_at: 0,
+            tampered: false,
+        };
+        let _read_guard = install_test_read_hook(Arc::new(move || {
+            let _ = read_entered_tx.send(());
+            let (lock, cv) = &*read_gate_hook;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+            }
+            (Some(disk_state.clone()), false)
+        }));
+        let _persist_guard = install_test_persist_hook(Arc::new(|_| {}));
+
+        // Reset runtime to pending reconciling state to simulate cold boot.
+        {
+            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            *rt = RuntimeLicense::new_pending();
+            update_fast_atomics(&rt);
+        }
+
+        struct SkipNetGuard;
+        impl Drop for SkipNetGuard {
+            fn drop(&mut self) {
+                TEST_SKIP_NETWORK_IN_INIT.store(false, Ordering::Release);
+            }
+        }
+        TEST_SKIP_NETWORK_IN_INIT.store(true, Ordering::Release);
+        let _skip_net_guard = SkipNetGuard;
+        INIT_STARTED.store(false, Ordering::SeqCst);
+        RECONCILED.store(false, Ordering::SeqCst);
+        {
+            let mut g = reconcile_gate()
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.started = false;
+            g.done = false;
+        }
+
+        let (init_done_tx, init_done_rx) = mpsc::channel::<Duration>();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            init();
+            let _ = init_done_tx.send(start.elapsed());
+        });
+
+        let init_elapsed = init_done_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("init() blocked on slow reconciliation");
+        assert!(
+            init_elapsed < Duration::from_millis(50),
+            "init() should return immediately before slow reconciliation, took {init_elapsed:?}"
+        );
+
+        read_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background reconciliation did not start");
+
+        // While reconciliation is stalled, snapshot() and is_unlocked() return immediately
+        // and show_initial_prompt stays false so the modal never flashes prematurely.
+        assert!(!is_reconciled());
+        let pending_snap = snapshot();
+        assert!(
+            !pending_snap.show_initial_prompt,
+            "show_initial_prompt must stay false while reconciliation is pending"
+        );
+        assert!(is_unlocked());
+
+        // Release slow reconciliation and verify flush_pending_persist waits for it to finish
+        // and show_initial_prompt transitions to true.
+        let rev_before = change_rev();
+        {
+            let (lock, cv) = &*read_gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        assert!(
+            flush_pending_persist(Duration::from_secs(2)),
+            "flush_pending_persist should wait for in-flight startup reconciliation and persist"
+        );
+        assert!(is_reconciled());
+
+        assert_ne!(
+            change_rev(),
+            rev_before,
+            "reconciliation completion should notify change listeners"
+        );
+        let reconciled_snap = snapshot();
+        assert!(
+            reconciled_snap.show_initial_prompt,
+            "show_initial_prompt should transition to true after reconciliation completes"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark harness with simulated 50ms and 150ms OS subprocess latency; run with --ignored --nocapture"]
+    fn bench_async_license_startup_and_persistence_p50() {
+        fn p50_ms(samples: &mut [Duration]) -> f64 {
+            samples.sort_unstable();
+            samples[samples.len() / 2].as_secs_f64() * 1_000.0
+        }
+
+        let _env_guard = crate::models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = flush_pending_persist(Duration::from_secs(2));
+
+        struct SkipNetGuard;
+        impl Drop for SkipNetGuard {
+            fn drop(&mut self) {
+                TEST_SKIP_NETWORK_IN_INIT.store(false, Ordering::Release);
+            }
+        }
+        TEST_SKIP_NETWORK_IN_INIT.store(true, Ordering::Release);
+        let _skip_net_guard = SkipNetGuard;
+
+        for subprocess_ms in [50u64, 150u64] {
+            let sub_dur = Duration::from_millis(subprocess_ms);
+            // Baseline synchronous model:
+            // - startup runs read_os_anchor + machine_id + persist_all_anchors (3 subprocesses)
+            // - dismiss/touch_high_water/lock wait run 1 subprocess while holding RUNTIME
+            let sync_startup_p50 = (subprocess_ms * 3) as f64;
+            let sync_ui_write_p50 = subprocess_ms as f64;
+            let sync_lock_wait_p50 = subprocess_ms as f64;
+
+            let _read_guard = install_test_read_hook(Arc::new(move || {
+                // Simulates read_os_anchor() + machine_id() subprocesses
+                std::thread::sleep(sub_dur * 2);
+                (None, false)
+            }));
+            let _persist_guard = install_test_persist_hook(Arc::new(move |_| {
+                // Simulates write_os_anchor() subprocess
+                std::thread::sleep(sub_dur);
+            }));
+
+            let iterations = 5;
+            let mut startup_samples = Vec::with_capacity(iterations);
+            let mut dismiss_samples = Vec::with_capacity(iterations);
+            let mut touch_hw_samples = Vec::with_capacity(iterations);
+            let mut lock_wait_samples = Vec::with_capacity(iterations);
+
+            for _ in 0..iterations {
+                // Reset startup state
+                {
+                    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+                    *rt = RuntimeLicense::new_pending();
+                    update_fast_atomics(&rt);
+                }
+                INIT_STARTED.store(false, Ordering::SeqCst);
+                RECONCILED.store(false, Ordering::SeqCst);
+                {
+                    let mut g = reconcile_gate()
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    g.started = false;
+                    g.done = false;
+                }
+
+                // 1. Measure main-thread init() + first-frame snapshot()
+                let t0 = Instant::now();
+                init();
+                let _ = snapshot();
+                startup_samples.push(t0.elapsed());
+
+                assert!(flush_pending_persist(Duration::from_secs(5)));
+
+                // 2. Measure UI-thread dismiss_initial_prompt()
+                let t1 = Instant::now();
+                dismiss_initial_prompt();
+                dismiss_samples.push(t1.elapsed());
+
+                // 3. Measure RUNTIME lock wait via snapshot() while persist worker is busy
+                std::thread::sleep(Duration::from_millis(5));
+                let t_lock = Instant::now();
+                let _ = snapshot();
+                lock_wait_samples.push(t_lock.elapsed());
+
+                assert!(flush_pending_persist(Duration::from_secs(5)));
+
+                // 4. Measure UI-thread touch_high_water() when high_water triggers persistence
+                {
+                    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.state.high_water = unix_now().saturating_sub(120);
+                }
+                let t2 = Instant::now();
+                touch_high_water();
+                touch_hw_samples.push(t2.elapsed());
+
+                assert!(flush_pending_persist(Duration::from_secs(5)));
+            }
+
+            let async_startup_p50 = p50_ms(&mut startup_samples);
+            let async_dismiss_p50 = p50_ms(&mut dismiss_samples);
+            let async_touch_p50 = p50_ms(&mut touch_hw_samples);
+            let async_lock_p50 = p50_ms(&mut lock_wait_samples);
+
+            println!(
+                "[subprocess={subprocess_ms}ms] startup_p50: sync~={sync_startup_p50:.1}ms -> async={async_startup_p50:.3}ms | \
+                 dismiss_p50: sync~={sync_ui_write_p50:.1}ms -> async={async_dismiss_p50:.3}ms | \
+                 touch_hw_p50: sync~={sync_ui_write_p50:.1}ms -> async={async_touch_p50:.3}ms | \
+                 lock_wait_p50: sync~={sync_lock_wait_p50:.1}ms -> async={async_lock_p50:.3}ms"
+            );
+
+            assert!(
+                async_startup_p50 < 1.0,
+                "expected startup p50 < 1 ms, got {async_startup_p50:.3} ms"
+            );
+            assert!(
+                async_dismiss_p50 < 1.0,
+                "expected dismiss_initial_prompt p50 < 1 ms, got {async_dismiss_p50:.3} ms"
+            );
+            assert!(
+                async_touch_p50 < 1.0,
+                "expected touch_high_water p50 < 1 ms, got {async_touch_p50:.3} ms"
+            );
+            assert!(
+                async_lock_p50 < 1.0,
+                "expected RUNTIME lock wait p50 < 1 ms, got {async_lock_p50:.3} ms"
+            );
+        }
     }
 }

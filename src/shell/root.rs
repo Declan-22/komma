@@ -950,6 +950,38 @@ fn link_external_event_in_memory(
     }
 }
 
+/// Awaits whichever completes first: `timer` (returns `true`) or `change` (returns `false`).
+fn race_timer_or_change<T, C>(timer: T, change: C) -> impl std::future::Future<Output = bool>
+where
+    T: std::future::Future<Output = ()> + Unpin,
+    C: std::future::Future<Output = u64> + Unpin,
+{
+    struct Race<T, C> {
+        timer: T,
+        change: C,
+    }
+    impl<T, C> std::future::Future for Race<T, C>
+    where
+        T: std::future::Future<Output = ()> + Unpin,
+        C: std::future::Future<Output = u64> + Unpin,
+    {
+        type Output = bool;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if std::pin::Pin::new(&mut self.change).poll(cx).is_ready() {
+                return std::task::Poll::Ready(false);
+            }
+            if std::pin::Pin::new(&mut self.timer).poll(cx).is_ready() {
+                return std::task::Poll::Ready(true);
+            }
+            std::task::Poll::Pending
+        }
+    }
+    Race { timer, change }
+}
+
 impl RootView {
     pub fn new(cx: &mut Context<Self>, store: Store) -> Self {
         let spaces = store.spaces();
@@ -1402,9 +1434,14 @@ impl RootView {
             let mut last_rev = initial_license_rev;
             let mut current_snap = initial_license_snap;
             loop {
-                if let Some(interval) = crate::license::next_poll_interval(&current_snap) {
-                    cx.background_executor().timer(interval).await;
-                    crate::license::touch_high_water();
+                if !crate::license::is_reconciled() {
+                    let _ = crate::license::next_change(last_rev).await;
+                } else if let Some(interval) = crate::license::next_poll_interval(&current_snap) {
+                    let timer = cx.background_executor().timer(interval);
+                    let change = crate::license::next_change(last_rev);
+                    if race_timer_or_change(timer, change).await {
+                        crate::license::touch_high_water();
+                    }
                 } else {
                     let _ = crate::license::next_change(last_rev).await;
                 }
@@ -1415,7 +1452,16 @@ impl RootView {
                         let changed = !root.license_snapshot.ui_eq(&next_snap);
                         let just_expired =
                             root.license_snapshot.is_unlocked() && !next_snap.is_unlocked();
+                        let prompt_just_shown = !root.license_snapshot.show_initial_prompt
+                            && next_snap.show_initial_prompt;
+                        let prompt_just_hidden = root.license_snapshot.show_initial_prompt
+                            && !next_snap.show_initial_prompt;
                         root.license_snapshot = next_snap.clone();
+                        if prompt_just_shown {
+                            root.animate_fade("lic-init-modal", 1.0, cx);
+                        } else if prompt_just_hidden {
+                            root.animate_fade("lic-init-modal", 0.0, cx);
+                        }
                         if just_expired {
                             if root.recording_session.is_some() {
                                 root.stop_active_recording(cx);
@@ -10157,6 +10203,7 @@ impl RootView {
             return;
         }
         self.flush_pending_saves();
+        crate::license::flush_pending_persist(Duration::from_secs(2));
         match crate::updater::apply_update_and_relaunch() {
             Ok(()) => {
                 crate::voice_typing_os::shutdown_global_hook();
