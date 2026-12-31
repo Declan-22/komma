@@ -159,13 +159,16 @@ jobs:
           shared-key: macos-${{ matrix.arch }}
 
       - name: Import Apple Signing Certificate (optional)
-        if: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' }}
         shell: bash
         env:
           CERT_B64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASS: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
         run: |
+          if [[ -z "$CERT_B64" ]]; then
+            echo "No APPLE_CERTIFICATE_P12_BASE64 secret configured — skipping certificate import."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/komma-signing.keychain-db"
           CERT_PATH="$RUNNER_TEMP/certificate.p12"
           echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
@@ -295,15 +298,19 @@ jobs:
           cat dist/latest.json
 
       - name: Upload release files & latest.json to Cloudflare R2
-        if: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_BUCKET != '' }}
         env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
-          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          if [[ -z "$R2_ACCOUNT_ID" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" || -z "$R2_BUCKET" ]]; then
+            echo "Cloudflare R2 secrets not configured — skipping R2 upload."
+            exit 0
+          fi
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           # 1. Versioned immutable artifacts (used by latest.json)
           for file in \
             Komma-Setup-windows-x64.exe \
