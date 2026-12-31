@@ -49,6 +49,7 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4096;
 const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_JSON_DEPTH: usize = 32;
 
 #[cfg(target_os = "macos")]
 const EXPECTED_MACOS_TEAM_ID: Option<&str> = option_env!("KOMMA_APPLE_TEAM_ID");
@@ -2153,6 +2154,7 @@ impl JsonVal {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -2160,6 +2162,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -2200,6 +2203,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
+        let result = self.parse_object_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_object_inner(&mut self) -> Result<JsonVal, String> {
         self.pos += 1; // '{'
         let mut map = HashMap::new();
         self.skip_ws();
@@ -2231,6 +2244,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
+        let result = self.parse_array_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_array_inner(&mut self) -> Result<JsonVal, String> {
         self.pos += 1; // '['
         let mut arr = Vec::new();
         self.skip_ws();
@@ -3900,5 +3923,207 @@ TeamIdentifier=ABC123DEF4
             0,
             "zero HTTP requests must be sent to http://127.0.0.1 under strict policy"
         );
+    }
+
+    #[test]
+    fn json_parser_rejects_deeply_nested_arrays_and_objects() {
+        // 50,000 nested arrays must return Err cleanly instead of overflowing the stack.
+        const DEEP: usize = 50_000;
+        let mut deep_arrays = String::with_capacity(DEEP * 2);
+        for _ in 0..DEEP {
+            deep_arrays.push('[');
+        }
+        for _ in 0..DEEP {
+            deep_arrays.push(']');
+        }
+        let arr_err = parse_manifest_json(&deep_arrays).unwrap_err();
+        assert!(
+            arr_err.contains("JSON nesting depth exceeded"),
+            "expected depth exceeded error for deeply nested arrays, got: {arr_err}"
+        );
+
+        // 50,000 nested objects must return Err cleanly instead of overflowing the stack.
+        let mut deep_objects = String::with_capacity(DEEP * 6 + 2);
+        for _ in 0..DEEP {
+            deep_objects.push_str("{\"a\":");
+        }
+        deep_objects.push('0');
+        for _ in 0..DEEP {
+            deep_objects.push('}');
+        }
+        let obj_err = parse_manifest_json(&deep_objects).unwrap_err();
+        assert!(
+            obj_err.contains("JSON nesting depth exceeded"),
+            "expected depth exceeded error for deeply nested objects, got: {obj_err}"
+        );
+
+        // Mixed alternating object/array nesting beyond MAX_JSON_DEPTH must fail.
+        let mut deep_mixed = String::new();
+        for _ in 0..MAX_JSON_DEPTH {
+            deep_mixed.push_str("{\"a\":[");
+        }
+        deep_mixed.push('0');
+        for _ in 0..MAX_JSON_DEPTH {
+            deep_mixed.push_str("]}");
+        }
+        let mixed_err = parse_manifest_json(&deep_mixed).unwrap_err();
+        assert!(
+            mixed_err.contains("JSON nesting depth exceeded"),
+            "expected depth exceeded error for deeply nested mixed containers, got: {mixed_err}"
+        );
+
+        // Exact boundary: MAX_JSON_DEPTH succeeds, MAX_JSON_DEPTH + 1 fails.
+        let exact_arrays = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(
+            JsonParser::new(&exact_arrays).parse_value().is_ok(),
+            "nesting at exactly MAX_JSON_DEPTH ({MAX_JSON_DEPTH}) should succeed"
+        );
+        let too_deep_arrays = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(
+            JsonParser::new(&too_deep_arrays)
+                .parse_value()
+                .unwrap_err()
+                .contains("JSON nesting depth exceeded")
+        );
+
+        let exact_objects = format!(
+            "{}0{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH),
+            "}".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(
+            JsonParser::new(&exact_objects).parse_value().is_ok(),
+            "object nesting at exactly MAX_JSON_DEPTH ({MAX_JSON_DEPTH}) should succeed"
+        );
+        let too_deep_objects = format!(
+            "{}0{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(
+            JsonParser::new(&too_deep_objects)
+                .parse_value()
+                .unwrap_err()
+                .contains("JSON nesting depth exceeded")
+        );
+
+        // Sibling containers must decrement depth on exit and not trigger false rejections.
+        let sibling_count = MAX_JSON_DEPTH * 3;
+        let sibling_arrays = format!(
+            "[{}]",
+            (0..sibling_count)
+                .map(|_| "[]")
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(
+            JsonParser::new(&sibling_arrays).parse_value().is_ok(),
+            "sibling arrays should not accumulate depth"
+        );
+
+        let sibling_objects = format!(
+            "{{{}}}",
+            (0..sibling_count)
+                .map(|i| format!("\"k{i}\":{{}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(
+            JsonParser::new(&sibling_objects).parse_value().is_ok(),
+            "sibling objects should not accumulate depth"
+        );
+
+        // Valid latest.json manifest continues to parse cleanly.
+        let valid_manifest = r#"{
+            "version": "1.2.3",
+            "pub_date": "2026-01-01T00:00:00Z",
+            "notes": "Release notes",
+            "platforms": {
+                "linux-x86_64": {
+                    "url": "https://releases.komma.so/Komma-linux-x86_64-v1.2.3.tar.gz",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "size": 1024
+                }
+            }
+        }"#;
+        let parsed = parse_manifest_json(valid_manifest).expect("valid manifest should parse");
+        assert_eq!(parsed.version, "1.2.3");
+        assert!(parsed.platforms.contains_key("linux-x86_64"));
+    }
+
+    #[test]
+    fn e2e_deeply_nested_manifest_rejected_by_check_now() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.status = UpdateStatus::Idle;
+        }
+
+        let (kp, pub_bytes) = generate_test_ed25519_keypair();
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(vec![pub_bytes]);
+
+        // 50,000 nested arrays (100,000 bytes < MAX_MANIFEST_BYTES) would overflow the
+        // `komma-updater-manual` thread stack without MAX_JSON_DEPTH.
+        const DEPTH: usize = 50_000;
+        let mut payload = Vec::with_capacity(DEPTH * 2);
+        payload.resize(DEPTH, b'[');
+        payload.resize(DEPTH * 2, b']');
+
+        let sig_b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(kp.sign(&payload).as_ref())
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert("/latest.json".to_string(), (200, payload));
+        routes.insert("/latest.json.sig".to_string(), (200, sig_b64.into_bytes()));
+
+        let (base_url, server_handle) = spawn_mock_http_server(routes, 2);
+        let _url_guard = EnvVarGuard::set("KOMMA_UPDATE_URL", format!("{base_url}/latest.json"));
+
+        check_now();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let err_msg = loop {
+            let snap = snapshot();
+            match snap.status {
+                UpdateStatus::Error(msg) => break msg,
+                UpdateStatus::Idle | UpdateStatus::Checking => {}
+                other => panic!(
+                    "expected UpdateStatus::Error for deeply nested manifest, got: {other:?}"
+                ),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for check_now() to finish"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(
+            err_msg.contains("JSON nesting depth exceeded"),
+            "expected JSON nesting depth exceeded error, got: {err_msg}"
+        );
+
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = server_handle.join();
     }
 }
