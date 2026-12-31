@@ -45,6 +45,7 @@ pub fn render_sidebar(
     spaces: &[SpaceRecord],
     folders: &[FolderRecord],
     license_snap: &crate::license::LicenseSnapshot,
+    updater_snap: &crate::updater::UpdaterSnapshot,
     fades: &HashMap<String, f32>,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -757,6 +758,10 @@ pub fn render_sidebar(
                         })
                 })),
                 ),
+        )
+        .when_some(
+            super::updater_ui::render_sidebar_update_badge(t, root.clone(), updater_snap, fades),
+            |el, badge| el.child(badge),
         )
         .when_some(
             super::license_ui::render_sidebar_trial_badge(t, root.clone(), license_snap, fades),

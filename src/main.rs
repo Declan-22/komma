@@ -17,6 +17,7 @@ mod shell;
 mod theme;
 mod transcribe;
 mod tray;
+mod updater;
 mod voice_typing;
 mod voice_typing_engine;
 mod voice_typing_os;

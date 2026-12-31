@@ -935,6 +935,7 @@ pub struct RootView {
     license_error: Option<String>,
     license_last_error: Option<String>,
     license_timer_task: Option<gpui::Task<()>>,
+    updater_snapshot: crate::updater::UpdaterSnapshot,
 }
 
 fn link_external_event_in_memory(
@@ -1369,6 +1370,7 @@ impl RootView {
             license_error: None,
             license_last_error: None,
             license_timer_task: None,
+            updater_snapshot: crate::updater::snapshot(),
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
@@ -1398,9 +1400,15 @@ impl RootView {
                     .await;
                 crate::license::touch_high_water();
                 let next_snap = crate::license::snapshot();
+                let next_upd = crate::updater::snapshot();
                 let alive = this
                     .update(cx, |root, cx| {
-                        let changed = root.license_snapshot.status != next_snap.status
+                        let upd_changed = root.updater_snapshot != next_upd;
+                        if upd_changed {
+                            root.updater_snapshot = next_upd;
+                        }
+                        let changed = upd_changed
+                            || root.license_snapshot.status != next_snap.status
                             || root.license_snapshot.countdown_short != next_snap.countdown_short
                             || root.license_snapshot.show_initial_prompt
                                 != next_snap.show_initial_prompt;
@@ -3184,6 +3192,7 @@ impl RootView {
                 SettingsTab::VoiceTyping => 2, // NavVoiceTyping
                 SettingsTab::Calendar => 3, // NavCalendar
                 SettingsTab::Billing => 4,  // NavBilling
+                SettingsTab::Updates => 5,  // NavUpdates
             };
             self.push_overlay(OverlayKind::SettingsModal, initial_focus);
             cx.notify();
@@ -10094,6 +10103,42 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn open_updates_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab = SettingsTab::Updates;
+        self.settings_modal_open = true;
+        self.menu_open = false;
+        self.active_menu = None;
+        self.updater_snapshot = crate::updater::snapshot();
+        self.overlays
+            .push(OverlayKind::SettingsModal, 5, self.focus_target);
+        cx.notify();
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        crate::updater::check_now();
+        self.updater_snapshot = crate::updater::snapshot();
+        cx.notify();
+    }
+
+    pub fn install_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        if self.recording_session.is_some() {
+            self.open_updates_settings(cx);
+            return;
+        }
+        self.flush_pending_saves();
+        match crate::updater::apply_update_and_relaunch() {
+            Ok(()) => {
+                crate::voice_typing_os::shutdown_global_hook();
+                crate::tray::shutdown();
+                cx.quit();
+            }
+            Err(_) => {
+                self.updater_snapshot = crate::updater::snapshot();
+                self.open_updates_settings(cx);
+            }
+        }
+    }
+
     pub fn dismiss_initial_license_prompt(&mut self, cx: &mut Context<Self>) {
         crate::license::dismiss_initial_prompt();
         self.license_snapshot = crate::license::snapshot();
@@ -12259,8 +12304,22 @@ impl RootView {
                             self.overlays.set_focus_index(OverlayKind::SettingsModal, 3);
                             cx.notify();
                         }
+                        "down" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 5);
+                            cx.notify();
+                        }
                         "enter" | "space" => {
                             self.set_settings_tab(SettingsTab::Billing, cx);
+                        }
+                        _ => {}
+                    },
+                    SettingsModalControl::NavUpdates => match key {
+                        "up" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 4);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_settings_tab(SettingsTab::Updates, cx);
                         }
                         _ => {}
                     },
@@ -16766,6 +16825,7 @@ impl Render for RootView {
                                             &self.spaces,
                                             &self.folders,
                                             &self.license_snapshot,
+                                            &self.updater_snapshot,
                                             &self.fades,
                                             self.toolbar_tooltip_display.as_deref(),
                                             self.toolbar_tooltip_progress,
@@ -16994,6 +17054,7 @@ impl Render for RootView {
                             .then_some(self.license_last_error.as_deref())
                             .flatten()
                     }),
+                    &self.updater_snapshot,
                     self.create_modal.as_ref().is_none_or(|m| m.closing)
                         && self.speaker_merge_modal.as_ref().is_none_or(|m| m.closing)
                         && self.caret_visible(),

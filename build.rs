@@ -28,13 +28,24 @@ fn main() {
     let rc_path = out_dir.join("komma.rc");
     let res_path = out_dir.join("komma.res");
 
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let ver_parts: Vec<u16> = pkg_version
+        .split(['.', '-', '+'])
+        .take(4)
+        .filter_map(|p| p.parse::<u16>().ok())
+        .collect();
+    let v_major = ver_parts.first().copied().unwrap_or(0);
+    let v_minor = ver_parts.get(1).copied().unwrap_or(0);
+    let v_patch = ver_parts.get(2).copied().unwrap_or(0);
+    let v_build = ver_parts.get(3).copied().unwrap_or(0);
+
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
     let rc_contents = format!(
         r#"1 ICON "{ico_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {v_major},{v_minor},{v_patch},{v_build}
+PRODUCTVERSION {v_major},{v_minor},{v_patch},{v_build}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -49,8 +60,8 @@ BEGIN
             VALUE "ProductName", "Komma\0"
             VALUE "InternalName", "Komma\0"
             VALUE "OriginalFilename", "komma.exe\0"
-            VALUE "FileVersion", "0.1.0\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "FileVersion", "{pkg_version}\0"
+            VALUE "ProductVersion", "{pkg_version}\0"
         END
     END
     BLOCK "VarFileInfo"

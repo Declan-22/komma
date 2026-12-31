@@ -1,0 +1,364 @@
+name: Release Komma
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to package (defaults to Cargo.toml version, e.g. 0.2.0)"
+        required: false
+        type: string
+      notes:
+        description: "Release notes shown in latest.json and GitHub Release"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASES_BASE_URL: https://releases.komma.so
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version & notes
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            VERSION="${RAW_TAG#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+            RAW_TAG="v${VERSION}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+            RAW_TAG="v${VERSION}"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+
+          NOTES="${{ inputs.notes }}"
+          if [[ -z "${NOTES}" ]]; then
+            NOTES="Komma v${VERSION}"
+          fi
+          {
+            echo "notes<<EOF"
+            echo "${NOTES}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TARGET_DIR: D:\komma-target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.arch }}
+          shared-key: windows-${{ matrix.arch }}
+
+      - name: Install Ninja, Inno Setup, and Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install ninja innosetup -y --no-progress
+          if (-not $env:VULKAN_SDK -or -not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) {
+            $vkInstaller = "$env:TEMP\vulkan-sdk.exe"
+            Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile $vkInstaller
+            Start-Process -FilePath $vkInstaller -ArgumentList "--root", "C:\VulkanSDK\latest", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait
+            echo "VULKAN_SDK=C:\VulkanSDK\latest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            echo "C:\VulkanSDK\latest\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Build komma + komma-llm (${{ matrix.target }})
+        shell: pwsh
+        run: |
+          cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Package Windows Installer (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          .\packaging\windows\package.ps1 `
+            -Arch ${{ matrix.arch }} `
+            -Version ${{ needs.prepare.outputs.version }} `
+            -BinDir "$env:CARGO_TARGET_DIR\${{ matrix.target }}\release" `
+            -OutDir dist
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-${{ matrix.arch }}
+          path: |
+            dist/Komma-Setup-windows-${{ matrix.arch }}.exe
+            dist/Komma-Setup-windows-${{ matrix.arch }}.exe.sha256
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    runs-on: macos-15
+    env:
+      # Override .cargo/config.toml's Windows-only C:/b target-dir and Ninja generator
+      CARGO_TARGET_DIR: target
+      CMAKE_GENERATOR: Unix Makefiles
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+          shared-key: macos-${{ matrix.arch }}
+
+      - name: Import Apple Signing Certificate (optional)
+        if: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' }}
+        shell: bash
+        env:
+          CERT_B64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASS: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/komma-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+      - name: Build komma + komma-llm (${{ matrix.target }})
+        shell: bash
+        run: |
+          cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Package macOS .tar.gz + .dmg (${{ matrix.arch }})
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          chmod +x packaging/macos/package.sh
+          ./packaging/macos/package.sh \
+            "${{ matrix.arch }}" \
+            "${{ needs.prepare.outputs.version }}" \
+            "target/${{ matrix.target }}/release" \
+            "dist"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: |
+            dist/Komma-macos-${{ matrix.arch }}.tar.gz
+            dist/Komma-macos-${{ matrix.arch }}.tar.gz.sha256
+            dist/Komma-macos-${{ matrix.arch }}.dmg
+            dist/Komma-macos-${{ matrix.arch }}.dmg.sha256
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TARGET_DIR: target
+      CMAKE_GENERATOR: Unix Makefiles
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+          shared-key: linux-${{ matrix.arch }}
+
+      - name: Install Linux GPUI & audio build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang libclang-dev \
+            libasound2-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libfontconfig1-dev libssl-dev
+
+      - name: Build komma + komma-llm (${{ matrix.target }})
+        run: |
+          cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Package Linux .tar.gz (${{ matrix.arch }})
+        run: |
+          chmod +x packaging/linux/package.sh
+          ./packaging/linux/package.sh \
+            "${{ matrix.arch }}" \
+            "${{ needs.prepare.outputs.version }}" \
+            "target/${{ matrix.target }}/release" \
+            "dist"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: |
+            dist/Komma-linux-${{ matrix.arch }}.tar.gz
+            dist/Komma-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  publish:
+    name: Generate latest.json & Publish
+    needs: [prepare, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List collected artifacts
+        run: ls -lh dist/
+
+      - name: Generate latest.json & checksums.txt
+        env:
+          RELEASE_NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          node scripts/generate-latest-json.mjs \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --base-url "${{ env.RELEASES_BASE_URL }}" \
+            --dist-dir dist \
+            --notes "$RELEASE_NOTES"
+          cat dist/latest.json
+
+      - name: Upload release files & latest.json to Cloudflare R2
+        if: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_BUCKET != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # 1. Versioned immutable artifacts (used by latest.json)
+          for file in \
+            Komma-Setup-windows-x64.exe \
+            Komma-Setup-windows-arm64.exe \
+            Komma-macos-arm64.tar.gz \
+            Komma-macos-arm64.dmg \
+            Komma-macos-x64.tar.gz \
+            Komma-macos-x64.dmg \
+            Komma-linux-x64.tar.gz \
+            Komma-linux-arm64.tar.gz \
+            checksums.txt; do
+            aws s3 cp "dist/${file}" "s3://${R2_BUCKET}/v${VERSION}/${file}" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          # 2. Stable direct-download URLs for website buttons (/latest/...)
+          for file in \
+            Komma-Setup-windows-x64.exe \
+            Komma-Setup-windows-arm64.exe \
+            Komma-macos-arm64.dmg \
+            Komma-macos-x64.dmg \
+            Komma-linux-x64.tar.gz \
+            Komma-linux-arm64.tar.gz; do
+            aws s3 cp "dist/${file}" "s3://${R2_BUCKET}/latest/${file}" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --cache-control "public, max-age=300"
+          done
+
+          # 2b. Linux one-line installer script
+          aws s3 cp "packaging/linux/install.sh" "s3://${R2_BUCKET}/install.sh" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "text/x-shellscript; charset=utf-8" \
+            --cache-control "public, max-age=300"
+
+          # 3. Auto-updater manifest (short cache TTL so updates roll out within 60s)
+          aws s3 cp "dist/latest.json" "s3://${R2_BUCKET}/latest.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60"
+
+      - name: Create / Update GitHub Release (archive)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Komma ${{ needs.prepare.outputs.tag }}
+          body: ${{ needs.prepare.outputs.notes }}
+          files: |
+            dist/Komma-Setup-windows-x64.exe
+            dist/Komma-Setup-windows-arm64.exe
+            dist/Komma-macos-arm64.dmg
+            dist/Komma-macos-arm64.tar.gz
+            dist/Komma-macos-x64.dmg
+            dist/Komma-macos-x64.tar.gz
+            dist/Komma-linux-x64.tar.gz
+            dist/Komma-linux-arm64.tar.gz
+            dist/latest.json
+            dist/checksums.txt
