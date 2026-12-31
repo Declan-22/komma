@@ -76,6 +76,7 @@ pub enum UpdateStatus {
         notes: String,
         pub_date: String,
         staged_path: PathBuf,
+        expected_sha256: String,
     },
     Installing {
         version: String,
@@ -126,7 +127,6 @@ struct ReleaseManifest {
 struct UpdaterRuntime {
     status: UpdateStatus,
     last_checked_unix: Option<i64>,
-    staged_sha256: Option<String>,
 }
 
 static RUNTIME: OnceLock<Mutex<UpdaterRuntime>> = OnceLock::new();
@@ -141,7 +141,6 @@ fn runtime() -> &'static Mutex<UpdaterRuntime> {
         Mutex::new(UpdaterRuntime {
             status: UpdateStatus::Idle,
             last_checked_unix: None,
-            staged_sha256: None,
         })
     })
 }
@@ -226,12 +225,66 @@ pub fn current_platform_key() -> &'static str {
     }
 }
 
-fn updates_dir() -> PathBuf {
+fn updates_dir_from_base(base: Option<PathBuf>) -> Result<PathBuf, String> {
+    let base = base.ok_or_else(|| {
+        #[cfg(target_os = "windows")]
+        {
+            "Cannot determine local app data directory for updates.".to_string()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "Cannot determine user cache directory for updates.".to_string()
+        }
+    })?;
+    Ok(base.join("komma").join("updates"))
+}
+
+fn updates_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
-    let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+    let base = dirs::data_local_dir();
     #[cfg(not(target_os = "windows"))]
-    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
-    base.join("komma").join("updates")
+    let base = dirs::cache_dir();
+    updates_dir_from_base(base)
+}
+
+fn ensure_updates_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err("Refusing to use updates directory: path is not a regular directory.".into());
+        }
+    }
+    crate::persist::ensure_private_dir(dir)
+        .map_err(|e| format!("Failed creating updates folder: {e}"))?;
+    Ok(())
+}
+
+fn create_private_staged_file(path: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("Failed creating staged update file: {e}"))?;
+        crate::persist::harden_file_permissions(path);
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("Failed creating staged update file: {e}"))
+    }
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        .unwrap_or(false)
 }
 
 /// Start the background auto-update loop once per process.
@@ -290,9 +343,6 @@ fn set_status(status: UpdateStatus) {
 fn mark_checked(status: UpdateStatus) {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     rt.last_checked_unix = Some(unix_now());
-    if !matches!(status, UpdateStatus::ReadyToRestart { .. }) {
-        rt.staged_sha256 = None;
-    }
     rt.status = status;
 }
 
@@ -301,21 +351,23 @@ fn mark_ready(
     notes: String,
     pub_date: String,
     staged_path: PathBuf,
-    staged_sha256: String,
+    expected_sha256: String,
 ) {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     rt.last_checked_unix = Some(unix_now());
-    rt.staged_sha256 = Some(staged_sha256);
     rt.status = UpdateStatus::ReadyToRestart {
         version,
         notes,
         pub_date,
         staged_path,
+        expected_sha256,
     };
 }
 
 fn cleanup_stale_staged_files() {
-    let dir = updates_dir();
+    let Ok(dir) = updates_dir() else {
+        return;
+    };
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
@@ -376,15 +428,14 @@ fn run_check_and_stage(user_initiated: bool) {
                 notes,
                 pub_date,
                 staged_path,
-            } => rt.staged_sha256.clone().map(|sha| {
-                (
-                    version.clone(),
-                    notes.clone(),
-                    pub_date.clone(),
-                    staged_path.clone(),
-                    sha,
-                )
-            }),
+                expected_sha256,
+            } => Some((
+                version.clone(),
+                notes.clone(),
+                pub_date.clone(),
+                staged_path.clone(),
+                expected_sha256.clone(),
+            )),
             UpdateStatus::Installing { .. } => return,
             _ => None,
         }
@@ -431,10 +482,10 @@ fn run_check_and_stage(user_initiated: bool) {
     }
 
     // If we already staged this exact (or newer) version and it still exists on disk, keep it.
-    if let Some((ready_ver_str, notes, pub_date, staged_path, staged_sha256)) = existing_ready {
+    if let Some((ready_ver_str, notes, pub_date, staged_path, expected_sha256)) = existing_ready {
         if let Some(ready_ver) = SemVer::parse(&ready_ver_str) {
-            if ready_ver >= remote_ver && staged_path.is_file() {
-                mark_ready(ready_ver_str, notes, pub_date, staged_path, staged_sha256);
+            if ready_ver >= remote_ver && is_regular_non_symlink_file(&staged_path) {
+                mark_ready(ready_ver_str, notes, pub_date, staged_path, expected_sha256);
                 return;
             }
         }
@@ -689,17 +740,20 @@ fn download_and_verify_asset(
 ) -> Result<PathBuf, String> {
     validate_update_url(&asset.url, "update asset URL")?;
 
-    let dir = updates_dir();
+    let dir = updates_dir()?;
     let (final_path, part_path) = resolve_staged_paths(&dir, version, platform)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating updates folder: {e}"))?;
+    ensure_updates_dir(&dir)?;
 
     let expected_sha = asset.sha256.to_ascii_lowercase();
 
-    // Fast path: already downloaded and verified on disk.
-    if final_path.is_file() {
-        if let Ok(actual) = file_sha256_hex(&final_path) {
-            if actual == expected_sha {
-                return Ok(final_path);
+    // Fast path: already downloaded and verified on disk (rejecting symlinks).
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+            if let Ok(actual) = file_sha256_hex(&final_path) {
+                if actual == expected_sha {
+                    crate::persist::harden_file_permissions(&final_path);
+                    return Ok(final_path);
+                }
             }
         }
         let _ = fs::remove_file(&final_path);
@@ -733,8 +787,7 @@ fn download_and_verify_asset(
     let total_bytes = if asset.size > 0 { asset.size } else { header_len };
 
     let mut reader = resp.body_mut().as_reader();
-    let mut file =
-        File::create(&part_path).map_err(|e| format!("Failed creating staged update file: {e}"))?;
+    let mut file = create_private_staged_file(&part_path)?;
 
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -783,6 +836,7 @@ fn download_and_verify_asset(
 
     fs::rename(&part_path, &final_path)
         .map_err(|e| format!("Failed finalizing staged update: {e}"))?;
+    crate::persist::harden_file_permissions(&final_path);
 
     Ok(final_path)
 }
@@ -790,6 +844,14 @@ fn download_and_verify_asset(
 fn verify_staged_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), String> {
     if !is_valid_sha256_hex(expected_sha256) {
         return Err("Missing valid expected SHA-256 checksum for staged update.".into());
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Staged update file is missing or unreadable: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Refusing to install staged update: staged path is a symlink.".into());
+    }
+    if !meta.file_type().is_file() {
+        return Err("Staged update path is not a regular file.".into());
     }
     let actual = file_sha256_hex(path)
         .map_err(|e| format!("Failed hashing staged update file: {e}"))?;
@@ -808,16 +870,12 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
             UpdateStatus::ReadyToRestart {
                 version,
                 staged_path,
+                expected_sha256,
                 ..
             } => {
-                let Some(sha) = rt.staged_sha256.clone() else {
-                    rt.status = UpdateStatus::Error(
-                        "Staged update checksum is missing. Please check for updates again.".into(),
-                    );
-                    return Err("Staged update checksum is missing.".into());
-                };
                 let v = version.clone();
                 let p = staged_path.clone();
+                let sha = expected_sha256.clone();
                 rt.status = UpdateStatus::Installing { version: v.clone() };
                 (v, p, sha)
             }
@@ -825,14 +883,33 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
         }
     };
 
-    if !staged_path.is_file() {
-        set_status(UpdateStatus::Error(
-            "Staged update file is missing. Please check for updates again.".into(),
-        ));
-        return Err("Staged update file is missing.".into());
+    match fs::symlink_metadata(&staged_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let _ = fs::remove_file(&staged_path);
+            let err = "Refusing to install staged update: staged path is a symlink.".to_string();
+            set_status(UpdateStatus::Error(format!(
+                "Failed to install v{version}: {err}"
+            )));
+            return Err(err);
+        }
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            let err = "Staged update path is not a regular file.".to_string();
+            set_status(UpdateStatus::Error(format!(
+                "Failed to install v{version}: {err}"
+            )));
+            return Err(err);
+        }
+        Err(_) => {
+            set_status(UpdateStatus::Error(
+                "Staged update file is missing. Please check for updates again.".into(),
+            ));
+            return Err("Staged update file is missing.".into());
+        }
     }
 
     if let Err(err) = verify_staged_file_sha256(&staged_path, &expected_sha256) {
+        let _ = fs::remove_file(&staged_path);
         set_status(UpdateStatus::Error(format!(
             "Failed to install v{version}: {err}"
         )));
@@ -1271,6 +1348,63 @@ mod windows_authenticode {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn random_hex_suffix() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 16];
+    rng.fill(&mut bytes)
+        .map_err(|_| "Failed generating random staging directory suffix.".to_string())?;
+    Ok(hex_encode(&bytes))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn create_private_stage_dir_at(stage_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(false)
+            .mode(0o700)
+            .create(stage_dir)?;
+        crate::persist::harden_dir_permissions(stage_dir);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(stage_dir)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn create_private_stage_dir(parent_dir: &Path) -> Result<(PathBuf, String), String> {
+    let rand_hex = random_hex_suffix()?;
+    let suffix = format!("{}-{rand_hex}", unix_now());
+    let stage_dir = parent_dir.join(format!(".komma-update-stage-{suffix}"));
+    create_private_stage_dir_at(&stage_dir).map_err(|e| {
+        format!(
+            "Cannot write to {}: {e}",
+            parent_dir.display()
+        )
+    })?;
+    Ok((stage_dir, suffix))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_tar_path_from(candidates: &[&Path]) -> Result<PathBuf, String> {
+    for candidate in candidates {
+        if candidate.is_absolute() && candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    Err("Cannot extract Linux update: neither /usr/bin/tar nor /bin/tar was found.".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_tar_path() -> Result<PathBuf, String> {
+    resolve_tar_path_from(&[Path::new("/usr/bin/tar"), Path::new("/bin/tar")])
+}
+
 #[cfg(target_os = "macos")]
 fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve app path: {e}"))?;
@@ -1291,14 +1425,12 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
         .parent()
         .ok_or_else(|| "Cannot determine Applications directory.".to_string())?;
 
-    let stamp = unix_now();
-    let stage_dir = parent_dir.join(format!(".komma-update-stage-{stamp}"));
-    if let Err(e) = fs::create_dir_all(&stage_dir) {
-        return Err(format!(
+    let (stage_dir, suffix) = create_private_stage_dir(parent_dir).map_err(|e| {
+        format!(
             "Cannot write to {} (move Komma.app to a writable folder): {e}",
             parent_dir.display()
-        ));
-    }
+        )
+    })?;
 
     if let Err(e) = verify_staged_file_sha256(archive_path, expected_sha256) {
         let _ = fs::remove_dir_all(&stage_dir);
@@ -1334,7 +1466,7 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
         }
     }
 
-    let backup_app = parent_dir.join(format!(".Komma.app.backup-{stamp}"));
+    let backup_app = parent_dir.join(format!(".Komma.app.backup-{suffix}"));
     if let Err(e) = fs::rename(&app_bundle, &backup_app) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("Could not replace current Komma.app: {e}"));
@@ -1465,14 +1597,12 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
         .parent()
         .ok_or_else(|| "Cannot determine Komma install directory.".to_string())?;
 
-    let stamp = unix_now();
-    let stage_dir = install_dir.join(format!(".komma-update-stage-{stamp}"));
-    if let Err(e) = fs::create_dir_all(&stage_dir) {
-        return Err(format!(
+    let (stage_dir, suffix) = create_private_stage_dir(install_dir).map_err(|e| {
+        format!(
             "Cannot write to {} (re-run install.sh or install to ~/.local/lib/komma): {e}",
             install_dir.display()
-        ));
-    }
+        )
+    })?;
 
     // Re-verify the manifest-bound SHA-256 immediately before extraction to prevent local
     // tampering of the staged archive between download and apply.
@@ -1481,7 +1611,15 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
         return Err(e);
     }
 
-    let extract_status = Command::new("tar")
+    let tar_path = match resolve_linux_tar_path() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+    };
+
+    let extract_status = Command::new(&tar_path)
         .arg("-xzf")
         .arg(archive_path)
         .arg("-C")
@@ -1489,7 +1627,7 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
         .status()
         .map_err(|e| {
             let _ = fs::remove_dir_all(&stage_dir);
-            format!("Failed running tar: {e}")
+            format!("Failed running {}: {e}", tar_path.display())
         })?;
 
     if !extract_status.success() {
@@ -1507,8 +1645,8 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
 
     let cur_komma = install_dir.join("komma");
     let cur_llm = install_dir.join("komma-llm");
-    let bak_komma = install_dir.join(format!(".komma.bak-{stamp}"));
-    let bak_llm = install_dir.join(format!(".komma-llm.bak-{stamp}"));
+    let bak_komma = install_dir.join(format!(".komma.bak-{suffix}"));
+    let bak_llm = install_dir.join(format!(".komma-llm.bak-{suffix}"));
 
     // On Linux, renaming a running executable works atomically while keeping its inode open.
     let _ = fs::rename(&cur_komma, &bak_komma);
@@ -2353,7 +2491,6 @@ TeamIdentifier=ABC123DEF4
         {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             rt.status = UpdateStatus::Idle;
-            rt.staged_sha256 = None;
         }
         *TEST_TRUSTED_KEYS_OVERRIDE
             .get_or_init(|| Mutex::new(None))
@@ -2507,7 +2644,6 @@ TeamIdentifier=ABC123DEF4
         {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             rt.status = UpdateStatus::Idle;
-            rt.staged_sha256 = None;
         }
 
         let (kp, pub_bytes) = generate_test_ed25519_keypair();
@@ -2595,5 +2731,390 @@ TeamIdentifier=ABC123DEF4
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let _ = server_handle.join();
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn e2e_apply_update_rejects_tampered_staged_archive_and_deletes_it() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.status = UpdateStatus::Idle;
+        }
+
+        let temp_cache = std::env::temp_dir().join(format!(
+            "komma-updater-tamper-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        fs::create_dir_all(&temp_cache).expect("create temp cache");
+        let _cache_guard = EnvVarGuard::set("XDG_CACHE_HOME", &temp_cache);
+
+        let (kp, pub_bytes) = generate_test_ed25519_keypair();
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(vec![pub_bytes]);
+
+        let valid_archive = b"trusted-signed-archive-payload".to_vec();
+        let archive_sha = hex_encode(&Sha256::digest(&valid_archive));
+        let platform = current_platform_key();
+
+        // Serve manifest, signature, and asset from the same mock HTTP server.
+        let mut routes: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+        routes.insert("/Komma-update.tar.gz".to_string(), (200, valid_archive.clone()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let server_addr = listener.local_addr().expect("server addr");
+        let manifest_json = format!(
+            r#"{{
+  "version": "99.1.0",
+  "pub_date": "2026-12-31T00:00:00Z",
+  "notes": "Tamper test release",
+  "platforms": {{
+    "{platform}": {{
+      "url": "http://{server_addr}/Komma-update.tar.gz",
+      "sha256": "{archive_sha}",
+      "size": {}
+    }}
+  }}
+}}"#,
+            valid_archive.len()
+        );
+        let manifest_bytes = manifest_json.into_bytes();
+        let sig_b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(kp.sign(&manifest_bytes).as_ref())
+        );
+        routes.insert("/latest.json".to_string(), (200, manifest_bytes));
+        routes.insert("/latest.json.sig".to_string(), (200, sig_b64.into_bytes()));
+
+        let server_handle = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = routes
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| (404, b"Not Found".to_vec()));
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let _url_guard = EnvVarGuard::set(
+            "KOMMA_UPDATE_URL",
+            format!("http://{server_addr}/latest.json"),
+        );
+        let _unsigned_guard = EnvVarGuard::remove("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG");
+
+        check_now();
+
+        let (staged_path, expected_sha) = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let snap = snapshot();
+                match snap.status {
+                    UpdateStatus::ReadyToRestart {
+                        staged_path,
+                        expected_sha256,
+                        ..
+                    } => break (staged_path, expected_sha256),
+                    UpdateStatus::Idle
+                    | UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. } => {}
+                    other => panic!("expected ReadyToRestart, got {other:?}"),
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for ReadyToRestart"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        assert_eq!(expected_sha, archive_sha);
+        assert!(staged_path.is_file());
+
+        // Verify 0700/0600 permissions on Unix after staging.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(staged_path.parent().expect("updates dir"))
+                .expect("dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&staged_path)
+                .expect("file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "updates_dir must have mode 0700");
+            assert_eq!(file_mode, 0o600, "staged file must have mode 0600");
+        }
+
+        // Tamper with staged_path on disk before calling apply_update_and_relaunch().
+        let tampered_archive = temp_cache.join("tampered.tar.gz");
+        fs::write(&tampered_archive, b"tampered-malicious-archive").expect("write tampered");
+        fs::copy(&tampered_archive, &staged_path).expect("overwrite staged file");
+
+        let res = apply_update_and_relaunch();
+        assert!(
+            res.is_err(),
+            "apply_update_and_relaunch must reject tampered staged archive"
+        );
+        assert!(
+            !staged_path.exists(),
+            "tampered staged archive must be deleted on integrity mismatch"
+        );
+        assert!(
+            matches!(snapshot().status, UpdateStatus::Error(_)),
+            "status must transition to UpdateStatus::Error after integrity mismatch"
+        );
+
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&temp_cache);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_update_rejects_symlink_staged_path() {
+        use std::os::unix::fs::symlink;
+
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "komma-updater-symlink-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let real_target = temp_dir.join("real-update.tar.gz");
+        fs::write(&real_target, b"real-archive-bytes").expect("write real target");
+        let sha = file_sha256_hex(&real_target).expect("hash real target");
+
+        let symlink_path = temp_dir.join("staged-link.tar.gz");
+        symlink(&real_target, &symlink_path).expect("create symlink");
+
+        mark_ready(
+            "99.2.0".into(),
+            "Symlink test".into(),
+            "2026-12-31T00:00:00Z".into(),
+            symlink_path.clone(),
+            sha,
+        );
+
+        let res = apply_update_and_relaunch();
+        assert!(res.is_err(), "apply_update_and_relaunch must reject symlink staged_path");
+        assert!(
+            fs::symlink_metadata(&symlink_path).is_err(),
+            "symlink at staged_path should be removed"
+        );
+        assert!(
+            real_target.is_file(),
+            "symlink target must not be deleted"
+        );
+        assert!(matches!(snapshot().status, UpdateStatus::Error(_)));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updates_dir_fails_closed_when_home_and_xdg_cache_unset() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Missing base directory must always fail closed (no temp_dir fallback).
+        assert!(
+            updates_dir_from_base(None).is_err(),
+            "updates_dir_from_base(None) must fail closed instead of falling back to temp_dir"
+        );
+
+        let _home_guard = EnvVarGuard::remove("HOME");
+        let _xdg_guard = EnvVarGuard::remove("XDG_CACHE_HOME");
+
+        let res = updates_dir();
+        if dirs::cache_dir().is_none() {
+            assert!(
+                res.is_err(),
+                "updates_dir() must fail closed when dirs::cache_dir() is None; got {res:?}"
+            );
+        } else {
+            // On Unix systems where /etc/passwd provides a home directory via getpwuid_r,
+            // dirs::cache_dir() resolves to the user's private home cache, never temp_dir().
+            let path = res.expect("updates_dir should succeed when dirs::cache_dir() is Some");
+            assert!(
+                !path.starts_with(std::env::temp_dir()),
+                "updates_dir() must never fall back to temp_dir(), got {}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_stage_dir_enforces_0700_and_rejects_preexisting_or_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let parent = std::env::temp_dir().join(format!(
+            "komma-stage-dir-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        fs::create_dir_all(&parent).expect("create parent");
+
+        let (stage_dir, suffix) = create_private_stage_dir(&parent).expect("create stage dir");
+        assert!(stage_dir.is_dir());
+        assert!(suffix.len() > 32, "suffix should include timestamp and random hex");
+        let mode = fs::metadata(&stage_dir)
+            .expect("stage_dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "stage_dir must have mode 0700");
+
+        // Non-recursive creation must fail closed if the target already exists as a directory.
+        assert!(
+            create_private_stage_dir_at(&stage_dir).is_err(),
+            "create_private_stage_dir_at must fail on pre-existing directory"
+        );
+
+        // Non-recursive creation must fail closed if the target is a symlink.
+        let outside_dir = parent.join("outside-target");
+        fs::create_dir(&outside_dir).expect("create outside dir");
+        let symlink_stage = parent.join(".komma-update-stage-symlink");
+        symlink(&outside_dir, &symlink_stage).expect("create symlink");
+        assert!(
+            create_private_stage_dir_at(&symlink_stage).is_err(),
+            "create_private_stage_dir_at must fail on pre-existing symlink"
+        );
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tar_resolution_ignores_path_and_supports_fixed_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "komma-tar-resolve-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        // Put a fake `tar` executable first in PATH and ensure resolve_linux_tar_path ignores it.
+        let fake_tar = temp_dir.join("tar");
+        fs::write(&fake_tar, b"#!/bin/sh\nexit 99\n").expect("write fake tar");
+        fs::set_permissions(&fake_tar, fs::Permissions::from_mode(0o755)).expect("chmod fake tar");
+
+        let poisoned_path = format!(
+            "{}:{}",
+            temp_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path_guard = EnvVarGuard::set("PATH", poisoned_path);
+
+        let resolved = resolve_linux_tar_path().expect("system tar should exist on Linux");
+        assert!(
+            resolved == Path::new("/usr/bin/tar") || resolved == Path::new("/bin/tar"),
+            "resolved tar must be /usr/bin/tar or /bin/tar, got {}",
+            resolved.display()
+        );
+        assert_ne!(resolved, fake_tar);
+
+        // Verify fallback and error behavior via resolve_tar_path_from.
+        let missing = temp_dir.join("missing-tar");
+        let fallback_tar = temp_dir.join("fallback-tar");
+        fs::write(&fallback_tar, b"tar").expect("write fallback tar");
+
+        let picked = resolve_tar_path_from(&[&missing, &fallback_tar])
+            .expect("should fall back to second fixed path");
+        assert_eq!(picked, fallback_tar);
+
+        // Non-absolute paths must be rejected.
+        assert!(resolve_tar_path_from(&[Path::new("tar")]).is_err());
+        assert!(resolve_tar_path_from(&[&missing]).is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
