@@ -80,7 +80,8 @@ jobs:
             vulkan_url: https://sdk.lunarg.com/sdk/download/latest/warm/vulkan-sdk.exe
     runs-on: ${{ matrix.runner }}
     env:
-      CARGO_TARGET_DIR: D:\komma-target
+      # Shortest possible path on Windows so nested llama.cpp vulkan-shaders-gen CMake paths stay under MAX_PATH (260 chars)
+      CARGO_TARGET_DIR: D:\b
     steps:
       - uses: actions/checkout@v4
 
@@ -105,11 +106,14 @@ jobs:
         run: |
           choco install ninja innosetup -y --no-progress
           if ("${{ matrix.arch }}" -eq "arm64") {
-            # ggml-cpu requires clang-cl on Windows ARM64 when GGML_NATIVE=OFF
+            # ggml-cpu requires clang-cl on Windows ARM64 when GGML_NATIVE=OFF;
+            # force the aarch64 target triple so nested CMake (vulkan-shaders-gen) also emits ARM64 objects.
             choco install llvm -y --no-progress
             echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
             echo "CC=clang-cl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             echo "CXX=clang-cl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            echo "CFLAGS=--target=aarch64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            echo "CXXFLAGS=--target=aarch64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
           if (-not $env:VULKAN_SDK -or -not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) {
             $vkInstaller = "$env:TEMP\vulkan-sdk.exe"
@@ -153,8 +157,6 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
-          - arch: x64
-            target: x86_64-apple-darwin
     runs-on: macos-latest
     env:
       # Override .cargo/config.toml's Windows-only C:/b target-dir and Ninja generator
@@ -334,8 +336,6 @@ jobs:
             Komma-Setup-windows-arm64.exe \
             Komma-macos-arm64.tar.gz \
             Komma-macos-arm64.dmg \
-            Komma-macos-x64.tar.gz \
-            Komma-macos-x64.dmg \
             Komma-linux-x64.tar.gz \
             Komma-linux-arm64.tar.gz \
             checksums.txt; do
@@ -349,7 +349,6 @@ jobs:
             Komma-Setup-windows-x64.exe \
             Komma-Setup-windows-arm64.exe \
             Komma-macos-arm64.dmg \
-            Komma-macos-x64.dmg \
             Komma-linux-x64.tar.gz \
             Komma-linux-arm64.tar.gz; do
             aws s3 cp "dist/${file}" "s3://${R2_BUCKET}/latest/${file}" \
@@ -380,8 +379,6 @@ jobs:
             dist/Komma-Setup-windows-arm64.exe
             dist/Komma-macos-arm64.dmg
             dist/Komma-macos-arm64.tar.gz
-            dist/Komma-macos-x64.dmg
-            dist/Komma-macos-x64.tar.gz
             dist/Komma-linux-x64.tar.gz
             dist/Komma-linux-arm64.tar.gz
             dist/latest.json

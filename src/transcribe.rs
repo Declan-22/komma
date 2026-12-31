@@ -248,7 +248,11 @@ impl RecordingSession {
                     ..Default::default()
                 }
             } else {
-                ModelOptions::default()
+                ModelOptions {
+                    // Avoid intermittent Windows ggml-vulkan 0xc0000005 access violations on mmap'd GGUF uploads.
+                    no_mmap: cfg!(target_os = "windows"),
+                    ..Default::default()
+                }
             };
             eprintln!(
                 "[komma::asr] loading {} (backend={:?}, no_mmap={})",

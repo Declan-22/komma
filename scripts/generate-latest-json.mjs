@@ -61,11 +61,6 @@ const platformSpecs = [
     dmgFile: "Komma-macos-arm64.dmg",
   },
   {
-    key: "macos-x86_64",
-    file: "Komma-macos-x64.tar.gz",
-    dmgFile: "Komma-macos-x64.dmg",
-  },
-  {
     key: "linux-x86_64",
     file: "Komma-linux-x64.tar.gz",
   },

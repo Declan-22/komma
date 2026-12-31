@@ -552,7 +552,11 @@ fn load_model_and_session(model_path: &PathBuf) -> Result<LoadedAsr, String> {
             ..Default::default()
         }
     } else {
-        ModelOptions::default()
+        ModelOptions {
+            // Avoid intermittent Windows ggml-vulkan 0xc0000005 access violations on mmap'd GGUF uploads.
+            no_mmap: cfg!(target_os = "windows"),
+            ..Default::default()
+        }
     };
     eprintln!(
         "[komma::vt::asr] loading {} (backend={:?}, no_mmap={})",
