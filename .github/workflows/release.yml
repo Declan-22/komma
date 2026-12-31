@@ -164,7 +164,7 @@ jobs:
       # Override .cargo/config.toml's Windows-only C:/b target-dir and Ninja generator
       CARGO_TARGET_DIR: target
       CMAKE_GENERATOR: Unix Makefiles
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      MACOSX_DEPLOYMENT_TARGET: "13.4"
     steps:
       - uses: actions/checkout@v4
 
@@ -203,7 +203,9 @@ jobs:
       - name: Build komma + komma-llm (${{ matrix.target }})
         shell: bash
         run: |
-          cargo build --workspace --release --target ${{ matrix.target }}
+          CLANG_RT_DIR="$(clang --print-resource-dir)/lib/darwin"
+          RUSTFLAGS="-L native=${CLANG_RT_DIR} -l static=clang_rt.osx" \
+            cargo build --workspace --release --target ${{ matrix.target }}
 
       - name: Package macOS .tar.gz + .dmg (${{ matrix.arch }})
         shell: bash
