@@ -57,10 +57,7 @@ use super::settings_modal::{
 };
 use super::voice_typing_hud::{VoiceTypingHudMode, VoiceTypingHudView};
 use crate::calendar_sync;
-use crate::persist::{
-    CalendarFeedRecord, ExternalCalendarEventSummary, VoiceTypingHistoryEntry,
-    VoiceTypingReplacement,
-};
+use crate::persist::{CalendarFeedRecord, VoiceTypingHistoryEntry, VoiceTypingReplacement};
 use crate::voice_typing::{
     ShortcutBinding, VoiceTypingAction, VoiceTypingShortcuts, apply_voice_typing_replacements,
     build_chord_from_gpui, find_reserved_app_conflict, is_modifier_key,
@@ -92,8 +89,9 @@ use crate::diarize::{
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
-    EventSchedule, EventSource, HomeEventItem, ScheduledDateIndex, append_external_calendar_items,
-    collect_scheduled_home_items, update_note_markdown_block, upsert_scheduled_item_for_standalone,
+    EventSchedule, EventSource, HomeEventItem, PreparedExternalCalendarEvent, ScheduledDateIndex,
+    collect_scheduled_home_items_with_external, prepare_external_calendar_events,
+    update_note_markdown_block, upsert_scheduled_item_for_standalone,
     upsert_scheduled_items_for_meeting,
 };
 use crate::icons::{
@@ -847,7 +845,7 @@ pub struct RootView {
     rep_value_input: TextFieldState,
     rep_focus_field: RepField,
     calendar_feeds: Vec<CalendarFeedRecord>,
-    external_calendar_events: Vec<ExternalCalendarEventSummary>,
+    external_calendar_events: Vec<PreparedExternalCalendarEvent>,
     cal_feed_name_input: TextFieldState,
     cal_feed_url_input: TextFieldState,
     cal_feed_focus: CalFeedField,
@@ -939,7 +937,7 @@ pub struct RootView {
 }
 
 fn link_external_event_in_memory(
-    events: &mut [ExternalCalendarEventSummary],
+    events: &mut [PreparedExternalCalendarEvent],
     event_id: i64,
     meeting_id: i64,
 ) -> bool {
@@ -1061,7 +1059,8 @@ impl RootView {
         let dictionary = store.dictionary_entries();
         let compiled_dictionary = crate::dictionary::CompiledDictionary::new(&dictionary);
         let calendar_feeds = store.list_calendar_feeds();
-        let external_calendar_events = store.list_external_calendar_events();
+        let external_calendar_events =
+            prepare_external_calendar_events(store.list_external_calendar_events());
 
         let mut view = Self {
             focus: cx.focus_handle(),
@@ -1479,22 +1478,23 @@ impl RootView {
         self.meetings_rev = self.meetings_rev.wrapping_add(1);
     }
 
+    /// Reload cached external calendar events from SQLite and pre-parse their schedules once.
+    fn reload_external_calendar_events(&mut self) {
+        self.external_calendar_events =
+            prepare_external_calendar_events(self.store.list_external_calendar_events());
+    }
+
     /// Rebuild `home_scheduled_cache` and its `home_scheduled_date_index` from
     /// scratch and mark the cache clean.
     fn rebuild_home_scheduled_cache(&mut self) {
-        let mut items = collect_scheduled_home_items(
+        self.home_scheduled_cache = collect_scheduled_home_items_with_external(
             &self.meetings,
             &self.standalone_events,
             &self.spaces,
             &self.folders,
-        );
-        append_external_calendar_items(
             &self.calendar_feeds,
             &self.external_calendar_events,
-            &self.meetings,
-            &mut items,
         );
-        self.home_scheduled_cache = items;
         self.home_scheduled_date_index =
             ScheduledDateIndex::from_items(&self.home_scheduled_cache);
         self.home_events_dirty = false;
@@ -7644,7 +7644,7 @@ impl RootView {
             f.enabled = enabled;
         }
         if enabled {
-            self.external_calendar_events = self.store.list_external_calendar_events();
+            self.reload_external_calendar_events();
         } else {
             self.external_calendar_events.retain(|ev| ev.feed_id != id);
         }
@@ -7760,7 +7760,7 @@ impl RootView {
                     }
                 }
                 root.calendar_feeds = root.store.list_calendar_feeds();
-                root.external_calendar_events = root.store.list_external_calendar_events();
+                root.reload_external_calendar_events();
                 root.cal_syncing = false;
                 root.mark_home_events_dirty();
                 cx.notify();
@@ -18260,7 +18260,7 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::*;
-    use crate::events::collect_home_items;
+    use crate::events::{collect_home_items, collect_scheduled_home_items};
     use crate::shell::calendar_ui::{compute_day_events_height, compute_week_event_presence};
     use crate::shell::pages::{build_home_badge_maps, resolve_home_note_badge};
 
@@ -22482,7 +22482,7 @@ mod tests {
                     ev.feed_id,
                     None,
                     ev.title.clone(),
-                    EventSchedule::parse(&ev.schedule_tag),
+                    Some(ev.schedule.clone()),
                     cx,
                 );
                 let updated = root
@@ -22540,12 +22540,13 @@ mod tests {
 
     #[test]
     fn link_external_event_in_memory_under_1ms_at_10k_events() {
-        let mut events: Vec<ExternalCalendarEventSummary> = (1..=10_000i64)
-            .map(|id| ExternalCalendarEventSummary {
+        let schedule = EventSchedule::parse("2026-06-15 10:00-11:00").expect("valid schedule");
+        let mut events: Vec<PreparedExternalCalendarEvent> = (1..=10_000i64)
+            .map(|id| PreparedExternalCalendarEvent {
                 id,
                 feed_id: (id % 5) + 1,
                 title: format!("Event {id}"),
-                schedule_tag: "2026-06-15 10:00-11:00".to_string(),
+                schedule: schedule.clone(),
                 linked_meeting_id: None,
             })
             .collect();
