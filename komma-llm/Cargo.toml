@@ -4,11 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-<<<<<<< HEAD
 llama-cpp-2 = { version = "0.1", default-features = false, features = ["common", "vulkan"] }
-=======
-llama-cpp-2 = { version = "0.1", default-features = false, features = ["vulkan"] }
->>>>>>> a5876478ec96bfd2f53c5263a2ea9ae7c6c62e32
 
 [target.'cfg(target_os = "macos")'.dependencies]
 llama-cpp-2 = { version = "0.1", features = ["metal"] }
