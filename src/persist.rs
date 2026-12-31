@@ -575,7 +575,12 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_folders_space_id
                  ON folders(space_id);
              CREATE INDEX IF NOT EXISTS idx_external_calendar_events_list
-                 ON external_calendar_events(id, feed_id, title, schedule_tag, linked_meeting_id);",
+                 ON external_calendar_events(id, feed_id, title, schedule_tag, linked_meeting_id);
+             CREATE INDEX IF NOT EXISTS idx_external_calendar_events_feed_id
+                 ON external_calendar_events(feed_id);
+             CREATE INDEX IF NOT EXISTS idx_external_calendar_events_linked_meeting_id
+                 ON external_calendar_events(linked_meeting_id)
+                 WHERE linked_meeting_id IS NOT NULL;",
         )
         .expect("init komma db indexes");
 
@@ -1622,31 +1627,43 @@ impl Store {
         feed_id: i64,
         events: &[(String, String, String, String, String)], // (uid, title, schedule_tag, location, description)
     ) {
-        let mut prev_links: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT uid, linked_meeting_id FROM external_calendar_events WHERE feed_id = ?1 AND linked_meeting_id IS NOT NULL",
-        ) {
-            if let Ok(rows) = stmt.query_map([feed_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for (u, mid) in rows.filter_map(Result::ok) {
+        let _ = self.with_transaction(|tx| {
+            let mut prev_links: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            {
+                let mut select_stmt = tx.prepare(
+                    "SELECT uid, linked_meeting_id FROM external_calendar_events WHERE feed_id = ?1 AND linked_meeting_id IS NOT NULL",
+                )?;
+                let rows = select_stmt.query_map([feed_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (u, mid) = row?;
                     prev_links.insert(u, mid);
                 }
             }
-        }
-        let _ = self.conn.execute(
-            "DELETE FROM external_calendar_events WHERE feed_id = ?1",
-            [feed_id],
-        );
-        for (uid, title, schedule_tag, location, description) in events {
-            let linked = prev_links.get(uid).copied();
-            let _ = self.conn.execute(
+            tx.execute(
+                "DELETE FROM external_calendar_events WHERE feed_id = ?1",
+                [feed_id],
+            )?;
+            let mut insert_stmt = tx.prepare(
                 "INSERT INTO external_calendar_events (feed_id, uid, title, schedule_tag, location, description, linked_meeting_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![feed_id, uid, title, schedule_tag, location, description, linked],
-            );
-        }
+            )?;
+            for (uid, title, schedule_tag, location, description) in events {
+                let linked = prev_links.get(uid).copied();
+                insert_stmt.execute(rusqlite::params![
+                    feed_id,
+                    uid,
+                    title,
+                    schedule_tag,
+                    location,
+                    description,
+                    linked
+                ])?;
+            }
+            Ok(())
+        });
     }
 
     pub fn link_external_event_to_meeting(&self, ext_event_id: i64, meeting_id: i64) {
@@ -2625,6 +2642,241 @@ mod tests {
         assert_eq!(resynced[0].title, "Work Event 0");
         assert_eq!(resynced[0].linked_meeting_id, Some(mid));
         assert_eq!(resynced[1].linked_meeting_id, None);
+    }
+
+    #[test]
+    fn external_calendar_events_batched_replace_atomicity_and_fk_indexes() {
+        let tmp = TempDb::new("ext_cal_batch_fk");
+        let store = Store::open_at(&tmp.path);
+
+        // 1. Both new FK indexes must exist on fresh DBs.
+        let mut idx_stmt = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .expect("query sqlite_master");
+        let indexes: Vec<String> = idx_stmt
+            .query_map([], |r| r.get(0))
+            .expect("map index names")
+            .map(|r| r.expect("index name"))
+            .collect();
+        for required in [
+            "idx_external_calendar_events_feed_id",
+            "idx_external_calendar_events_linked_meeting_id",
+        ] {
+            assert!(
+                indexes.iter().any(|name| name == required),
+                "missing expected index {required}; found: {indexes:?}"
+            );
+        }
+
+        // Seed two feeds and linked meetings so SQLite's planner sees realistic data.
+        let space_id = store.spaces()[0].id;
+        let feed_a = store.create_calendar_feed("Work", "https://example.com/work.ics", 1);
+        let feed_b = store.create_calendar_feed("Personal", "https://example.com/personal.ics", 2);
+        let m1 = store.create_meeting(space_id, None, "Standup Notes", 1700000001, "", 0, "", "");
+        let m2 = store.create_meeting(space_id, None, "Review Notes", 1700000002, "", 0, "", "");
+
+        let initial_a: Vec<(String, String, String, String, String)> = (0..50)
+            .map(|i| {
+                (
+                    format!("uid-a-{i}"),
+                    format!("Work Event {i}"),
+                    format!("2026-07-{:02} 09:00-09:30", (i % 28) + 1),
+                    format!("Room {i}"),
+                    format!("Desc {i}"),
+                )
+            })
+            .collect();
+        let initial_b: Vec<(String, String, String, String, String)> = (0..50)
+            .map(|i| {
+                (
+                    format!("uid-b-{i}"),
+                    format!("Personal Event {i}"),
+                    format!("2026-07-{:02} 14:00-14:30", (i % 28) + 1),
+                    String::new(),
+                    String::new(),
+                )
+            })
+            .collect();
+        store.replace_external_events_for_feed(feed_a.id, &initial_a);
+        store.replace_external_events_for_feed(feed_b.id, &initial_b);
+
+        let events_before = store.list_external_calendar_events();
+        let ev_a0 = events_before
+            .iter()
+            .find(|e| e.feed_id == feed_a.id && e.title == "Work Event 0")
+            .expect("Work Event 0");
+        let ev_a1 = events_before
+            .iter()
+            .find(|e| e.feed_id == feed_a.id && e.title == "Work Event 1")
+            .expect("Work Event 1");
+        store.link_external_event_to_meeting(ev_a0.id, m1);
+        store.link_external_event_to_meeting(ev_a1.id, m2);
+
+        // 2. EXPLAIN QUERY PLAN must use indexed SEARCH (no SCAN external_calendar_events)
+        //    for prev_links lookup, feed DELETE, and meeting DELETE FK cascade.
+        let prev_links_plan = explain_plan(
+            &store.conn,
+            &format!(
+                "SELECT uid, linked_meeting_id FROM external_calendar_events
+                 WHERE feed_id = {} AND linked_meeting_id IS NOT NULL",
+                feed_a.id
+            ),
+        )
+        .join("\n");
+        assert!(
+            prev_links_plan.contains("SEARCH external_calendar_events USING INDEX idx_external_calendar_events_feed_id"),
+            "prev_links lookup must use idx_external_calendar_events_feed_id; got:\n{prev_links_plan}"
+        );
+        assert!(
+            !prev_links_plan.contains("SCAN external_calendar_events"),
+            "prev_links lookup must not full-scan external_calendar_events; got:\n{prev_links_plan}"
+        );
+
+        let feed_delete_plan = explain_plan(
+            &store.conn,
+            &format!(
+                "DELETE FROM external_calendar_events WHERE feed_id = {}",
+                feed_a.id
+            ),
+        )
+        .join("\n");
+        assert!(
+            feed_delete_plan.contains("SEARCH external_calendar_events USING")
+                && feed_delete_plan.contains("idx_external_calendar_events_feed_id"),
+            "feed event DELETE must use idx_external_calendar_events_feed_id; got:\n{feed_delete_plan}"
+        );
+        assert!(
+            !feed_delete_plan.contains("SCAN external_calendar_events"),
+            "feed event DELETE must not full-scan external_calendar_events; got:\n{feed_delete_plan}"
+        );
+
+        let meeting_delete_plan = explain_plan(
+            &store.conn,
+            &format!("DELETE FROM meetings WHERE id = {m1}"),
+        )
+        .join("\n");
+        assert!(
+            !meeting_delete_plan.contains("SCAN external_calendar_events"),
+            "DELETE FROM meetings must not full-scan external_calendar_events; got:\n{meeting_delete_plan}"
+        );
+
+        let fk_set_null_plan = explain_plan(
+            &store.conn,
+            &format!(
+                "UPDATE external_calendar_events SET linked_meeting_id = NULL WHERE linked_meeting_id = {m1}"
+            ),
+        )
+        .join("\n");
+        assert!(
+            fk_set_null_plan.contains("SEARCH external_calendar_events USING")
+                && fk_set_null_plan.contains("idx_external_calendar_events_linked_meeting_id"),
+            "linked_meeting_id FK enforcement must use idx_external_calendar_events_linked_meeting_id; got:\n{fk_set_null_plan}"
+        );
+        assert!(
+            !fk_set_null_plan.contains("SCAN external_calendar_events"),
+            "linked_meeting_id FK enforcement must not full-scan external_calendar_events; got:\n{fk_set_null_plan}"
+        );
+
+        // 3. Re-syncing feed_a preserves linked_meeting_id by uid and leaves feed_b untouched.
+        let updated_a = vec![
+            (
+                "uid-a-0".to_string(),
+                "Work Event 0 Renamed".to_string(),
+                "2026-07-01 10:00-10:30".to_string(),
+                "New Room".to_string(),
+                "Updated Desc".to_string(),
+            ),
+            (
+                "uid-a-1".to_string(),
+                "Work Event 1 Renamed".to_string(),
+                "2026-07-02 10:00-10:30".to_string(),
+                "Room 1".to_string(),
+                "Desc 1".to_string(),
+            ),
+            (
+                "uid-a-new".to_string(),
+                "Brand New Event".to_string(),
+                "2026-07-03 11:00-11:30".to_string(),
+                String::new(),
+                String::new(),
+            ),
+        ];
+        store.replace_external_events_for_feed(feed_a.id, &updated_a);
+
+        let after_resync = store.list_external_calendar_events();
+        let feed_a_rows: Vec<_> = after_resync
+            .iter()
+            .filter(|e| e.feed_id == feed_a.id)
+            .collect();
+        let feed_b_rows: Vec<_> = after_resync
+            .iter()
+            .filter(|e| e.feed_id == feed_b.id)
+            .collect();
+        assert_eq!(feed_a_rows.len(), 3);
+        assert_eq!(feed_b_rows.len(), 50);
+        assert_eq!(feed_a_rows[0].title, "Work Event 0 Renamed");
+        assert_eq!(feed_a_rows[0].linked_meeting_id, Some(m1));
+        assert_eq!(feed_a_rows[1].title, "Work Event 1 Renamed");
+        assert_eq!(feed_a_rows[1].linked_meeting_id, Some(m2));
+        assert_eq!(feed_a_rows[2].title, "Brand New Event");
+        assert_eq!(feed_a_rows[2].linked_meeting_id, None);
+
+        // 4. Atomicity: aborting mid-insert must roll back both DELETE and partial INSERTs,
+        //    preserving every existing event and linked_meeting_id.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_ext_cal_insert BEFORE INSERT ON external_calendar_events
+                 WHEN NEW.uid = 'uid-boom'
+                 BEGIN SELECT RAISE(ABORT, 'simulated external event insert failure'); END;",
+            )
+            .expect("create abort trigger");
+        let failing_batch = vec![
+            (
+                "uid-a-0".to_string(),
+                "Should Roll Back".to_string(),
+                "2026-07-01 10:00-10:30".to_string(),
+                String::new(),
+                String::new(),
+            ),
+            (
+                "uid-boom".to_string(),
+                "Boom".to_string(),
+                "2026-07-04 10:00-10:30".to_string(),
+                String::new(),
+                String::new(),
+            ),
+        ];
+        store.replace_external_events_for_feed(feed_a.id, &failing_batch);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_ext_cal_insert;")
+            .expect("drop abort trigger");
+
+        let after_rollback: Vec<_> = store
+            .list_external_calendar_events()
+            .into_iter()
+            .filter(|e| e.feed_id == feed_a.id)
+            .collect();
+        assert_eq!(after_rollback.len(), 3, "rollback must restore all 3 prior events");
+        assert_eq!(after_rollback[0].title, "Work Event 0 Renamed");
+        assert_eq!(after_rollback[0].linked_meeting_id, Some(m1));
+        assert_eq!(after_rollback[1].title, "Work Event 1 Renamed");
+        assert_eq!(after_rollback[1].linked_meeting_id, Some(m2));
+        assert_eq!(after_rollback[2].title, "Brand New Event");
+        assert_eq!(after_rollback[2].linked_meeting_id, None);
+
+        // 5. delete_meeting clears linked_meeting_id via ON DELETE SET NULL without removing the event.
+        store.delete_meeting(m1);
+        let after_meeting_delete: Vec<_> = store
+            .list_external_calendar_events()
+            .into_iter()
+            .filter(|e| e.feed_id == feed_a.id)
+            .collect();
+        assert_eq!(after_meeting_delete.len(), 3);
+        assert_eq!(after_meeting_delete[0].linked_meeting_id, None);
+        assert_eq!(after_meeting_delete[1].linked_meeting_id, Some(m2));
     }
 
     #[cfg(unix)]

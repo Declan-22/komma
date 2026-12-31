@@ -7806,14 +7806,23 @@ impl RootView {
                                 "",
                             );
                             // Ensure this calendar has its own Space on first successful sync
-                            let existing_feed = root.store.list_calendar_feeds().into_iter().find(|f| f.id == fid);
-                            if let Some(feed) = existing_feed {
+                            if let Some(feed) =
+                                root.calendar_feeds.iter().find(|f| f.id == fid).cloned()
+                            {
                                 let has_valid_space = feed
                                     .space_id
                                     .is_some_and(|sid| root.spaces.iter().any(|s| s.id == sid));
                                 if !has_valid_space {
-                                    let sp_name = if feed.name.trim().is_empty() {
-                                        "Calendar".to_string()
+                                    let sp_name = if feed.name.trim().is_empty()
+                                        || feed.name == "Calendar"
+                                    {
+                                        fetched
+                                            .cal_name
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|n| !n.is_empty())
+                                            .unwrap_or("Calendar")
+                                            .to_string()
                                     } else {
                                         feed.name.trim().to_string()
                                     };
@@ -22504,6 +22513,13 @@ mod tests {
             toggle_fn.contains("if enabled")
                 && toggle_fn.contains("self.external_calendar_events.retain("),
             "toggle_calendar_feed_enabled must reload only when enabling and use retain when disabling"
+        );
+
+        let sync_fn = extract_fn("fn spawn_calendar_feeds_sync(");
+        let list_calls = sync_fn.matches("list_calendar_feeds()").count();
+        assert_eq!(
+            list_calls, 1,
+            "spawn_calendar_feeds_sync must call list_calendar_feeds() exactly once (after the per-feed loop), found {list_calls}"
         );
     }
 
