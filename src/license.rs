@@ -12,10 +12,13 @@
 //!    pinned to organization `kommaso` (`97567633-8b51-41a5-9259-55a928d0a294`).
 
 use std::fs;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -80,6 +83,117 @@ impl LicenseSnapshot {
             self.activations_limit
         ))
     }
+
+    /// Compare only fields actually rendered by the UI, ignoring per-second `remaining_secs`,
+    /// unused `countdown_detailed`, and internal `activation_id`.
+    pub fn ui_eq(&self, other: &Self) -> bool {
+        std::mem::discriminant(&self.status) == std::mem::discriminant(&other.status)
+            && self.show_initial_prompt == other.show_initial_prompt
+            && self.masked_key == other.masked_key
+            && self.activations_used == other.activations_used
+            && self.activations_limit == other.activations_limit
+            && self.clock_tampered == other.clock_tampered
+            && self.countdown_short == other.countdown_short
+    }
+}
+
+/// Adaptive poll interval for the license countdown watcher.
+///
+/// - During the final hour of a trial (`remaining_secs <= 3_600`), ticks every 1 second so the
+///   per-second countdown stays accurate.
+/// - Above 1 hour, aligns to minute boundaries (`1..=60` seconds) so minute/hour transitions land
+///   on time and `touch_high_water()` stays within its 60-second persistence threshold.
+/// - In `Licensed` and `Expired` states, returns `None` so the watcher waits on `next_change()`
+///   with zero idle wakeups.
+pub fn next_poll_interval(snap: &LicenseSnapshot) -> Option<Duration> {
+    match snap.status {
+        LicenseStatus::Trial { remaining_secs } => {
+            if remaining_secs <= 3_600 {
+                Some(Duration::from_secs(1))
+            } else {
+                let secs = (remaining_secs % 60).max(1).min(60) as u64;
+                Some(Duration::from_secs(secs))
+            }
+        }
+        LicenseStatus::Licensed | LicenseStatus::Expired => None,
+    }
+}
+
+#[derive(Default)]
+struct LicenseChangeState {
+    rev: u64,
+    wakers: Vec<Waker>,
+}
+
+struct LicenseChangeSignal {
+    state: Mutex<LicenseChangeState>,
+}
+
+impl LicenseChangeSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LicenseChangeState::default()),
+        }
+    }
+
+    fn current_rev(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).rev
+    }
+
+    fn notify(&self) -> u64 {
+        let (rev, wakers) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.rev = state.rev.wrapping_add(1);
+            let wakers: Vec<Waker> = state.wakers.drain(..).collect();
+            (state.rev, wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        rev
+    }
+}
+
+static CHANGE_SIGNAL: OnceLock<LicenseChangeSignal> = OnceLock::new();
+
+fn change_signal() -> &'static LicenseChangeSignal {
+    CHANGE_SIGNAL.get_or_init(LicenseChangeSignal::new)
+}
+
+fn notify_change() {
+    change_signal().notify();
+}
+
+/// Current monotonic revision of license state changes.
+pub fn change_rev() -> u64 {
+    change_signal().current_rev()
+}
+
+pub struct NextLicenseChangeFuture {
+    last_rev: u64,
+}
+
+impl Future for NextLicenseChangeFuture {
+    type Output = u64;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = change_signal()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.rev != self.last_rev {
+            return Poll::Ready(state.rev);
+        }
+        if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            state.wakers.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// Resolve when license state changes past `last_rev`, returning the new revision.
+pub fn next_change(last_rev: u64) -> NextLicenseChangeFuture {
+    NextLicenseChangeFuture { last_rev }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -848,9 +962,12 @@ pub fn snapshot() -> LicenseSnapshot {
 
 /// Dismiss the initial "Have a license key?" onboarding prompt and continue the 7-day trial.
 pub fn dismiss_initial_prompt() {
-    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    rt.state.prompt_dismissed = true;
-    persist_all_anchors(&rt.state);
+    {
+        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        rt.state.prompt_dismissed = true;
+        persist_all_anchors(&rt.state);
+    }
+    notify_change();
 }
 
 /// Periodically persist the high-water clock mark so clock rollbacks across restarts are caught.
@@ -1020,17 +1137,20 @@ fn sync_with_server_blocking() {
         return;
     }
 
-    let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    if server_started < rt.state.started_at || rt.state.started_at <= 0 {
-        rt.state.started_at = server_started;
+    {
+        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        if server_started < rt.state.started_at || rt.state.started_at <= 0 {
+            rt.state.started_at = server_started;
+        }
+        if server_now > rt.state.high_water {
+            rt.state.high_water = server_now;
+        }
+        rt.state.server_anchored = true;
+        // If the user previously failed local tamper checks, a clean server sync still respects earliest start.
+        persist_all_anchors(&rt.state);
+        update_fast_atomics(&rt);
     }
-    if server_now > rt.state.high_water {
-        rt.state.high_water = server_now;
-    }
-    rt.state.server_anchored = true;
-    // If the user previously failed local tamper checks, a clean server sync still respects earliest start.
-    persist_all_anchors(&rt.state);
-    update_fast_atomics(&rt);
+    notify_change();
 }
 
 fn validate_existing_license_blocking() {
@@ -1070,6 +1190,32 @@ fn validate_existing_license_blocking() {
     if status_code == 200 {
         let status = extract_json_string(&body, "status").unwrap_or_default();
         if status == "revoked" || status == "disabled" {
+            {
+                let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+                rt.state.license_key = None;
+                rt.state.activation_id = None;
+                rt.state.activations_used = 0;
+                rt.state.activations_limit = 0;
+                persist_all_anchors(&rt.state);
+                update_fast_atomics(&rt);
+            }
+            notify_change();
+        } else {
+            {
+                let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+                let (used, limit) =
+                    parse_polar_activation_counts(&body, rt.state.activations_used.max(1));
+                rt.state.activations_used = used;
+                rt.state.activations_limit = limit;
+                rt.state.license_verified_at = unix_now();
+                persist_all_anchors(&rt.state);
+                update_fast_atomics(&rt);
+            }
+            notify_change();
+        }
+    } else if status_code == 404 || status_code == 403 {
+        // Activation no longer exists or key was revoked on Polar.
+        {
             let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
             rt.state.license_key = None;
             rt.state.activation_id = None;
@@ -1077,24 +1223,8 @@ fn validate_existing_license_blocking() {
             rt.state.activations_limit = 0;
             persist_all_anchors(&rt.state);
             update_fast_atomics(&rt);
-        } else {
-            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
-            let (used, limit) = parse_polar_activation_counts(&body, rt.state.activations_used.max(1));
-            rt.state.activations_used = used;
-            rt.state.activations_limit = limit;
-            rt.state.license_verified_at = unix_now();
-            persist_all_anchors(&rt.state);
-            update_fast_atomics(&rt);
         }
-    } else if status_code == 404 || status_code == 403 {
-        // Activation no longer exists or key was revoked on Polar.
-        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
-        rt.state.license_key = None;
-        rt.state.activation_id = None;
-        rt.state.activations_used = 0;
-        rt.state.activations_limit = 0;
-        persist_all_anchors(&rt.state);
-        update_fast_atomics(&rt);
+        notify_change();
     }
 }
 
@@ -1148,6 +1278,7 @@ pub fn activate_license_key(raw_key: &str) -> Result<LicenseSnapshot, String> {
             persist_all_anchors(&rt.state);
             update_fast_atomics(&rt);
         }
+        notify_change();
         return Ok(snapshot());
     }
 
@@ -1212,6 +1343,7 @@ pub fn deactivate_license_key() -> Result<LicenseSnapshot, String> {
             persist_all_anchors(&rt.state);
             update_fast_atomics(&rt);
         }
+        notify_change();
         return Ok(snapshot());
     }
 
@@ -1485,5 +1617,230 @@ mod tests {
             cmd_escaped,
             "add-generic-password -U -s \"so.komma.desktop.anchor\" -a \"state\" -w \"km1:a\\\"b\\\\cd\"\n"
         );
+    }
+
+    fn make_trial_snapshot(remaining_secs: i64) -> LicenseSnapshot {
+        LicenseSnapshot {
+            status: LicenseStatus::Trial { remaining_secs },
+            show_initial_prompt: false,
+            masked_key: None,
+            activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
+            clock_tampered: false,
+            countdown_short: format_countdown_short(remaining_secs),
+            countdown_detailed: format_countdown_detailed(remaining_secs),
+        }
+    }
+
+    fn make_licensed_snapshot() -> LicenseSnapshot {
+        LicenseSnapshot {
+            status: LicenseStatus::Licensed,
+            show_initial_prompt: false,
+            masked_key: Some("KOMMA-••••-••••-1234".to_string()),
+            activation_id: Some("act-1".to_string()),
+            activations_used: 1,
+            activations_limit: 2,
+            clock_tampered: false,
+            countdown_short: "Licensed".to_string(),
+            countdown_detailed: "Komma is activated on this computer.".to_string(),
+        }
+    }
+
+    fn make_expired_snapshot() -> LicenseSnapshot {
+        LicenseSnapshot {
+            status: LicenseStatus::Expired,
+            show_initial_prompt: false,
+            masked_key: None,
+            activation_id: None,
+            activations_used: 0,
+            activations_limit: 0,
+            clock_tampered: false,
+            countdown_short: "Trial ended".to_string(),
+            countdown_detailed: "Your 7-day free trial has ended.".to_string(),
+        }
+    }
+
+    #[test]
+    fn ui_eq_ignores_remaining_secs_when_countdown_short_unchanged() {
+        let a = make_trial_snapshot(5 * 86_400 + 3_600 + 50);
+        let b = make_trial_snapshot(5 * 86_400 + 3_600 + 10);
+        assert_ne!(a.status, b.status);
+        assert_eq!(a.countdown_short, b.countdown_short);
+        assert!(a.ui_eq(&b));
+
+        // Also ignores countdown_detailed and activation_id.
+        let mut c = make_licensed_snapshot();
+        c.activation_id = Some("act-2".to_string());
+        c.countdown_detailed = "Different detailed text".to_string();
+        assert!(make_licensed_snapshot().ui_eq(&c));
+    }
+
+    #[test]
+    fn ui_eq_detects_all_rendered_field_and_status_transitions() {
+        let base_trial = make_trial_snapshot(7_200);
+        assert!(!base_trial.ui_eq(&make_licensed_snapshot()));
+        assert!(!base_trial.ui_eq(&make_expired_snapshot()));
+
+        // Same countdown_short but different status discriminant must differ.
+        let mut expired_same_short = make_expired_snapshot();
+        expired_same_short.countdown_short = base_trial.countdown_short.clone();
+        assert!(!base_trial.ui_eq(&expired_same_short));
+
+        // show_initial_prompt change
+        let mut with_prompt = base_trial.clone();
+        with_prompt.show_initial_prompt = true;
+        assert!(!base_trial.ui_eq(&with_prompt));
+
+        // countdown_short change
+        let next_min = make_trial_snapshot(7_199);
+        assert!(!base_trial.ui_eq(&next_min));
+
+        // clock_tampered change
+        let mut tampered = base_trial.clone();
+        tampered.clock_tampered = true;
+        assert!(!base_trial.ui_eq(&tampered));
+
+        // Licensed rendered fields: masked_key, activations_used, activations_limit
+        let base_lic = make_licensed_snapshot();
+        let mut diff_key = base_lic.clone();
+        diff_key.masked_key = Some("KOMMA-••••-••••-9999".to_string());
+        assert!(!base_lic.ui_eq(&diff_key));
+
+        let mut diff_used = base_lic.clone();
+        diff_used.activations_used = 2;
+        assert!(!base_lic.ui_eq(&diff_used));
+
+        let mut diff_limit = base_lic.clone();
+        diff_limit.activations_limit = 5;
+        assert!(!base_lic.ui_eq(&diff_limit));
+    }
+
+    #[test]
+    fn next_poll_interval_boundaries() {
+        // Day boundaries
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(TRIAL_DURATION_SECS)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(TRIAL_DURATION_SECS - 1)),
+            Some(Duration::from_secs(59))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(86_400)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(86_400 + 45)),
+            Some(Duration::from_secs(45))
+        );
+
+        // Hour boundaries
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(7_200)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(3_660)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(3_659)),
+            Some(Duration::from_secs(59))
+        );
+
+        // Final-hour threshold and per-second zone
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(3_601)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(3_600)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_poll_interval(&make_trial_snapshot(1)),
+            Some(Duration::from_secs(1))
+        );
+
+        // Zero idle wakeups when Licensed or Expired
+        assert_eq!(next_poll_interval(&make_licensed_snapshot()), None);
+        assert_eq!(next_poll_interval(&make_expired_snapshot()), None);
+    }
+
+    #[test]
+    fn next_change_wakes_pending_future_on_notify() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let start_rev = change_rev();
+        let mut fut = next_change(start_rev);
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        notify_change();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready(new_rev) => assert_ne!(new_rev, start_rev),
+            Poll::Pending => panic!("expected next_change to resolve after notify_change"),
+        }
+    }
+
+    #[test]
+    fn simulated_trial_and_licensed_window_eliminate_redundant_wakeups_and_renders() {
+        // 1. Simulate a full 7-day trial (604,800s -> 0s) driven by next_poll_interval + ui_eq.
+        let mut remaining = TRIAL_DURATION_SECS;
+        let mut prev_snap = make_trial_snapshot(remaining);
+        let mut timer_wakeups = 0u64;
+        let mut ui_notifications = 0u64;
+
+        while let Some(interval) = next_poll_interval(&prev_snap) {
+            let step = interval.as_secs() as i64;
+            assert!(step >= 1 && step <= 60);
+            timer_wakeups += 1;
+            remaining = (remaining - step).max(0);
+            let next_snap = if remaining <= 0 {
+                make_expired_snapshot()
+            } else {
+                make_trial_snapshot(remaining)
+            };
+            if !prev_snap.ui_eq(&next_snap) {
+                ui_notifications += 1;
+            }
+            prev_snap = next_snap;
+        }
+
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            ui_notifications, 5_124,
+            "expected exactly 5,124 UI notifications across 7-day trial (down from 604,800)"
+        );
+        assert!(
+            timer_wakeups < 25_000,
+            "adaptive sleeps should drastically reduce 604,800 wakeups, got {timer_wakeups}"
+        );
+
+        // 2. Simulate a 1-hour licensed window: next_poll_interval returns None -> 0 timer wakeups.
+        let licensed_snap = make_licensed_snapshot();
+        let licensed_wakeups_per_hour = if next_poll_interval(&licensed_snap).is_some() {
+            3_600
+        } else {
+            0
+        };
+        assert_eq!(licensed_wakeups_per_hour, 0);
     }
 }
