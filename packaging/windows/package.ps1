@@ -10,6 +10,7 @@ param(
     [string]$Arch,
 
     [Parameter(Mandatory = $true)]
+    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?\z')]
     [string]$Version,
 
     [Parameter(Mandatory = $true)]

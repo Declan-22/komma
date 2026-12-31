@@ -16,6 +16,12 @@ VERSION="${2:?Missing version}"
 BIN_DIR="${3:?Missing bin-dir}"
 OUT_DIR="${4:-dist}"
 
+SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+  echo "Error: Invalid version '${VERSION}'. Expected SemVer (e.g. 0.2.0 or 0.2.0-rc.1)." >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 mkdir -p "${OUT_DIR}"

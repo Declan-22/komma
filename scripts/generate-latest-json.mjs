@@ -99,6 +99,11 @@ if (!version) {
   console.error("Error: --version is required (e.g. --version 0.2.0)");
   process.exit(1);
 }
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/;
+if (!SEMVER_RE.test(version)) {
+  console.error(`Error: Invalid --version '${version}'. Expected SemVer (e.g. 0.2.0 or 0.2.0-rc.1).`);
+  process.exit(1);
+}
 
 const baseUrl = (args["base-url"] || "https://releases.komma.so").replace(/\/+$/, "");
 const distDir = path.resolve(args["dist-dir"] || "dist");
