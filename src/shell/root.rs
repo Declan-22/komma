@@ -6356,6 +6356,11 @@ impl RootView {
         if !window_active || !root_focused {
             return false;
         }
+        if (!self.license_snapshot.is_unlocked() || self.license_snapshot.show_initial_prompt)
+            && self.license_input_focused
+        {
+            return true;
+        }
         if let Some(modal) = self.create_modal.as_ref() {
             return !modal.closing
                 && (modal.focused_field == CreateModalField::Name
@@ -6370,7 +6375,10 @@ impl RootView {
                 || (self.settings_tab == SettingsTab::Calendar
                     && self.cal_feed_focus != CalFeedField::None)
                 || (self.settings_tab == SettingsTab::VoiceTyping
-                    && self.voice_typing_subpage == VoiceTypingSubpage::Replacements);
+                    && self.voice_typing_subpage == VoiceTypingSubpage::Replacements)
+                || (self.settings_tab == SettingsTab::Billing
+                    && self.license_input_focused
+                    && !self.license_snapshot.is_licensed());
         }
         if self.delete_modal.is_some() {
             return false;
@@ -10096,6 +10104,7 @@ impl RootView {
         self.settings_modal_open = true;
         self.license_input_focused = true;
         self.set_license_error(None, cx);
+        self.reset_caret_blink();
         self.menu_open = false;
         self.active_menu = None;
         self.overlays

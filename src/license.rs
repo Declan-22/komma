@@ -1202,14 +1202,16 @@ pub fn deactivate_license_key() -> Result<LicenseSnapshot, String> {
 
     let status_code = resp.status().as_u16();
     if status_code == 204 || status_code == 200 || status_code == 404 {
-        let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
-        rt.state.license_key = None;
-        rt.state.activation_id = None;
-        rt.state.activations_used = 0;
-        rt.state.activations_limit = 0;
-        rt.state.license_verified_at = 0;
-        persist_all_anchors(&rt.state);
-        update_fast_atomics(&rt);
+        {
+            let mut rt = runtime_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            rt.state.license_key = None;
+            rt.state.activation_id = None;
+            rt.state.activations_used = 0;
+            rt.state.activations_limit = 0;
+            rt.state.license_verified_at = 0;
+            persist_all_anchors(&rt.state);
+            update_fast_atomics(&rt);
+        }
         return Ok(snapshot());
     }
 
