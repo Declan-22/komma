@@ -934,6 +934,7 @@ pub struct RootView {
     license_last_error: Option<String>,
     license_timer_task: Option<gpui::Task<()>>,
     updater_snapshot: crate::updater::UpdaterSnapshot,
+    updater_watch_task: Option<gpui::Task<()>>,
 }
 
 fn link_external_event_in_memory(
@@ -1062,6 +1063,10 @@ impl RootView {
         let external_calendar_events =
             prepare_external_calendar_events(store.list_external_calendar_events());
 
+        let initial_license_rev = crate::license::change_rev();
+        let initial_license_snap = crate::license::snapshot();
+        let initial_updater_rev = crate::updater::change_rev();
+        let initial_updater_snap = crate::updater::snapshot();
         let mut view = Self {
             focus: cx.focus_handle(),
             store,
@@ -1362,14 +1367,15 @@ impl RootView {
             block_row_heights: Rc::new(RefCell::new(HashMap::new())),
             last_note_col_width: Cell::new(610.0),
             meeting_toolbar_widths: RefCell::new(None),
-            license_snapshot: crate::license::snapshot(),
+            license_snapshot: initial_license_snap.clone(),
             license_key_input: TextFieldState::default(),
             license_input_focused: true,
             license_busy: false,
             license_error: None,
             license_last_error: None,
             license_timer_task: None,
-            updater_snapshot: crate::updater::snapshot(),
+            updater_snapshot: initial_updater_snap,
+            updater_watch_task: None,
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
@@ -1391,29 +1397,25 @@ impl RootView {
             view.refresh_os_reduced_motion(cx);
         }
         view.sync_tray_recording_state();
-        // Live 1-second license & 7-day trial countdown watcher + anti-tamper high-water ticker
+        // Adaptive trial countdown watcher + zero-wakeup licensed/expired change watcher
         view.license_timer_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_rev = initial_license_rev;
+            let mut current_snap = initial_license_snap;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
-                crate::license::touch_high_water();
+                if let Some(interval) = crate::license::next_poll_interval(&current_snap) {
+                    cx.background_executor().timer(interval).await;
+                    crate::license::touch_high_water();
+                } else {
+                    let _ = crate::license::next_change(last_rev).await;
+                }
+                last_rev = crate::license::change_rev();
                 let next_snap = crate::license::snapshot();
-                let next_upd = crate::updater::snapshot();
                 let alive = this
                     .update(cx, |root, cx| {
-                        let upd_changed = root.updater_snapshot != next_upd;
-                        if upd_changed {
-                            root.updater_snapshot = next_upd;
-                        }
-                        let changed = upd_changed
-                            || root.license_snapshot.status != next_snap.status
-                            || root.license_snapshot.countdown_short != next_snap.countdown_short
-                            || root.license_snapshot.show_initial_prompt
-                                != next_snap.show_initial_prompt;
+                        let changed = !root.license_snapshot.ui_eq(&next_snap);
                         let just_expired =
                             root.license_snapshot.is_unlocked() && !next_snap.is_unlocked();
-                        root.license_snapshot = next_snap;
+                        root.license_snapshot = next_snap.clone();
                         if just_expired {
                             if root.recording_session.is_some() {
                                 root.stop_active_recording(cx);
@@ -1424,6 +1426,26 @@ impl RootView {
                             root.license_input_focused = true;
                         }
                         if changed || just_expired {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+                current_snap = next_snap;
+            }
+        }));
+        // Owned async updater watcher — zero idle wakeups, woken immediately on status changes
+        view.updater_watch_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_rev = initial_updater_rev;
+            loop {
+                let (next_rev, next_upd) = crate::updater::next_change(last_rev).await;
+                last_rev = next_rev;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        if root.updater_snapshot != next_upd {
+                            root.updater_snapshot = next_upd;
                             cx.notify();
                         }
                     })

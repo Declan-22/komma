@@ -17,11 +17,14 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -131,9 +134,11 @@ struct ReleaseManifest {
 struct UpdaterRuntime {
     status: UpdateStatus,
     last_checked_unix: Option<i64>,
+    wakers: Vec<Waker>,
 }
 
 static RUNTIME: OnceLock<Mutex<UpdaterRuntime>> = OnceLock::new();
+static REVISION: AtomicU64 = AtomicU64::new(0);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -159,8 +164,59 @@ fn runtime() -> &'static Mutex<UpdaterRuntime> {
         Mutex::new(UpdaterRuntime {
             status: UpdateStatus::Idle,
             last_checked_unix: None,
+            wakers: Vec::new(),
         })
     })
+}
+
+fn snapshot_from_runtime(rt: &UpdaterRuntime) -> UpdaterSnapshot {
+    UpdaterSnapshot {
+        current_version: CURRENT_VERSION.to_string(),
+        status: rt.status.clone(),
+        last_checked_unix: rt.last_checked_unix,
+    }
+}
+
+fn bump_revision_and_take_wakers(rt: &mut UpdaterRuntime) -> Vec<Waker> {
+    REVISION.fetch_add(1, Ordering::SeqCst);
+    rt.wakers.drain(..).collect()
+}
+
+fn wake_all(wakers: Vec<Waker>) {
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+/// Current monotonic revision of updater state changes.
+pub fn change_rev() -> u64 {
+    REVISION.load(Ordering::SeqCst)
+}
+
+pub struct NextUpdaterChangeFuture {
+    last_rev: u64,
+}
+
+impl Future for NextUpdaterChangeFuture {
+    type Output = (u64, UpdaterSnapshot);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let rev = REVISION.load(Ordering::SeqCst);
+        if rev != self.last_rev {
+            let snap = snapshot_from_runtime(&rt);
+            return Poll::Ready((rev, snap));
+        }
+        if !rt.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            rt.wakers.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// Resolve when updater status changes past `last_rev`, returning the updated revision and snapshot.
+pub fn next_change(last_rev: u64) -> NextUpdaterChangeFuture {
+    NextUpdaterChangeFuture { last_rev }
 }
 
 fn allow_unsigned_updates_debug() -> bool {
@@ -346,22 +402,26 @@ pub fn check_now() {
 
 pub fn snapshot() -> UpdaterSnapshot {
     let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-    UpdaterSnapshot {
-        current_version: CURRENT_VERSION.to_string(),
-        status: rt.status.clone(),
-        last_checked_unix: rt.last_checked_unix,
-    }
+    snapshot_from_runtime(&rt)
 }
 
 fn set_status(status: UpdateStatus) {
-    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-    rt.status = status;
+    let wakers = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.status = status;
+        bump_revision_and_take_wakers(&mut rt)
+    };
+    wake_all(wakers);
 }
 
 fn mark_checked(status: UpdateStatus) {
-    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-    rt.last_checked_unix = Some(unix_now());
-    rt.status = status;
+    let wakers = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.last_checked_unix = Some(unix_now());
+        rt.status = status;
+        bump_revision_and_take_wakers(&mut rt)
+    };
+    wake_all(wakers);
 }
 
 fn mark_ready(
@@ -371,15 +431,19 @@ fn mark_ready(
     staged_path: PathBuf,
     expected_sha256: String,
 ) {
-    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-    rt.last_checked_unix = Some(unix_now());
-    rt.status = UpdateStatus::ReadyToRestart {
-        version,
-        notes,
-        pub_date,
-        staged_path,
-        expected_sha256,
+    let wakers = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.last_checked_unix = Some(unix_now());
+        rt.status = UpdateStatus::ReadyToRestart {
+            version,
+            notes,
+            pub_date,
+            staged_path,
+            expected_sha256,
+        };
+        bump_revision_and_take_wakers(&mut rt)
     };
+    wake_all(wakers);
 }
 
 fn cleanup_stale_staged_files() {
@@ -1147,7 +1211,7 @@ fn verify_staged_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), S
 /// Apply the staged update and spawn the relauncher.
 /// On `Ok(())`, the caller MUST flush state and exit the app immediately (`cx.quit()`).
 pub fn apply_update_and_relaunch() -> Result<(), String> {
-    let (version, staged_path, expected_sha256) = {
+    let (version, staged_path, expected_sha256, wakers) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         match &rt.status {
             UpdateStatus::ReadyToRestart {
@@ -1160,11 +1224,13 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
                 let p = staged_path.clone();
                 let sha = expected_sha256.clone();
                 rt.status = UpdateStatus::Installing { version: v.clone() };
-                (v, p, sha)
+                let wakers = bump_revision_and_take_wakers(&mut rt);
+                (v, p, sha, wakers)
             }
             _ => return Err("No staged update is ready to install.".into()),
         }
     };
+    wake_all(wakers);
 
     match fs::symlink_metadata(&staged_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -4125,5 +4191,80 @@ TeamIdentifier=ABC123DEF4
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let _ = server_handle.join();
+    }
+
+    #[test]
+    fn next_change_wakes_on_set_status_mark_checked_and_mark_ready() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. set_status wakes pending next_change
+        let rev0 = change_rev();
+        let mut fut = next_change(rev0);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        set_status(UpdateStatus::Checking);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        let rev1 = match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready((rev, snap)) => {
+                assert!(rev > rev0);
+                assert_eq!(snap.status, UpdateStatus::Checking);
+                rev
+            }
+            Poll::Pending => panic!("expected next_change to resolve after set_status"),
+        };
+
+        // 2. mark_checked wakes pending next_change and populates last_checked_unix
+        let mut fut = next_change(rev1);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        mark_checked(UpdateStatus::UpToDate);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        let rev2 = match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready((rev, snap)) => {
+                assert!(rev > rev1);
+                assert_eq!(snap.status, UpdateStatus::UpToDate);
+                assert!(snap.last_checked_unix.is_some());
+                rev
+            }
+            Poll::Pending => panic!("expected next_change to resolve after mark_checked"),
+        };
+
+        // 3. mark_ready wakes pending next_change with ReadyToRestart
+        let mut fut = next_change(rev2);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        mark_ready(
+            "9.9.9".to_string(),
+            "notes".to_string(),
+            "2026-12-31".to_string(),
+            PathBuf::from("/tmp/komma-test-staged.bin"),
+            "0".repeat(64),
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 3);
+        match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready((rev, snap)) => {
+                assert!(rev > rev2);
+                assert_eq!(snap.ready_version(), Some("9.9.9"));
+            }
+            Poll::Pending => panic!("expected next_change to resolve after mark_ready"),
+        }
+
+        // Restore Idle status for subsequent tests.
+        set_status(UpdateStatus::Idle);
     }
 }
