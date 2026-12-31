@@ -155,7 +155,7 @@ jobs:
             target: aarch64-apple-darwin
           - arch: x64
             target: x86_64-apple-darwin
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       # Override .cargo/config.toml's Windows-only C:/b target-dir and Ninja generator
       CARGO_TARGET_DIR: target
