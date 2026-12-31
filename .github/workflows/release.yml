@@ -358,7 +358,9 @@ jobs:
             Komma-Setup-windows-arm64.exe \
             Komma-macos-arm64.dmg \
             Komma-linux-x64.tar.gz \
-            Komma-linux-arm64.tar.gz; do
+            Komma-linux-x64.tar.gz.sha256 \
+            Komma-linux-arm64.tar.gz \
+            Komma-linux-arm64.tar.gz.sha256; do
             aws s3 cp "dist/${file}" "s3://${R2_BUCKET}/latest/${file}" \
               --endpoint-url "${R2_ENDPOINT}" \
               --cache-control "public, max-age=300"
