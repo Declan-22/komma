@@ -1,18 +1,28 @@
 #!/usr/bin/env node
 /**
- * Generates `latest.json` and `checksums.txt` from built release artifacts.
+ * Generates `latest.json`, `latest.json.sig`, and `checksums.txt` from built release artifacts.
  *
  * Usage:
+ *   KOMMA_UPDATE_SIGNING_KEY="<pkcs8-pem-or-base64-seed>" \
  *   node scripts/generate-latest-json.mjs \
  *     --version 0.2.0 \
  *     --base-url https://releases.komma.so \
  *     --dist-dir dist \
  *     --notes "Release notes..."
+ *
+ * Signing key options (in priority order):
+ *   --signing-key-file <path>   Path to Ed25519 PKCS#8 PEM or raw 32-byte seed (base64/hex)
+ *   --signing-key <value>       Inline Ed25519 PKCS#8 PEM, base64-encoded PEM/DER, or 32-byte seed
+ *   KOMMA_UPDATE_SIGNING_KEY    Environment variable containing the signing key
+ *   --allow-unsigned            Skip signing (for local dry-runs only; never use in releases)
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+
+// ASN.1 PKCS#8 DER prefix for a raw 32-byte Ed25519 private key seed (RFC 8410).
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 
 function parseArgs(argv) {
   const args = {};
@@ -31,6 +41,56 @@ function sha256File(filePath) {
   const data = fs.readFileSync(filePath);
   hash.update(data);
   return { sha256: hash.digest("hex"), size: data.length };
+}
+
+function loadEd25519PrivateKey(rawInput) {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error("Signing key is empty.");
+  }
+
+  let keyObj;
+  if (trimmed.includes("-----BEGIN")) {
+    keyObj = crypto.createPrivateKey(trimmed);
+  } else if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    const seed = Buffer.from(trimmed, "hex");
+    const der = Buffer.concat([ED25519_PKCS8_PREFIX, seed]);
+    keyObj = crypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  } else {
+    const decoded = Buffer.from(trimmed.replace(/\s+/g, ""), "base64");
+    const decodedUtf8 = decoded.toString("utf8");
+    if (decodedUtf8.includes("-----BEGIN")) {
+      keyObj = crypto.createPrivateKey(decodedUtf8);
+    } else if (decoded.length === 32) {
+      const der = Buffer.concat([ED25519_PKCS8_PREFIX, decoded]);
+      keyObj = crypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+    } else if (decoded.length === 48 && decoded[0] === 0x30 && decoded[1] === 0x2e) {
+      keyObj = crypto.createPrivateKey({ key: decoded, format: "der", type: "pkcs8" });
+    } else {
+      throw new Error(
+        "Unsupported Ed25519 signing key format. Expected PKCS#8 PEM, base64 PKCS#8 PEM/DER, or 32-byte seed (hex/base64)."
+      );
+    }
+  }
+
+  if (keyObj.asymmetricKeyType !== "ed25519") {
+    throw new Error(`Expected an Ed25519 private key, got ${keyObj.asymmetricKeyType || "unknown"}`);
+  }
+  return keyObj;
+}
+
+function signManifestBytes(manifestBytes, privateKey) {
+  const signature = crypto.sign(null, manifestBytes, privateKey);
+  const publicKey = crypto.createPublicKey(privateKey);
+  if (!crypto.verify(null, manifestBytes, publicKey, signature)) {
+    throw new Error("Self-verification of generated Ed25519 manifest signature failed.");
+  }
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPubKey = spki.subarray(spki.length - 32);
+  return {
+    signatureBase64: signature.toString("base64"),
+    publicKeyHex: rawPubKey.toString("hex"),
+  };
 }
 
 const args = parseArgs(process.argv);
@@ -116,11 +176,47 @@ const manifest = {
   platforms,
 };
 
+const manifestJson = JSON.stringify(manifest, null, 2) + "\n";
+const manifestBytes = Buffer.from(manifestJson, "utf8");
+
+const allowUnsigned = args["allow-unsigned"] === "true";
+let rawSigningKey = "";
+if (args["signing-key-file"]) {
+  rawSigningKey = fs.readFileSync(path.resolve(args["signing-key-file"]), "utf8");
+} else if (args["signing-key"]) {
+  rawSigningKey = args["signing-key"];
+} else if (process.env.KOMMA_UPDATE_SIGNING_KEY) {
+  rawSigningKey = process.env.KOMMA_UPDATE_SIGNING_KEY;
+}
+
+if (!rawSigningKey.trim() && !allowUnsigned) {
+  console.error(
+    "Error: Ed25519 signing key is required (set KOMMA_UPDATE_SIGNING_KEY or pass --signing-key / --signing-key-file). " +
+      "Pass --allow-unsigned only for local dry-runs."
+  );
+  process.exit(1);
+}
+
 const latestPath = path.join(distDir, "latest.json");
-fs.writeFileSync(latestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+fs.writeFileSync(latestPath, manifestBytes);
+
+let sigPath = null;
+let pubKeyHex = null;
+if (rawSigningKey.trim()) {
+  const privateKey = loadEd25519PrivateKey(rawSigningKey);
+  const { signatureBase64, publicKeyHex } = signManifestBytes(manifestBytes, privateKey);
+  sigPath = path.join(distDir, "latest.json.sig");
+  fs.writeFileSync(sigPath, signatureBase64 + "\n", "utf8");
+  pubKeyHex = publicKeyHex;
+}
 
 const checksumsPath = path.join(distDir, "checksums.txt");
 fs.writeFileSync(checksumsPath, checksumLines.join("\n") + "\n", "utf8");
 
 console.log(`Generated ${latestPath} for v${version} (${Object.keys(platforms).length} platforms)`);
+if (sigPath) {
+  console.log(`Generated ${sigPath} (Ed25519 public key: ${pubKeyHex})`);
+} else {
+  console.warn("Warning: --allow-unsigned set; skipped generating latest.json.sig");
+}
 console.log(`Generated ${checksumsPath}`);

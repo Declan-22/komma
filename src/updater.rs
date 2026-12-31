@@ -24,10 +24,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MANIFEST_URL: &str = "https://releases.komma.so/latest.json";
+
+/// Pinned Ed25519 release public keys (32 raw bytes each) used to verify `latest.json.sig`.
+///
+/// Key rotation plan:
+/// 1. Generate a new Ed25519 keypair and add the new 32-byte public key to this slice alongside
+///    the previous key.
+/// 2. Ship a release signed with the old key so clients trust both keys.
+/// 3. Update the `KOMMA_UPDATE_SIGNING_KEY` GitHub Actions secret to the new private key.
+/// 4. After clients have upgraded, remove the retired public key in a subsequent release.
+const TRUSTED_MANIFEST_PUBLIC_KEYS: &[[u8; 32]] = &[[
+    0x34, 0xf8, 0xe9, 0x52, 0x91, 0xd5, 0xd5, 0xcc, 0x12, 0x76, 0xa1, 0x34, 0xa9, 0xfd, 0x7f, 0xa0,
+    0xd9, 0xa2, 0x9d, 0x81, 0x2d, 0xcc, 0x30, 0xe0, 0xf1, 0xd2, 0x97, 0x5c, 0xe2, 0xe3, 0x5b, 0x52,
+]];
+
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 4096;
+
+#[cfg(target_os = "macos")]
+const EXPECTED_MACOS_TEAM_ID: Option<&str> = option_env!("KOMMA_APPLE_TEAM_ID");
+
+#[cfg(target_os = "windows")]
+const EXPECTED_WINDOWS_PUBLISHER: &str = match option_env!("KOMMA_WINDOWS_PUBLISHER") {
+    Some(v) => v,
+    None => "Komma",
+};
 
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(5);
 const RECHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -99,19 +126,51 @@ struct ReleaseManifest {
 struct UpdaterRuntime {
     status: UpdateStatus,
     last_checked_unix: Option<i64>,
+    staged_sha256: Option<String>,
 }
 
 static RUNTIME: OnceLock<Mutex<UpdaterRuntime>> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+static TEST_TRUSTED_KEYS_OVERRIDE: OnceLock<Mutex<Option<Vec<[u8; 32]>>>> = OnceLock::new();
+
 fn runtime() -> &'static Mutex<UpdaterRuntime> {
     RUNTIME.get_or_init(|| {
         Mutex::new(UpdaterRuntime {
             status: UpdateStatus::Idle,
             last_checked_unix: None,
+            staged_sha256: None,
         })
     })
+}
+
+fn allow_unsigned_updates_debug() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        matches!(
+            std::env::var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG").as_deref(),
+            Ok("1") | Ok("true") | Ok("yes")
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+fn trusted_manifest_public_keys() -> Vec<[u8; 32]> {
+    #[cfg(test)]
+    if let Some(override_keys) = TEST_TRUSTED_KEYS_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return override_keys;
+    }
+    TRUSTED_MANIFEST_PUBLIC_KEYS.to_vec()
 }
 
 fn unix_now() -> i64 {
@@ -231,7 +290,28 @@ fn set_status(status: UpdateStatus) {
 fn mark_checked(status: UpdateStatus) {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     rt.last_checked_unix = Some(unix_now());
+    if !matches!(status, UpdateStatus::ReadyToRestart { .. }) {
+        rt.staged_sha256 = None;
+    }
     rt.status = status;
+}
+
+fn mark_ready(
+    version: String,
+    notes: String,
+    pub_date: String,
+    staged_path: PathBuf,
+    staged_sha256: String,
+) {
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    rt.last_checked_unix = Some(unix_now());
+    rt.staged_sha256 = Some(staged_sha256);
+    rt.status = UpdateStatus::ReadyToRestart {
+        version,
+        notes,
+        pub_date,
+        staged_path,
+    };
 }
 
 fn cleanup_stale_staged_files() {
@@ -296,12 +376,15 @@ fn run_check_and_stage(user_initiated: bool) {
                 notes,
                 pub_date,
                 staged_path,
-            } => Some((
-                version.clone(),
-                notes.clone(),
-                pub_date.clone(),
-                staged_path.clone(),
-            )),
+            } => rt.staged_sha256.clone().map(|sha| {
+                (
+                    version.clone(),
+                    notes.clone(),
+                    pub_date.clone(),
+                    staged_path.clone(),
+                    sha,
+                )
+            }),
             UpdateStatus::Installing { .. } => return,
             _ => None,
         }
@@ -314,13 +397,8 @@ fn run_check_and_stage(user_initiated: bool) {
     let manifest = match fetch_manifest(&manifest_url()) {
         Ok(m) => m,
         Err(err) => {
-            if let Some((version, notes, pub_date, staged_path)) = existing_ready {
-                mark_checked(UpdateStatus::ReadyToRestart {
-                    version,
-                    notes,
-                    pub_date,
-                    staged_path,
-                });
+            if let Some((version, notes, pub_date, staged_path, staged_sha256)) = existing_ready {
+                mark_ready(version, notes, pub_date, staged_path, staged_sha256);
             } else if user_initiated {
                 mark_checked(UpdateStatus::Error(err));
             } else {
@@ -353,15 +431,10 @@ fn run_check_and_stage(user_initiated: bool) {
     }
 
     // If we already staged this exact (or newer) version and it still exists on disk, keep it.
-    if let Some((ready_ver_str, notes, pub_date, staged_path)) = existing_ready {
+    if let Some((ready_ver_str, notes, pub_date, staged_path, staged_sha256)) = existing_ready {
         if let Some(ready_ver) = SemVer::parse(&ready_ver_str) {
             if ready_ver >= remote_ver && staged_path.is_file() {
-                mark_checked(UpdateStatus::ReadyToRestart {
-                    version: ready_ver_str,
-                    notes,
-                    pub_date,
-                    staged_path,
-                });
+                mark_ready(ready_ver_str, notes, pub_date, staged_path, staged_sha256);
                 return;
             }
         }
@@ -386,14 +459,24 @@ fn run_check_and_stage(user_initiated: bool) {
         return;
     }
 
+    if let Err(err) = validate_update_url(&asset.url, "update asset URL") {
+        if user_initiated {
+            mark_checked(UpdateStatus::Error(err));
+        } else {
+            mark_checked(UpdateStatus::Idle);
+        }
+        return;
+    }
+
     match download_and_verify_asset(&manifest.version, platform, asset) {
         Ok(staged_path) => {
-            mark_checked(UpdateStatus::ReadyToRestart {
-                version: manifest.version,
-                notes: manifest.notes,
-                pub_date: manifest.pub_date,
+            mark_ready(
+                manifest.version,
+                manifest.notes,
+                manifest.pub_date,
                 staged_path,
-            });
+                asset.sha256.to_ascii_lowercase(),
+            );
         }
         Err(err) => {
             if user_initiated {
@@ -405,7 +488,88 @@ fn run_check_and_stage(user_initiated: bool) {
     }
 }
 
+fn validate_update_url(url: &str, label: &str) -> Result<(), String> {
+    validate_update_url_with_policy(url, label, !cfg!(debug_assertions))
+}
+
+fn validate_update_url_with_policy(
+    url: &str,
+    label: &str,
+    require_https: bool,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed != url || trimmed.is_empty() {
+        return Err(format!("Invalid {label}: URL must not be empty or have surrounding whitespace."));
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return Ok(());
+        }
+        return Err(format!("Invalid {label}: missing host in HTTPS URL."));
+    }
+    if !require_https {
+        if let Some(rest) = trimmed.strip_prefix("http://") {
+            let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let is_loopback = host_port == "localhost"
+                || host_port.starts_with("localhost:")
+                || host_port == "127.0.0.1"
+                || host_port.starts_with("127.0.0.1:")
+                || host_port == "[::1]"
+                || host_port.starts_with("[::1]:");
+            if is_loopback {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!("Refusing insecure {label}: HTTPS is required."))
+}
+
+fn manifest_signature_url(manifest_url: &str) -> String {
+    let split_idx = manifest_url
+        .find(['?', '#'])
+        .unwrap_or(manifest_url.len());
+    let (base, suffix) = manifest_url.split_at(split_idx);
+    format!("{base}.sig{suffix}")
+}
+
+fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_b64: &str,
+    trusted_keys: &[[u8; 32]],
+) -> Result<(), String> {
+    if trusted_keys.is_empty() {
+        return Err("No trusted Ed25519 manifest public keys are configured.".into());
+    }
+    let cleaned: String = signature_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Update manifest signature is empty.".into());
+    }
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .map_err(|_| "Update manifest signature is not valid base64.".to_string())?;
+    if sig_bytes.len() != 64 {
+        return Err(format!(
+            "Update manifest signature has invalid length (expected 64 bytes, got {}).",
+            sig_bytes.len()
+        ));
+    }
+
+    for key in trusted_keys {
+        let verifier = UnparsedPublicKey::new(&ED25519, key);
+        if verifier.verify(manifest_bytes, &sig_bytes).is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err("Update manifest Ed25519 signature verification failed.".into())
+}
+
 fn fetch_manifest(url: &str) -> Result<ReleaseManifest, String> {
+    validate_update_url(url, "manifest URL")?;
+
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
         .build()
@@ -418,12 +582,37 @@ fn fetch_manifest(url: &str) -> Result<ReleaseManifest, String> {
         .call()
         .map_err(|e| format!("Could not reach update server: {e}"))?;
 
-    let body = resp
+    let raw_bytes = resp
         .body_mut()
-        .read_to_string()
+        .with_config()
+        .limit(MAX_MANIFEST_BYTES)
+        .read_to_vec()
         .map_err(|e| format!("Failed reading update manifest: {e}"))?;
 
-    parse_manifest_json(&body)
+    if !allow_unsigned_updates_debug() {
+        let sig_url = manifest_signature_url(url);
+        let mut sig_resp = agent
+            .get(&sig_url)
+            .header("User-Agent", &format!("Komma/{CURRENT_VERSION}"))
+            .header("Cache-Control", "no-cache")
+            .call()
+            .map_err(|e| format!("Could not fetch update manifest signature ({sig_url}): {e}"))?;
+
+        let sig_text = sig_resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_SIGNATURE_BYTES)
+            .read_to_string()
+            .map_err(|e| format!("Failed reading update manifest signature: {e}"))?;
+
+        let trusted_keys = trusted_manifest_public_keys();
+        verify_manifest_signature(&raw_bytes, &sig_text, &trusted_keys)?;
+    }
+
+    let body = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| format!("Update manifest is not valid UTF-8: {e}"))?;
+
+    parse_manifest_json(body)
 }
 
 fn staged_filename(version: &str, platform: &str) -> String {
@@ -440,6 +629,8 @@ fn download_and_verify_asset(
     platform: &str,
     asset: &PlatformAsset,
 ) -> Result<PathBuf, String> {
+    validate_update_url(&asset.url, "update asset URL")?;
+
     let dir = updates_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed creating updates folder: {e}"))?;
 
@@ -539,10 +730,22 @@ fn download_and_verify_asset(
     Ok(final_path)
 }
 
+fn verify_staged_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), String> {
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Err("Missing valid expected SHA-256 checksum for staged update.".into());
+    }
+    let actual = file_sha256_hex(path)
+        .map_err(|e| format!("Failed hashing staged update file: {e}"))?;
+    if actual != expected_sha256.to_ascii_lowercase() {
+        return Err("Staged update integrity check failed (SHA-256 mismatch).".into());
+    }
+    Ok(())
+}
+
 /// Apply the staged update and spawn the relauncher.
 /// On `Ok(())`, the caller MUST flush state and exit the app immediately (`cx.quit()`).
 pub fn apply_update_and_relaunch() -> Result<(), String> {
-    let (version, staged_path) = {
+    let (version, staged_path, expected_sha256) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         match &rt.status {
             UpdateStatus::ReadyToRestart {
@@ -550,10 +753,16 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
                 staged_path,
                 ..
             } => {
+                let Some(sha) = rt.staged_sha256.clone() else {
+                    rt.status = UpdateStatus::Error(
+                        "Staged update checksum is missing. Please check for updates again.".into(),
+                    );
+                    return Err("Staged update checksum is missing.".into());
+                };
                 let v = version.clone();
                 let p = staged_path.clone();
                 rt.status = UpdateStatus::Installing { version: v.clone() };
-                (v, p)
+                (v, p, sha)
             }
             _ => return Err("No staged update is ready to install.".into()),
         }
@@ -566,7 +775,14 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
         return Err("Staged update file is missing.".into());
     }
 
-    let res = apply_platform_update(&staged_path);
+    if let Err(err) = verify_staged_file_sha256(&staged_path, &expected_sha256) {
+        set_status(UpdateStatus::Error(format!(
+            "Failed to install v{version}: {err}"
+        )));
+        return Err(err);
+    }
+
+    let res = apply_platform_update(&staged_path, &expected_sha256);
     if let Err(ref err) = res {
         set_status(UpdateStatus::Error(format!(
             "Failed to install v{version}: {err}"
@@ -576,8 +792,13 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_platform_update(installer_path: &Path) -> Result<(), String> {
+fn apply_platform_update(installer_path: &Path, expected_sha256: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+
+    verify_staged_file_sha256(installer_path, expected_sha256)?;
+    if !allow_unsigned_updates_debug() {
+        windows_authenticode::verify_file_signature(installer_path, EXPECTED_WINDOWS_PUBLISHER)?;
+    }
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -598,8 +819,403 @@ fn apply_platform_update(installer_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+mod windows_authenticode {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct WintrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *mut Guid,
+    }
+
+    #[repr(C)]
+    struct WintrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WintrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *mut u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptAlgorithmIdentifier {
+        psz_obj_id: *mut i8,
+        parameters: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    struct CmsgSignerInfo {
+        dw_version: u32,
+        issuer: CryptoApiBlob,
+        serial_number: CryptoApiBlob,
+        hash_algorithm: CryptAlgorithmIdentifier,
+        hash_encryption_algorithm: CryptAlgorithmIdentifier,
+        encrypted_hash: CryptoApiBlob,
+        auth_attrs: CryptAttributes,
+        unauth_attrs: CryptAttributes,
+    }
+
+    #[repr(C)]
+    struct CryptAttributes {
+        c_attr: u32,
+        rg_attr: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CryptBitBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+        c_unused_bits: u32,
+    }
+
+    #[repr(C)]
+    struct CertPublicKeyInfo {
+        algorithm: CryptAlgorithmIdentifier,
+        public_key: CryptBitBlob,
+    }
+
+    #[repr(C)]
+    struct CertInfo {
+        dw_version: u32,
+        serial_number: CryptoApiBlob,
+        signature_algorithm: CryptAlgorithmIdentifier,
+        issuer: CryptoApiBlob,
+        not_before: FileTime,
+        not_after: FileTime,
+        subject: CryptoApiBlob,
+        subject_public_key_info: CertPublicKeyInfo,
+        issuer_unique_id: CryptBitBlob,
+        subject_unique_id: CryptBitBlob,
+        c_extension: u32,
+        rg_extension: *mut c_void,
+    }
+
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x0000_0080;
+
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
+    const CERT_QUERY_FORMAT_FLAG_BINARY: u32 = 1 << 1;
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CMSG_SIGNER_INFO_PARAM: u32 = 6;
+    const CERT_FIND_SUBJECT_CERT: u32 = 11 << 16;
+    const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
+
+    #[link(name = "wintrust")]
+    unsafe extern "system" {
+        fn WinVerifyTrust(
+            hwnd: isize,
+            pg_action_id: *mut Guid,
+            p_wvt_data: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *const c_void,
+        ) -> i32;
+        fn CryptMsgGetParam(
+            h_crypt_msg: *mut c_void,
+            dw_param_type: u32,
+            dw_index: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CertFindCertificateInStore(
+            h_cert_store: *mut c_void,
+            dw_cert_encoding_type: u32,
+            dw_find_flags: u32,
+            dw_find_type: u32,
+            pv_find_para: *const c_void,
+            p_prev_cert_context: *const c_void,
+        ) -> *const c_void;
+        fn CertGetNameStringW(
+            p_cert_context: *const c_void,
+            dw_type: u32,
+            dw_flags: u32,
+            pv_type_para: *const c_void,
+            psz_name_string: *mut u16,
+            cch_name_string: u32,
+        ) -> u32;
+        fn CertFreeCertificateContext(p_cert_context: *const c_void) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+    }
+
+    struct StoreGuard(*mut c_void);
+    impl Drop for StoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    struct MsgGuard(*mut c_void);
+    impl Drop for MsgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CryptMsgClose(self.0);
+                }
+            }
+        }
+    }
+
+    struct CertContextGuard(*const c_void);
+    impl Drop for CertContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CertFreeCertificateContext(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn verify_file_signature(path: &Path, expected_publisher: &str) -> Result<(), String> {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2: {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+        let mut action_guid = Guid {
+            data1: 0x00AA_C56B,
+            data2: 0xCD44,
+            data3: 0x11D0,
+            data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+        };
+
+        let mut file_info = WintrustFileInfo {
+            cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+            pcwsz_file_path: wide_path.as_ptr(),
+            h_file: ptr::null_mut(),
+            pg_known_subject: ptr::null_mut(),
+        };
+
+        let mut trust_data = WintrustData {
+            cb_struct: std::mem::size_of::<WintrustData>() as u32,
+            p_policy_callback_data: ptr::null_mut(),
+            p_sip_client_data: ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: WTD_REVOKE_WHOLECHAIN,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: ptr::null_mut(),
+            pwsz_url_reference: ptr::null_mut(),
+            dw_prov_flags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            dw_ui_context: 0,
+            p_signature_settings: ptr::null_mut(),
+        };
+
+        const INVALID_HANDLE_VALUE: isize = -1;
+        let status = unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE,
+                &mut action_guid,
+                (&mut trust_data as *mut WintrustData).cast(),
+            )
+        };
+
+        trust_data.dw_state_action = WTD_STATEACTION_CLOSE;
+        unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE,
+                &mut action_guid,
+                (&mut trust_data as *mut WintrustData).cast(),
+            );
+        }
+
+        if status != 0 {
+            return Err(format!(
+                "Windows Authenticode signature verification failed (WinVerifyTrust status 0x{:08x}).",
+                status as u32
+            ));
+        }
+
+        let publisher = extract_signer_publisher(&wide_path)?;
+        if !expected_publisher.is_empty()
+            && !publisher
+                .to_ascii_lowercase()
+                .contains(&expected_publisher.to_ascii_lowercase())
+        {
+            return Err(format!(
+                "Windows installer publisher mismatch (expected '{expected_publisher}', got '{publisher}')."
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn extract_signer_publisher(wide_path: &[u16]) -> Result<String, String> {
+        let mut encoding: u32 = 0;
+        let mut content_type: u32 = 0;
+        let mut format_type: u32 = 0;
+        let mut store: *mut c_void = ptr::null_mut();
+        let mut msg: *mut c_void = ptr::null_mut();
+
+        let ok = unsafe {
+            CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                wide_path.as_ptr().cast(),
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                &mut encoding,
+                &mut content_type,
+                &mut format_type,
+                &mut store,
+                &mut msg,
+                ptr::null_mut(),
+            )
+        };
+        let _store_guard = StoreGuard(store);
+        let _msg_guard = MsgGuard(msg);
+        if ok == 0 || store.is_null() || msg.is_null() {
+            return Err("Could not query embedded Authenticode signature from installer.".into());
+        }
+
+        let mut signer_info_size: u32 = 0;
+        let ok = unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                ptr::null_mut(),
+                &mut signer_info_size,
+            )
+        };
+        if ok == 0 || signer_info_size < std::mem::size_of::<CmsgSignerInfo>() as u32 {
+            return Err("Could not read Authenticode signer info size.".into());
+        }
+
+        let mut signer_buf = vec![0u8; signer_info_size as usize];
+        let ok = unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                signer_buf.as_mut_ptr().cast(),
+                &mut signer_info_size,
+            )
+        };
+        if ok == 0 {
+            return Err("Could not read Authenticode signer info.".into());
+        }
+
+        let signer_info = unsafe { &*(signer_buf.as_ptr().cast::<CmsgSignerInfo>()) };
+        let mut cert_info: CertInfo = unsafe { std::mem::zeroed() };
+        cert_info.issuer = signer_info.issuer;
+        cert_info.serial_number = signer_info.serial_number;
+
+        let cert_ctx = unsafe {
+            CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SUBJECT_CERT,
+                (&cert_info as *const CertInfo).cast(),
+                ptr::null(),
+            )
+        };
+        let _cert_guard = CertContextGuard(cert_ctx);
+        if cert_ctx.is_null() {
+            return Err("Could not locate Authenticode signer certificate.".into());
+        }
+
+        let chars_needed = unsafe {
+            CertGetNameStringW(
+                cert_ctx,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if chars_needed <= 1 {
+            return Err("Authenticode signer certificate has empty publisher subject.".into());
+        }
+
+        let mut name_buf = vec![0u16; chars_needed as usize];
+        let written = unsafe {
+            CertGetNameStringW(
+                cert_ctx,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                ptr::null(),
+                name_buf.as_mut_ptr(),
+                chars_needed,
+            )
+        };
+        if written <= 1 {
+            return Err("Failed reading Authenticode signer publisher subject.".into());
+        }
+
+        let trimmed = &name_buf[..(written as usize - 1)];
+        Ok(String::from_utf16_lossy(trimmed))
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
+fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve app path: {e}"))?;
     let app_bundle = find_macos_app_bundle(&exe).ok_or_else(|| {
         "Komma is not running from a .app bundle; please install the update manually.".to_string()
@@ -627,6 +1243,11 @@ fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
         ));
     }
 
+    if let Err(e) = verify_staged_file_sha256(archive_path, expected_sha256) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(e);
+    }
+
     let extract_status = Command::new("/usr/bin/tar")
         .arg("-xzf")
         .arg(archive_path)
@@ -647,6 +1268,13 @@ fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
     if !extracted_app.join("Contents/MacOS/komma").is_file() {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err("Update archive did not contain a valid Komma.app bundle.".into());
+    }
+
+    if !allow_unsigned_updates_debug() {
+        if let Err(e) = verify_macos_app_signature(&extracted_app, EXPECTED_MACOS_TEAM_ID) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
     }
 
     let backup_app = parent_dir.join(format!(".Komma.app.backup-{stamp}"));
@@ -680,6 +1308,87 @@ fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+fn verify_macos_app_signature(
+    app_bundle: &Path,
+    expected_team_id: Option<&str>,
+) -> Result<(), String> {
+    let verify_out = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app_bundle)
+        .output()
+        .map_err(|e| format!("Failed running /usr/bin/codesign --verify: {e}"))?;
+
+    if !verify_out.status.success() {
+        let stderr = String::from_utf8_lossy(&verify_out.stderr);
+        return Err(format!(
+            "macOS code signature verification failed: {}",
+            stderr.trim()
+        ));
+    }
+
+    let info_out = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(app_bundle)
+        .output()
+        .map_err(|e| format!("Failed inspecting macOS code signature: {e}"))?;
+
+    if !info_out.status.success() {
+        return Err("Failed inspecting macOS app code signature metadata.".into());
+    }
+
+    let stderr = String::from_utf8_lossy(&info_out.stderr);
+    verify_macos_codesign_output(&stderr, expected_team_id)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_macos_codesign_output(
+    codesign_stderr: &str,
+    expected_team_id: Option<&str>,
+) -> Result<(), String> {
+    let mut team_id: Option<&str> = None;
+    let mut has_developer_id_authority = false;
+
+    for line in codesign_stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Signature=adhoc" {
+            return Err("Refusing ad-hoc signed macOS update bundle.".into());
+        }
+        if let Some(val) = trimmed.strip_prefix("TeamIdentifier=") {
+            team_id = Some(val.trim());
+        } else if let Some(val) = trimmed.strip_prefix("Authority=") {
+            if val.trim().starts_with("Developer ID Application:") {
+                has_developer_id_authority = true;
+            }
+        }
+    }
+
+    if !has_developer_id_authority {
+        return Err("macOS update bundle is not signed with a Developer ID Application certificate.".into());
+    }
+
+    let Some(actual_team) = team_id else {
+        return Err("macOS update bundle signature is missing TeamIdentifier.".into());
+    };
+    if actual_team.is_empty() || actual_team == "not set" {
+        return Err("macOS update bundle has an unset TeamIdentifier.".into());
+    }
+
+    if let Some(expected) = expected_team_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if actual_team != expected {
+            return Err(format!(
+                "macOS update TeamIdentifier mismatch (expected '{expected}', got '{actual_team}')."
+            ));
+        }
+    } else if actual_team.len() != 10 || !actual_team.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "macOS update bundle has malformed TeamIdentifier '{actual_team}'."
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
     let mut cur = exe.parent()?;
     for _ in 0..4 {
@@ -692,7 +1401,7 @@ fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
+fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable path: {e}"))?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     let install_dir = exe
@@ -706,6 +1415,13 @@ fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
             "Cannot write to {} (re-run install.sh or install to ~/.local/lib/komma): {e}",
             install_dir.display()
         ));
+    }
+
+    // Re-verify the manifest-bound SHA-256 immediately before extraction to prevent local
+    // tampering of the staged archive between download and apply.
+    if let Err(e) = verify_staged_file_sha256(archive_path, expected_sha256) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(e);
     }
 
     let extract_status = Command::new("tar")
@@ -785,7 +1501,7 @@ fn apply_platform_update(archive_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn apply_platform_update(_path: &Path) -> Result<(), String> {
+fn apply_platform_update(_path: &Path, _expected_sha256: &str) -> Result<(), String> {
     Err("Automatic in-place updates are only supported on Windows, macOS, and Linux.".into())
 }
 
@@ -1200,5 +1916,348 @@ mod tests {
             extract_version_from_filename("Komma-macos-aarch64-v1.3.0.tar.gz"),
             SemVer::parse("1.3.0")
         );
+    }
+
+    fn generate_test_ed25519_keypair() -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
+        use ring::signature::KeyPair as _;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse kp");
+        let pub_bytes: [u8; 32] = kp
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("32-byte pubkey");
+        (kp, pub_bytes)
+    }
+
+    #[test]
+    fn ed25519_valid_signature_and_key_rotation() {
+        let (kp1, pub1) = generate_test_ed25519_keypair();
+        let (kp2, pub2) = generate_test_ed25519_keypair();
+        let manifest_bytes = br#"{"version":"0.3.0","platforms":{}}"#;
+
+        let sig1 = base64::engine::general_purpose::STANDARD.encode(kp1.sign(manifest_bytes).as_ref());
+        let sig2 = base64::engine::general_purpose::STANDARD.encode(kp2.sign(manifest_bytes).as_ref());
+
+        // Single pinned key
+        assert!(verify_manifest_signature(manifest_bytes, &format!("{sig1}\n"), &[pub1]).is_ok());
+
+        // Key rotation: both old and new keys are trusted simultaneously
+        let rotated_keys = [pub1, pub2];
+        assert!(verify_manifest_signature(manifest_bytes, &sig1, &rotated_keys).is_ok());
+        assert!(verify_manifest_signature(manifest_bytes, &sig2, &rotated_keys).is_ok());
+    }
+
+    #[test]
+    fn ed25519_rejects_missing_malformed_tampered_and_wrong_key() {
+        let (kp_good, pub_good) = generate_test_ed25519_keypair();
+        let (kp_other, _pub_other) = generate_test_ed25519_keypair();
+        let manifest_bytes = br#"{"version":"0.3.0","platforms":{}}"#;
+
+        let valid_sig =
+            base64::engine::general_purpose::STANDARD.encode(kp_good.sign(manifest_bytes).as_ref());
+        let wrong_key_sig =
+            base64::engine::general_purpose::STANDARD.encode(kp_other.sign(manifest_bytes).as_ref());
+
+        // Missing / empty signature
+        assert!(verify_manifest_signature(manifest_bytes, "", &[pub_good]).is_err());
+        assert!(verify_manifest_signature(manifest_bytes, "   \n\t ", &[pub_good]).is_err());
+
+        // Malformed base64 / wrong length
+        assert!(verify_manifest_signature(manifest_bytes, "!!!not-base64!!!", &[pub_good]).is_err());
+        assert!(verify_manifest_signature(manifest_bytes, "AAAA", &[pub_good]).is_err());
+
+        // Wrong signing key
+        assert!(verify_manifest_signature(manifest_bytes, &wrong_key_sig, &[pub_good]).is_err());
+
+        // Tampered manifest bytes (even a single trailing space invalidates raw-byte signature)
+        let tampered = br#"{"version":"0.3.0","platforms":{}} "#;
+        assert!(verify_manifest_signature(tampered, &valid_sig, &[pub_good]).is_err());
+
+        // Empty trusted key list fails closed
+        assert!(verify_manifest_signature(manifest_bytes, &valid_sig, &[]).is_err());
+    }
+
+    #[test]
+    fn manifest_signature_url_handles_query_and_fragment() {
+        assert_eq!(
+            manifest_signature_url("https://releases.komma.so/latest.json"),
+            "https://releases.komma.so/latest.json.sig"
+        );
+        assert_eq!(
+            manifest_signature_url("https://releases.komma.so/latest.json?t=123"),
+            "https://releases.komma.so/latest.json.sig?t=123"
+        );
+        assert_eq!(
+            manifest_signature_url("https://releases.komma.so/latest.json#top"),
+            "https://releases.komma.so/latest.json.sig#top"
+        );
+    }
+
+    #[test]
+    fn release_url_policy_requires_https() {
+        assert!(validate_update_url_with_policy("https://releases.komma.so/latest.json", "manifest", true).is_ok());
+        assert!(validate_update_url_with_policy("http://releases.komma.so/latest.json", "manifest", true).is_err());
+        assert!(validate_update_url_with_policy("http://127.0.0.1:8080/latest.json", "manifest", true).is_err());
+        assert!(validate_update_url_with_policy("file:///tmp/latest.json", "manifest", true).is_err());
+        assert!(validate_update_url_with_policy("https://", "manifest", true).is_err());
+
+        // Debug policy allows loopback HTTP for local testing, still rejects remote HTTP
+        assert!(validate_update_url_with_policy("http://127.0.0.1:8080/latest.json", "manifest", false).is_ok());
+        assert!(validate_update_url_with_policy("http://localhost:8080/latest.json", "manifest", false).is_ok());
+        assert!(validate_update_url_with_policy("http://evil.example.com/latest.json", "manifest", false).is_err());
+    }
+
+    #[test]
+    fn macos_codesign_output_verification() {
+        let valid_stderr = "\
+Executable=/Applications/Komma.app/Contents/MacOS/komma
+Identifier=so.komma.app
+Format=app bundle with Mach-O thin (arm64)
+Authority=Developer ID Application: Komma Inc (ABC123DEF4)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=ABC123DEF4
+";
+        assert!(verify_macos_codesign_output(valid_stderr, Some("ABC123DEF4")).is_ok());
+        assert!(verify_macos_codesign_output(valid_stderr, None).is_ok());
+        assert!(verify_macos_codesign_output(valid_stderr, Some("WRONGTEAM1")).is_err());
+
+        let adhoc_stderr = "\
+Executable=/Applications/Komma.app/Contents/MacOS/komma
+Signature=adhoc
+TeamIdentifier=not set
+";
+        assert!(verify_macos_codesign_output(adhoc_stderr, None).is_err());
+
+        let missing_authority = "\
+Executable=/Applications/Komma.app/Contents/MacOS/komma
+TeamIdentifier=ABC123DEF4
+";
+        assert!(verify_macos_codesign_output(missing_authority, Some("ABC123DEF4")).is_err());
+    }
+
+    #[test]
+    fn staged_sha256_reverification_detects_tampering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "komma-sha-reverify-{}-{}.bin",
+            std::process::id(),
+            unix_now()
+        ));
+        fs::write(&tmp, b"trusted-archive-bytes").expect("write tmp");
+        let expected = file_sha256_hex(&tmp).expect("hash tmp");
+
+        assert!(verify_staged_file_sha256(&tmp, &expected).is_ok());
+
+        // Tamper with staged file on disk between download and apply
+        fs::write(&tmp, b"tampered-archive-bytes").expect("tamper tmp");
+        assert!(verify_staged_file_sha256(&tmp, &expected).is_err());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    fn spawn_mock_http_server(
+        routes: HashMap<String, (u16, Vec<u8>)>,
+        max_requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = routes
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| (404, b"Not Found".to_vec()));
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    static TEST_GLOBAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[test]
+    fn e2e_unsigned_manifest_rejected_by_check_now_and_apply() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Reset global updater state
+        {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.status = UpdateStatus::Idle;
+            rt.staged_sha256 = None;
+        }
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        let fake_archive = b"unsigned-archive-payload".to_vec();
+        let archive_sha = hex_encode(&Sha256::digest(&fake_archive));
+        let platform = current_platform_key();
+
+        let mut routes: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+        routes.insert("/Komma-update.tar.gz".to_string(), (200, fake_archive.clone()));
+        // Bind first to get port, then serve manifest referencing it
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let manifest_json = format!(
+            r#"{{
+  "version": "99.0.0",
+  "pub_date": "2026-12-31T00:00:00Z",
+  "notes": "Unsigned test update",
+  "platforms": {{
+    "{platform}": {{
+      "url": "http://{addr}/Komma-update.tar.gz",
+      "sha256": "{archive_sha}",
+      "size": {}
+    }}
+  }}
+}}"#,
+            fake_archive.len()
+        );
+        drop(listener);
+
+        routes.insert("/latest.json".to_string(), (200, manifest_json.into_bytes()));
+        // Deliberately omit /latest.json.sig so it returns 404
+        let (base_url, server_handle) = spawn_mock_http_server(routes, 2);
+
+        let prev_url = std::env::var("KOMMA_UPDATE_URL").ok();
+        let prev_allow = std::env::var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG").ok();
+        unsafe {
+            std::env::set_var("KOMMA_UPDATE_URL", format!("{base_url}/latest.json"));
+            std::env::remove_var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG");
+        }
+
+        check_now();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = snapshot();
+            if !matches!(
+                snap.status,
+                UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+            ) {
+                match snap.status {
+                    UpdateStatus::Error(_) => {
+                        // Expected: unsigned manifest rejected
+                        assert!(apply_update_and_relaunch().is_err());
+                        break;
+                    }
+                    UpdateStatus::ReadyToRestart { .. } => {
+                        panic!("Unsigned manifest must NOT reach ReadyToRestart");
+                    }
+                    other => panic!("unexpected status: {other:?}"),
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for check_now()"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        unsafe {
+            match prev_url {
+                Some(v) => std::env::set_var("KOMMA_UPDATE_URL", v),
+                None => std::env::remove_var("KOMMA_UPDATE_URL"),
+            }
+            match prev_allow {
+                Some(v) => std::env::set_var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG", v),
+                None => std::env::remove_var("KOMMA_ALLOW_UNSIGNED_UPDATES_DEBUG"),
+            }
+        }
+        let _ = server_handle.join();
+    }
+
+    #[test]
+    fn e2e_signed_manifest_accepted_and_tampered_rejected() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let (kp, pub_bytes) = generate_test_ed25519_keypair();
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(vec![pub_bytes]);
+
+        let manifest_bytes = br#"{
+  "version": "99.0.1",
+  "pub_date": "2026-12-31T00:00:00Z",
+  "notes": "Signed release",
+  "platforms": {
+    "linux-x86_64": {
+      "url": "https://releases.komma.so/v99.0.1/Komma-linux-x64.tar.gz",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "size": 1234
+    }
+  }
+}
+"#;
+        let sig_b64 = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(kp.sign(manifest_bytes).as_ref())
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert("/latest.json".to_string(), (200, manifest_bytes.to_vec()));
+        routes.insert("/latest.json.sig".to_string(), (200, sig_b64.clone().into_bytes()));
+
+        let mut tampered_bytes = manifest_bytes.to_vec();
+        tampered_bytes.push(b' ');
+        routes.insert("/tampered.json".to_string(), (200, tampered_bytes));
+        routes.insert("/tampered.json.sig".to_string(), (200, sig_b64.into_bytes()));
+
+        let (base_url, server_handle) = spawn_mock_http_server(routes, 4);
+
+        let parsed = fetch_manifest(&format!("{base_url}/latest.json"))
+            .expect("validly signed manifest should be accepted");
+        assert_eq!(parsed.version, "99.0.1");
+
+        let tampered_res = fetch_manifest(&format!("{base_url}/tampered.json"));
+        assert!(
+            tampered_res.is_err(),
+            "tampered manifest must be rejected even if JSON is valid"
+        );
+
+        *TEST_TRUSTED_KEYS_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = server_handle.join();
     }
 }

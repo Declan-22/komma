@@ -202,6 +202,8 @@ jobs:
 
       - name: Build komma + komma-llm (${{ matrix.target }})
         shell: bash
+        env:
+          KOMMA_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           CLANG_RT_DIR="$(clang --print-resource-dir)/lib/darwin"
           RUSTFLAGS="-L native=${CLANG_RT_DIR} -l static=clang_rt.osx" \
@@ -309,9 +311,10 @@ jobs:
       - name: List collected artifacts
         run: ls -lh dist/
 
-      - name: Generate latest.json & checksums.txt
+      - name: Generate latest.json, latest.json.sig & checksums.txt
         env:
           RELEASE_NOTES: ${{ needs.prepare.outputs.notes }}
+          KOMMA_UPDATE_SIGNING_KEY: ${{ secrets.KOMMA_UPDATE_SIGNING_KEY }}
         run: |
           node scripts/generate-latest-json.mjs \
             --version "${{ needs.prepare.outputs.version }}" \
@@ -319,6 +322,7 @@ jobs:
             --dist-dir dist \
             --notes "$RELEASE_NOTES"
           cat dist/latest.json
+          test -s dist/latest.json.sig
 
       - name: Upload release files & latest.json to Cloudflare R2
         env:
@@ -366,7 +370,11 @@ jobs:
             --content-type "text/x-shellscript; charset=utf-8" \
             --cache-control "public, max-age=300"
 
-          # 3. Auto-updater manifest (short cache TTL so updates roll out within 60s)
+          # 3. Auto-updater manifest & detached Ed25519 signature (short cache TTL so updates roll out within 60s)
+          aws s3 cp "dist/latest.json.sig" "s3://${R2_BUCKET}/latest.json.sig" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=60"
           aws s3 cp "dist/latest.json" "s3://${R2_BUCKET}/latest.json" \
             --endpoint-url "${R2_ENDPOINT}" \
             --content-type "application/json" \
@@ -386,4 +394,5 @@ jobs:
             dist/Komma-linux-x64.tar.gz
             dist/Komma-linux-arm64.tar.gz
             dist/latest.json
+            dist/latest.json.sig
             dist/checksums.txt
