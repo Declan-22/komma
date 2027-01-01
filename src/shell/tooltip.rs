@@ -14,7 +14,7 @@ const ANCHOR_GAP: f32 = 6.0;
 
 pub fn render_anchored_tooltip(
     label: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<&str>,
     progress: f32,
     t: &Theme,
 ) -> AnyElement {
@@ -58,7 +58,7 @@ pub fn render_anchored_tooltip(
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(rem(12.))
                     .text_color(rgba(t.text_muted))
-                    .child(key),
+                    .child(key.to_string()),
             )
         })
         .into_any_element();

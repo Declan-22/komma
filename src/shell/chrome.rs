@@ -520,9 +520,10 @@ fn render_sidebar_button(
                 ))),
         )
         .when(show_tooltip && tooltip_progress > 0.005, |el| {
+            let shortcut = super::menu::format_primary_shortcut(false, "\\");
             el.child(render_anchored_tooltip(
                 "Toggle Sidebar",
-                Some("Ctrl+\\"),
+                Some(shortcut.as_str()),
                 tooltip_progress,
                 &t,
             ))
@@ -586,9 +587,10 @@ fn render_settings_button(
                 ))),
         )
         .when(show_tooltip && tooltip_progress > 0.005, |el| {
+            let shortcut = super::menu::format_primary_shortcut(false, ",");
             el.child(render_anchored_tooltip(
                 "Settings",
-                None,
+                Some(shortcut.as_str()),
                 tooltip_progress,
                 &t,
             ))
@@ -1386,9 +1388,13 @@ impl gpui::RenderOnce for TabBar {
                                                                         && tooltip_display.as_deref() == Some("tab-close")
                                                                         && tooltip_progress > 0.005,
                                                                     |w| {
+                                                                        let shortcut =
+                                                                            super::menu::format_primary_shortcut(
+                                                                                false, "W",
+                                                                            );
                                                                         w.child(render_anchored_tooltip(
                                                                             "Close Tab",
-                                                                            Some("Ctrl+W"),
+                                                                            Some(shortcut.as_str()),
                                                                             tooltip_progress,
                                                                             &t,
                                                                         ))

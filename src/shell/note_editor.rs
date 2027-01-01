@@ -1175,6 +1175,89 @@ impl NoteDoc {
         self.prepare_move(extend);
         self.cursor_col = self.blocks[self.cursor_block].text.chars().count();
     }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        self.prepare_move(extend);
+        if self.cursor_col > 0 {
+            let mut next =
+                super::text_field::word_left_in_str(&self.blocks[self.cursor_block].text, self.cursor_col);
+            if !extend {
+                if let Some((es, ee)) = self.blocks[self.cursor_block].event_span {
+                    if next > es && next < ee {
+                        next = es;
+                    }
+                }
+            }
+            self.cursor_col = next;
+        } else if self.cursor_block > 0 {
+            self.cursor_block -= 1;
+            self.cursor_col = self.blocks[self.cursor_block].text.chars().count();
+        }
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        self.prepare_move(extend);
+        let len = self.blocks[self.cursor_block].text.chars().count();
+        if self.cursor_col < len {
+            let mut next =
+                super::text_field::word_right_in_str(&self.blocks[self.cursor_block].text, self.cursor_col);
+            if !extend {
+                if let Some((es, ee)) = self.blocks[self.cursor_block].event_span {
+                    if next > es && next < ee {
+                        next = ee;
+                    }
+                }
+            }
+            self.cursor_col = next;
+        } else if self.cursor_block + 1 < self.blocks.len() {
+            self.cursor_block += 1;
+            self.cursor_col = 0;
+        }
+    }
+
+    pub fn delete_word_left(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor_col > 0 {
+            let b = &mut self.blocks[self.cursor_block];
+            let target = super::text_field::word_left_in_str(&b.text, self.cursor_col);
+            let start = Self::byte_index_at(&b.text, target);
+            let end = Self::byte_index_at(&b.text, self.cursor_col);
+            b.text.drain(start..end);
+            b.adjust_event_span_delete(target, self.cursor_col);
+            self.cursor_col = target;
+            return true;
+        }
+        self.backspace()
+    }
+
+    pub fn delete_to_line_start(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor_col == 0 {
+            return false;
+        }
+        let b = &mut self.blocks[self.cursor_block];
+        let end = Self::byte_index_at(&b.text, self.cursor_col);
+        b.text.drain(0..end);
+        b.adjust_event_span_delete(0, self.cursor_col);
+        self.cursor_col = 0;
+        true
+    }
 }
 
 pub(crate) const BLOCK_EDITOR_ROW_GAP_REM: f32 = 3.0;
@@ -4831,6 +4914,37 @@ mod tests {
         assert_eq!(top1, 50.0 + BLOCK_EDITOR_ROW_GAP_REM);
         assert!((h1 - 22.0).abs() < 0.01);
         assert_eq!(estimate_block_editor_offset_rem(&doc.blocks, &cached, 610.0, 99), None);
+    }
+
+    #[test]
+    fn note_doc_word_and_line_navigation_and_deletion() {
+        let mut doc = doc_from_lines(&["alpha beta gamma", "second line"]);
+        doc.cursor_block = 0;
+        doc.cursor_col = 16;
+
+        doc.move_word_left(false);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 11));
+
+        doc.move_home(false);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 0));
+
+        doc.move_word_right(false);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 6));
+
+        doc.move_end(true);
+        assert_eq!(doc.selected_text().as_deref(), Some("beta gamma"));
+
+        // Clear selection and test delete_word_left + delete_to_line_start
+        doc.move_end(false);
+        assert!(doc.delete_word_left());
+        assert_eq!(doc.blocks[0].text, "alpha beta ");
+        assert_eq!(doc.cursor_col, 11);
+
+        assert!(doc.delete_to_line_start());
+        assert_eq!(doc.blocks[0].text, "");
+        assert_eq!(doc.cursor_col, 0);
+        // Deleting to line start at column 0 is a no-op
+        assert!(!doc.delete_to_line_start());
     }
 }
 
