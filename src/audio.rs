@@ -1,6 +1,8 @@
-//! Dual-channel local audio capture via `cpal`:
-//! - Default input device (Microphone) -> `SpeakerChannel::Mic` ("Me")
-//! - Default output device in WASAPI loopback mode -> `SpeakerChannel::Desktop` ("Others")
+//! Dual-channel local audio capture:
+//! - Default input device (Microphone) -> `SpeakerChannel::Mic` ("Me") via `cpal`
+//! - System/desktop audio -> `SpeakerChannel::Desktop` ("Others"):
+//!   - Windows/Linux: default output device in WASAPI/CPAL loopback mode
+//!   - macOS 14.2+: native CoreAudio Process Tap (`src/audio_macos.rs`)
 //!
 //! Both streams are downmixed to mono, resampled to 16 kHz `f32` PCM, gated by a
 //! lightweight energy + hangover VAD with pre-roll, and emitted as `AudioUtterance`
@@ -21,7 +23,7 @@ use crate::persist::SpeakerChannel;
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const AUDIO_CHANNEL_CAPACITY: usize = 32;
 
-trait SampleToF32: Copy {
+pub(crate) trait SampleToF32: Copy {
     fn to_f32(self) -> f32;
 }
 
@@ -122,7 +124,7 @@ impl AudioLevels {
 }
 
 /// Stateful mono linear resampler to 16 kHz + energy/hangover VAD segmenter.
-struct ChannelProcessor {
+pub(crate) struct ChannelProcessor {
     channel: SpeakerChannel,
     src_rate: f64,
     channels: usize,
@@ -161,7 +163,7 @@ const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 16; // 16 s max single bubble leng
 const DIARIZE_MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6 s max bubble when diarizing (snappy speaker turns)
 
 impl ChannelProcessor {
-    fn new(
+    pub(crate) fn new(
         channel: SpeakerChannel,
         src_rate: u32,
         channels: usize,
@@ -202,7 +204,7 @@ impl ChannelProcessor {
         }
     }
 
-    fn push_interleaved<T: SampleToF32>(&mut self, data: &[T]) {
+    pub(crate) fn push_interleaved<T: SampleToF32>(&mut self, data: &[T]) {
         if data.is_empty() {
             return;
         }
@@ -222,6 +224,41 @@ impl ChannelProcessor {
                 sum += s.to_f32();
             }
             self.mono_buf.push(sum * inv_ch);
+        }
+
+        self.process_mono_buf();
+    }
+
+    /// Downmix non-interleaved (planar) `f32` channel buffers (e.g. CoreAudio Process Tap)
+    /// into the reusable mono scratch buffer with zero steady-state allocations.
+    #[allow(dead_code)]
+    pub(crate) fn push_planar_f32(&mut self, planes: &[&[f32]]) {
+        if planes.is_empty() {
+            return;
+        }
+        let frames = planes.iter().map(|p| p.len()).min().unwrap_or(0);
+        if frames == 0 {
+            return;
+        }
+
+        self.mono_buf.clear();
+        self.mono_buf.reserve(frames);
+        let inv_ch = 1.0 / planes.len() as f32;
+        for i in 0..frames {
+            let mut sum = 0.0f32;
+            for plane in planes {
+                sum += plane[i];
+            }
+            self.mono_buf.push(sum * inv_ch);
+        }
+
+        self.process_mono_buf();
+    }
+
+    fn process_mono_buf(&mut self) {
+        let frames = self.mono_buf.len();
+        if frames == 0 {
+            return;
         }
 
         // 2. Resample to 16 kHz mono into reusable output scratch buffer
@@ -363,7 +400,7 @@ impl ChannelProcessor {
         self.levels.set_speaking(self.channel, false);
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.in_speech {
             self.emit_active();
         }
@@ -382,12 +419,29 @@ impl Drop for CallbackGuard {
     }
 }
 
+#[allow(dead_code)]
+enum DesktopCaptureStream {
+    #[cfg(not(target_os = "macos"))]
+    Cpal(Stream),
+    #[cfg(target_os = "macos")]
+    MacProcessTap(crate::audio_macos::MacProcessTapStream),
+}
+
 /// Active dual-channel audio capture streams. Dropping stops capture and flushes
 /// any in-progress speech utterances.
 pub struct AudioCaptureHandle {
     mic_stream: Option<Stream>,
-    desktop_stream: Option<Stream>,
+    desktop_stream: Option<DesktopCaptureStream>,
     levels: Arc<AudioLevels>,
+    desktop_warning: Option<String>,
+}
+
+impl AudioCaptureHandle {
+    /// Returns a non-fatal warning when system/desktop audio capture could not start
+    /// and recording fell back to microphone only.
+    pub fn desktop_warning(&self) -> Option<&str> {
+        self.desktop_warning.as_deref()
+    }
 }
 
 /// Enumerate available input (microphone) and output (desktop loopback) device names.
@@ -449,7 +503,8 @@ impl AudioCaptureHandle {
         let session_start = Instant::now();
 
         let mut mic_stream = None;
-        let mut desktop_stream = None;
+        let mut desktop_stream: Option<DesktopCaptureStream> = None;
+        let mut desktop_warning: Option<String> = None;
         let mut errors = Vec::new();
 
         // 1. Microphone stream -> SpeakerChannel::Mic ("Me")
@@ -495,64 +550,111 @@ impl AudioCaptureHandle {
             None => errors.push("No default microphone found".to_string()),
         }
 
-        // 2. System loopback stream -> SpeakerChannel::Desktop ("Others")
-        // On Windows, building an input stream on the output device enables
-        // WASAPI AUDCLNT_STREAMFLAGS_LOOPBACK automatically in CPAL.
-        let output_dev = preferred_output
-            .and_then(|wanted| {
-                host.output_devices().ok().and_then(|mut devs| {
-                    devs.find(|d| d.description().map(|desc| desc.name() == wanted).unwrap_or(false))
-                })
-            })
-            .or_else(|| host.default_output_device());
+        // 2. System audio stream -> SpeakerChannel::Desktop ("Others")
+        let (desktop_hangover, desktop_max_utt) = if desktop_diarize {
+            (DIARIZE_DESKTOP_HANGOVER_SAMPLES, DIARIZE_MAX_UTTERANCE_SAMPLES)
+        } else {
+            (HANGOVER_SAMPLES, MAX_UTTERANCE_SAMPLES)
+        };
 
-        match output_dev {
-            Some(dev) => match dev.default_output_config() {
-                Ok(cfg) => {
-                    let fmt = cfg.sample_format();
-                    let rate = cfg.sample_rate();
-                    let ch = cfg.channels() as usize;
-                    let stream_cfg: StreamConfig = cfg.into();
-                    let (desktop_hangover, desktop_max_utt) = if desktop_diarize {
-                        (DIARIZE_DESKTOP_HANGOVER_SAMPLES, DIARIZE_MAX_UTTERANCE_SAMPLES)
-                    } else {
-                        (HANGOVER_SAMPLES, MAX_UTTERANCE_SAMPLES)
-                    };
-                    let proc = ChannelProcessor::new(
-                        SpeakerChannel::Desktop,
-                        rate,
-                        ch,
-                        session_start,
-                        desktop_hangover,
-                        desktop_max_utt,
-                        tx,
-                        levels.clone(),
-                        partial_in_flight,
-                    );
-                    match build_stream(&dev, stream_cfg, fmt, proc) {
-                        Ok(s) => {
-                            if let Err(e) = s.play() {
-                                errors.push(format!("Desktop loopback play failed: {e}"));
-                            } else {
-                                desktop_stream = Some(s);
-                            }
-                        }
-                        Err(e) => errors.push(format!("Desktop loopback stream failed: {e}")),
-                    }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = preferred_output;
+            match crate::audio_macos::MacProcessTapStream::start(
+                session_start,
+                desktop_hangover,
+                desktop_max_utt,
+                tx,
+                levels.clone(),
+                partial_in_flight,
+            ) {
+                Ok(tap) => {
+                    desktop_stream = Some(DesktopCaptureStream::MacProcessTap(tap));
                 }
-                Err(e) => errors.push(format!("Desktop output config failed: {e}")),
-            },
-            None => errors.push("No default output device found".to_string()),
+                Err(failure) => {
+                    let warning = crate::audio_macos::format_desktop_capture_warning(&failure);
+                    eprintln!("[komma::audio] macOS system audio capture unavailable: {warning}");
+                    errors.push(warning.clone());
+                    desktop_warning = Some(warning);
+                }
+            }
+        }
+
+        // On Windows/Linux, building an input stream on the output device enables
+        // WASAPI AUDCLNT_STREAMFLAGS_LOOPBACK automatically in CPAL.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let output_dev = preferred_output
+                .and_then(|wanted| {
+                    host.output_devices().ok().and_then(|mut devs| {
+                        devs.find(|d| {
+                            d.description()
+                                .map(|desc| desc.name() == wanted)
+                                .unwrap_or(false)
+                        })
+                    })
+                })
+                .or_else(|| host.default_output_device());
+
+            let desktop_err: Option<String> = match output_dev {
+                Some(dev) => match dev.default_output_config() {
+                    Ok(cfg) => {
+                        let fmt = cfg.sample_format();
+                        let rate = cfg.sample_rate();
+                        let ch = cfg.channels() as usize;
+                        let stream_cfg: StreamConfig = cfg.into();
+                        let proc = ChannelProcessor::new(
+                            SpeakerChannel::Desktop,
+                            rate,
+                            ch,
+                            session_start,
+                            desktop_hangover,
+                            desktop_max_utt,
+                            tx,
+                            levels.clone(),
+                            partial_in_flight,
+                        );
+                        match build_stream(&dev, stream_cfg, fmt, proc) {
+                            Ok(s) => {
+                                if let Err(e) = s.play() {
+                                    Some(format!("Desktop loopback play failed: {e}"))
+                                } else {
+                                    desktop_stream = Some(DesktopCaptureStream::Cpal(s));
+                                    None
+                                }
+                            }
+                            Err(e) => Some(format!("Desktop loopback stream failed: {e}")),
+                        }
+                    }
+                    Err(e) => Some(format!("Desktop output config failed: {e}")),
+                },
+                None => Some("No default output device found".to_string()),
+            };
+
+            if let Some(err) = desktop_err {
+                eprintln!("[komma::audio] desktop loopback unavailable: {err}");
+                errors.push(err.clone());
+                desktop_warning = Some(format!(
+                    "Remote participant audio unavailable ({err}). Recording microphone only."
+                ));
+            }
         }
 
         if mic_stream.is_none() && desktop_stream.is_none() {
             return Err(format!("Could not start audio capture: {}", errors.join("; ")));
         }
 
+        let desktop_warning = if desktop_stream.is_none() {
+            desktop_warning
+        } else {
+            None
+        };
+
         Ok(Self {
             mic_stream,
             desktop_stream,
             levels,
+            desktop_warning,
         })
     }
 }
@@ -910,6 +1012,61 @@ mod tests {
             f32_elapsed,
             f32_elapsed.as_nanos() as f64 / iters as f64,
             iters as f64 / f32_elapsed.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn test_push_planar_f32_routes_desktop_audio_and_updates_levels() {
+        let (tx, rx) = mpsc::sync_channel::<AudioUtterance>(AUDIO_CHANNEL_CAPACITY);
+        let levels = Arc::new(AudioLevels::default());
+        let partial_in_flight = Arc::new(AtomicBool::new(false));
+        let mut proc = ChannelProcessor::new(
+            SpeakerChannel::Desktop,
+            48_000,
+            2,
+            Instant::now(),
+            HANGOVER_SAMPLES,
+            MAX_UTTERANCE_SAMPLES,
+            tx,
+            levels.clone(),
+            partial_in_flight,
+        );
+
+        let mono_ptr = proc.mono_buf.as_ptr();
+        let out_ptr = proc.out_16k_buf.as_ptr();
+
+        // Feed 500 ms of 48 kHz stereo planar audio (L=0.5, R=0.1 -> mono=0.3) in 10 ms chunks.
+        let left = vec![0.5_f32; 480];
+        let right = vec![0.1_f32; 480];
+        for _ in 0..50 {
+            proc.push_planar_f32(&[&left, &right]);
+        }
+
+        assert_eq!(proc.mono_buf.as_ptr(), mono_ptr, "mono_buf should not reallocate");
+        assert_eq!(proc.out_16k_buf.as_ptr(), out_ptr, "out_16k_buf should not reallocate");
+        let (mic_lvl, desktop_lvl) = levels.get();
+        assert_eq!(mic_lvl, 0.0);
+        assert!(desktop_lvl > 0.5, "expected desktop AudioLevels > 0.5, got {desktop_lvl}");
+        assert_eq!(levels.speaking(), Some(SpeakerChannel::Desktop));
+
+        proc.flush();
+        let utt = rx.try_recv().expect("expected flushed Desktop utterance");
+        assert_eq!(utt.channel, SpeakerChannel::Desktop);
+        assert!(utt.is_final);
+        assert_eq!(utt.samples.len(), 8_000);
+        for &s in &utt.samples {
+            assert!((s - 0.3).abs() < 1e-4, "expected ~0.3 mono sample, got {s}");
+        }
+    }
+
+    #[test]
+    fn macos_info_plist_declares_audio_capture_and_microphone_without_screen_recording() {
+        let plist = include_str!("../assets/macos/Info.plist");
+        assert!(plist.contains("<key>NSMicrophoneUsageDescription</key>"));
+        assert!(plist.contains("<key>NSAudioCaptureUsageDescription</key>"));
+        assert!(
+            !plist.contains("NSScreenCaptureUsageDescription"),
+            "must not request Screen Recording permission"
         );
     }
 }

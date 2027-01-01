@@ -714,6 +714,7 @@ pub struct RootView {
     recording_session: Option<RecordingSession>,
     recording_poll_task: Option<gpui::Task<()>>,
     recording_status: Option<String>,
+    recording_warning: Option<String>,
     recording_start_gen: u64,
     recording_start_pending: Option<i64>,
     recording_active_channel: Option<SpeakerChannel>,
@@ -1283,6 +1284,7 @@ impl RootView {
             recording_session: None,
             recording_poll_task: None,
             recording_status: None,
+            recording_warning: None,
             recording_start_gen: 0,
             recording_start_pending: None,
             recording_active_channel: None,
@@ -10614,6 +10616,7 @@ impl RootView {
                 root.sync_tray_recording_state();
                 root.recording_session = Some(session);
                 root.recording_status = Some("Loading Parakeet TDT 0.6B v3...".to_string());
+                root.recording_warning = None;
                 root.recording_active_channel = None;
                 root.recording_partial = None;
                 root.recording_anim_epoch = Instant::now();
@@ -10665,6 +10668,9 @@ impl RootView {
                             match ev {
                                 TranscriptEvent::Status(msg) => {
                                     root.recording_status = Some(msg);
+                                }
+                                TranscriptEvent::Warning(msg) => {
+                                    root.recording_warning = Some(msg);
                                 }
                                 TranscriptEvent::Ready => {
                                     root.recording_status = None;
@@ -10861,6 +10867,7 @@ impl RootView {
                             root.sync_tray_recording_state();
                             root.recording_active_channel = None;
                             root.recording_partial = None;
+                            root.recording_warning = None;
                             root.audio_level = 0.0;
                             root.audio_settings_open = false;
                             root.cancel_audio_settings_scroll();
@@ -15335,6 +15342,11 @@ impl RootView {
                                                 },
                                                 self.recording_anim_epoch.elapsed().as_secs_f32(),
                                                 self.recording_status.as_deref(),
+                                                if is_recording {
+                                                    self.recording_warning.as_deref()
+                                                } else {
+                                                    None
+                                                },
                                                 &self.transcript_search_query,
                                                 self.live_bubble_size,
                                                 &self.live_bubble_target,
