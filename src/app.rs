@@ -49,6 +49,13 @@ fn open_main_window(cx: &mut App, store: Store) -> gpui::WindowHandle<RootView> 
         .map(crate::shell::settings_modal::clamp_ui_scale)
         .unwrap_or(1.0);
 
+    #[cfg(target_os = "macos")]
+    let traffic_light_position = Some(crate::shell::chrome::macos_traffic_light_position(
+        saved_scale,
+    ));
+    #[cfg(not(target_os = "macos"))]
+    let traffic_light_position = None;
+
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -56,7 +63,7 @@ fn open_main_window(cx: &mut App, store: Store) -> gpui::WindowHandle<RootView> 
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Komma".into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position,
             }),
             ..Default::default()
         },

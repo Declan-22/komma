@@ -23,7 +23,7 @@ use super::ClickableControl;
 use super::calendar_ui::{
     EventModalState, TimelineDragMode, compute_home_events_height, render_home_coming_up,
 };
-use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
+use super::chrome::{TopBar, top_bar_control_cluster_width};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::event_popover::{
@@ -2482,8 +2482,8 @@ impl RootView {
 
     // ---------- Peeklet TabBar Methods (Scroll, Drag-Reorder, Pin, Right-Click Menu) ----------
 
-    pub fn left_occupancy(&self) -> f32 {
-        (SIDEBAR_WIDTH * self.sidebar_progress).max(TOP_BAR_CONTROL_CLUSTER_WIDTH)
+    pub fn left_occupancy(&self, is_fullscreen: bool) -> f32 {
+        (SIDEBAR_WIDTH * self.sidebar_progress).max(top_bar_control_cluster_width(is_fullscreen))
     }
 
     fn tab_width_of(&self, tab_id: i64) -> f32 {
@@ -17326,6 +17326,7 @@ impl Render for RootView {
                         animation: self.menu_animation,
                         focused_menu: self.overlays.visual_focus_index_of(OverlayKind::AppMenu),
                         focused_submenu_item,
+                        menu_left: super::dropdown::app_menu_left(window.is_fullscreen()),
                     })
                     .with_priority(1000),
                 )
