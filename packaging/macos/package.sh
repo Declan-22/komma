@@ -30,9 +30,11 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 KOMMA_BIN="${BIN_DIR}/komma"
 LLM_BIN="${BIN_DIR}/komma-llm"
 ENTITLEMENTS_PLIST="${REPO_ROOT}/assets/macos/entitlements.plist"
+ICONSET_DIR="${REPO_ROOT}/assets/icons/komma.iconset"
 if [[ ! -f "${KOMMA_BIN}" ]]; then echo "Missing ${KOMMA_BIN}" >&2; exit 1; fi
 if [[ ! -f "${LLM_BIN}" ]]; then echo "Missing ${LLM_BIN}" >&2; exit 1; fi
 if [[ ! -f "${ENTITLEMENTS_PLIST}" ]]; then echo "Missing ${ENTITLEMENTS_PLIST}" >&2; exit 1; fi
+if [[ ! -d "${ICONSET_DIR}" ]]; then echo "Missing ${ICONSET_DIR}" >&2; exit 1; fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -51,8 +53,9 @@ for dylib in "${BIN_DIR}"/*.dylib; do
 done
 shopt -u nullglob
 
-cp "${REPO_ROOT}/assets/icons/komma.icns" "${APP_DIR}/Contents/Resources/komma.icns"
+iconutil -c icns "${ICONSET_DIR}" -o "${APP_DIR}/Contents/Resources/komma.icns"
 cp "${REPO_ROOT}/assets/macos/Info.plist" "${APP_DIR}/Contents/Info.plist"
+printf 'APPL????' > "${APP_DIR}/Contents/PkgInfo"
 
 # Inject version into Info.plist
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Contents/Info.plist"
