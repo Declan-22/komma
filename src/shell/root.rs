@@ -1061,7 +1061,8 @@ impl RootView {
             .map(clamp_ui_scale)
             .unwrap_or(1.0);
         let hide_tab_bar = store.get("ui.hide_tab_bar").as_deref() == Some("1");
-        let close_to_tray = store.get("ui.close_to_tray").as_deref() != Some("0");
+        let close_to_tray =
+            crate::tray::default_close_to_tray(store.get("ui.close_to_tray").as_deref());
         let voice_typing_enabled = store.get("voice_typing.enabled").as_deref() == Some("1");
         let voice_typing_shortcuts = store
             .get("voice_typing.shortcuts")
@@ -4475,6 +4476,9 @@ impl RootView {
     }
 
     pub fn set_close_to_tray(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if !crate::tray::is_supported() {
+            return;
+        }
         if self.close_to_tray != keep {
             let from = if self.close_to_tray { 1.0 } else { 0.0 };
             let to = if keep { 1.0 } else { 0.0 };

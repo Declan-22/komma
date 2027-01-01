@@ -135,6 +135,35 @@ fn shared() -> &'static Arc<SharedTray> {
     })
 }
 
+/// Returns `true` only on platforms that have an implemented native system tray backend.
+pub const fn is_supported() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Resolves the initial `close_to_tray` setting given a persisted preference value and
+/// whether tray support is available on the platform.
+pub fn resolve_close_to_tray(persisted_value: Option<&str>, tray_supported: bool) -> bool {
+    tray_supported && persisted_value != Some("0")
+}
+
+/// Resolves the initial `close_to_tray` setting for the current platform.
+pub fn default_close_to_tray(persisted_value: Option<&str>) -> bool {
+    resolve_close_to_tray(persisted_value, is_supported())
+}
+
+/// Returns `true` only when both `close_to_tray` is enabled and tray support is available.
+pub const fn should_close_to_tray_for_platform(
+    close_to_tray_enabled: bool,
+    tray_supported: bool,
+) -> bool {
+    tray_supported && close_to_tray_enabled
+}
+
+/// Returns `true` only when `close_to_tray` is enabled and the current platform supports a tray.
+pub const fn should_close_to_tray(close_to_tray_enabled: bool) -> bool {
+    should_close_to_tray_for_platform(close_to_tray_enabled, is_supported())
+}
+
 /// Start the background Windows system tray thread (idempotent).
 pub fn init() {
     #[cfg(target_os = "windows")]
@@ -963,5 +992,27 @@ mod tests {
 
         let mut fut2 = queue.next_batch();
         assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn tray_capability_matches_implemented_backend() {
+        assert_eq!(is_supported(), cfg!(target_os = "windows"));
+    }
+
+    #[test]
+    fn close_to_tray_defaults_and_runtime_checks_respect_platform_support() {
+        // Platforms with tray support (Windows): enabled by default unless explicitly "0".
+        assert!(resolve_close_to_tray(None, true));
+        assert!(resolve_close_to_tray(Some("1"), true));
+        assert!(!resolve_close_to_tray(Some("0"), true));
+        assert!(should_close_to_tray_for_platform(true, true));
+        assert!(!should_close_to_tray_for_platform(false, true));
+
+        // Platforms without tray support (macOS/Linux): always disabled, even if "1" was persisted.
+        assert!(!resolve_close_to_tray(None, false));
+        assert!(!resolve_close_to_tray(Some("1"), false));
+        assert!(!resolve_close_to_tray(Some("0"), false));
+        assert!(!should_close_to_tray_for_platform(true, false));
+        assert!(!should_close_to_tray_for_platform(false, false));
     }
 }
