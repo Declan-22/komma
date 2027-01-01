@@ -23,6 +23,7 @@ pub fn run() {
         theme::init(cx, Some(saved_mode.unwrap_or(ThemeMode::Light)));
         register_action_handlers(cx);
         bind_keys(cx);
+        cx.set_menus(crate::shell::menu::native_menus());
 
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
 
@@ -116,6 +117,34 @@ fn register_action_handlers(cx: &mut App) {
         crate::tray::shutdown();
         cx.quit();
     });
+    cx.on_action(|_: &Hide, cx| {
+        let recording = cx
+            .try_global::<RootHandle>()
+            .and_then(|h| {
+                h.0.read_with(cx, |root, _| root.is_recording_voice_typing_shortcut())
+                    .ok()
+            })
+            .unwrap_or(false);
+        if !recording {
+            cx.hide();
+        }
+    });
+    cx.on_action(|_: &Minimize, cx| {
+        let recording = cx
+            .try_global::<RootHandle>()
+            .and_then(|h| {
+                h.0.read_with(cx, |root, _| root.is_recording_voice_typing_shortcut())
+                    .ok()
+            })
+            .unwrap_or(false);
+        if !recording {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| {
+                    window.minimize_window();
+                });
+            }
+        }
+    });
     cx.on_action(|_: &ToggleTheme, cx| {
         with_root(cx, |root, cx| {
             if !root.is_recording_voice_typing_shortcut() {
@@ -190,12 +219,16 @@ fn register_action_handlers(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-n", NewMeeting, Some("KommaNormal")),
-        KeyBinding::new("ctrl-w", CloseTab, Some("KommaNormal")),
-        KeyBinding::new("ctrl-\\", ToggleSidebar, Some("KommaNormal")),
-        KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("KommaNormal")),
-        KeyBinding::new("ctrl-j", ToggleTranscript, Some("KommaNormal")),
-        KeyBinding::new("ctrl-z", Undo, Some("KommaNormal")),
-        KeyBinding::new("ctrl-shift-z", Redo, Some("KommaNormal")),
+        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new("secondary-n", NewMeeting, Some("KommaNormal")),
+        KeyBinding::new("secondary-w", CloseTab, Some("KommaNormal")),
+        KeyBinding::new("secondary-\\", ToggleSidebar, Some("KommaNormal")),
+        KeyBinding::new("secondary-shift-t", ToggleTheme, Some("KommaNormal")),
+        KeyBinding::new("secondary-j", ToggleTranscript, Some("KommaNormal")),
+        KeyBinding::new("secondary-z", Undo, Some("KommaNormal")),
+        KeyBinding::new("secondary-shift-z", Redo, Some("KommaNormal")),
+        KeyBinding::new("secondary-,", ToggleSettings, Some("KommaNormal")),
+        KeyBinding::new("secondary-h", Hide, Some("KommaNormal")),
+        KeyBinding::new("secondary-m", Minimize, Some("KommaNormal")),
     ]);
 }

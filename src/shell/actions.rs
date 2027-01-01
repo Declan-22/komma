@@ -6,6 +6,8 @@ actions!(
     komma,
     [
         Quit,
+        Hide,
+        Minimize,
         ToggleTheme,
         ToggleSidebar,
         ToggleTranscript,

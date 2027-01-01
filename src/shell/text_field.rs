@@ -177,28 +177,11 @@ impl TextFieldState {
     }
 
     fn word_left(&self, from: usize) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut i = from.min(chars.len());
-        while i > 0 && !is_word_char(chars[i - 1]) {
-            i -= 1;
-        }
-        while i > 0 && is_word_char(chars[i - 1]) {
-            i -= 1;
-        }
-        i
+        word_left_in_str(&self.text, from)
     }
 
     fn word_right(&self, from: usize) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let n = chars.len();
-        let mut i = from.min(n);
-        while i < n && is_word_char(chars[i]) {
-            i += 1;
-        }
-        while i < n && !is_word_char(chars[i]) {
-            i += 1;
-        }
-        i
+        word_right_in_str(&self.text, from)
     }
 
     pub fn move_cursor(&mut self, next_pos: usize, extend: bool) {
@@ -323,9 +306,43 @@ impl TextFieldState {
         read_clipboard: impl FnOnce() -> Option<String>,
         write_clipboard: impl FnOnce(String),
     ) -> bool {
+        self.handle_key_for_platform(
+            key,
+            key_char,
+            mods,
+            max_len,
+            cfg!(target_os = "macos"),
+            read_clipboard,
+            write_clipboard,
+        )
+    }
+
+    /// Platform-parameterized key handler for `TextFieldState`.
+    ///
+    /// On macOS (`is_macos == true`):
+    /// - Command (`mods.platform`) drives clipboard/select-all and line-boundary navigation/deletion.
+    /// - Option (`mods.alt`) drives word navigation/deletion and permits printable character insertion.
+    /// On Windows/Linux (`is_macos == false`):
+    /// - Control (`mods.control`) drives clipboard/select-all and word navigation/deletion.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_key_for_platform(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        mods: &Modifiers,
+        max_len: usize,
+        is_macos: bool,
+        read_clipboard: impl FnOnce() -> Option<String>,
+        write_clipboard: impl FnOnce(String),
+    ) -> bool {
         self.clamp_indices();
-        let ctrl = mods.control || mods.platform;
-        if ctrl {
+        let primary = if is_macos {
+            mods.platform
+        } else {
+            mods.control
+        };
+
+        if primary && !mods.alt {
             match key {
                 "a" => {
                     self.select_all();
@@ -352,7 +369,11 @@ impl TextFieldState {
                 }
                 "backspace" => {
                     if !self.delete_selection() && self.cursor > 0 {
-                        let target = self.word_left(self.cursor);
+                        let target = if is_macos {
+                            0
+                        } else {
+                            self.word_left(self.cursor)
+                        };
                         let b0 = Self::byte_index_at(&self.text, target);
                         let b1 = Self::byte_index_at(&self.text, self.cursor);
                         self.text.replace_range(b0..b1, "");
@@ -360,6 +381,52 @@ impl TextFieldState {
                     }
                     return true;
                 }
+                "delete" => {
+                    if !self.delete_selection() {
+                        let n = self.char_len();
+                        if self.cursor < n {
+                            let target = if is_macos {
+                                n
+                            } else {
+                                self.word_right(self.cursor)
+                            };
+                            let b0 = Self::byte_index_at(&self.text, self.cursor);
+                            let b1 = Self::byte_index_at(&self.text, target);
+                            self.text.replace_range(b0..b1, "");
+                        }
+                    }
+                    return true;
+                }
+                "left" => {
+                    let next = if is_macos {
+                        0
+                    } else {
+                        self.word_left(self.cursor)
+                    };
+                    self.move_cursor(next, mods.shift);
+                    return true;
+                }
+                "right" => {
+                    let next = if is_macos {
+                        self.char_len()
+                    } else {
+                        self.word_right(self.cursor)
+                    };
+                    self.move_cursor(next, mods.shift);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        // Non-primary control/platform chords (without AltGr) should not insert raw characters.
+        if (mods.control || mods.platform) && !mods.alt {
+            return false;
+        }
+
+        // On macOS, Option (mods.alt) performs word-level navigation and deletion.
+        if is_macos && mods.alt && !mods.platform && !mods.control {
+            match key {
                 "left" => {
                     let next = self.word_left(self.cursor);
                     self.move_cursor(next, mods.shift);
@@ -370,8 +437,40 @@ impl TextFieldState {
                     self.move_cursor(next, mods.shift);
                     return true;
                 }
-                _ => return false,
+                "backspace" => {
+                    if !self.delete_selection() && self.cursor > 0 {
+                        let target = self.word_left(self.cursor);
+                        let b0 = Self::byte_index_at(&self.text, target);
+                        let b1 = Self::byte_index_at(&self.text, self.cursor);
+                        self.text.replace_range(b0..b1, "");
+                        self.cursor = target;
+                    }
+                    return true;
+                }
+                "delete" => {
+                    if !self.delete_selection() {
+                        let n = self.char_len();
+                        if self.cursor < n {
+                            let target = self.word_right(self.cursor);
+                            let b0 = Self::byte_index_at(&self.text, self.cursor);
+                            let b1 = Self::byte_index_at(&self.text, target);
+                            self.text.replace_range(b0..b1, "");
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
             }
+        }
+
+        if mods.alt {
+            if let Some(ch) = key_char {
+                if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                    self.insert_str(ch, max_len);
+                    return true;
+                }
+            }
+            return false;
         }
 
         match key {
@@ -419,18 +518,41 @@ impl TextFieldState {
                 true
             }
             _ => {
-                if !mods.alt {
-                    if let Some(ch) = key_char {
-                        if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
-                            self.insert_str(ch, max_len);
-                            return true;
-                        }
+                if let Some(ch) = key_char {
+                    if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                        self.insert_str(ch, max_len);
+                        return true;
                     }
                 }
                 false
             }
         }
     }
+}
+
+pub(crate) fn word_left_in_str(text: &str, from: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = from.min(chars.len());
+    while i > 0 && !is_word_char(chars[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && is_word_char(chars[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+pub(crate) fn word_right_in_str(text: &str, from: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = from.min(n);
+    while i < n && is_word_char(chars[i]) {
+        i += 1;
+    }
+    while i < n && !is_word_char(chars[i]) {
+        i += 1;
+    }
+    i
 }
 
 fn is_word_char(c: char) -> bool {
@@ -624,4 +746,189 @@ pub fn render_text_field_content_with_ghost(
             .h_full(),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd_mods(shift: bool) -> Modifiers {
+        Modifiers {
+            platform: true,
+            shift,
+            ..Modifiers::default()
+        }
+    }
+
+    fn alt_mods(shift: bool) -> Modifiers {
+        Modifiers {
+            alt: true,
+            shift,
+            ..Modifiers::default()
+        }
+    }
+
+    fn ctrl_mods(shift: bool) -> Modifiers {
+        Modifiers {
+            control: true,
+            shift,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn macos_cmd_navigates_line_and_option_navigates_word() {
+        let mut field = TextFieldState::new("hello world again");
+        assert_eq!(field.cursor, 17);
+
+        // Option+Left jumps by word on macOS
+        assert!(field.handle_key_for_platform(
+            "left",
+            None,
+            &alt_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.cursor, 12);
+
+        // Cmd+Left jumps to line start on macOS
+        assert!(field.handle_key_for_platform(
+            "left",
+            None,
+            &cmd_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.cursor, 0);
+
+        // Option+Right jumps by word on macOS
+        assert!(field.handle_key_for_platform(
+            "right",
+            None,
+            &alt_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.cursor, 6);
+
+        // Cmd+Shift+Right selects to line end on macOS
+        assert!(field.handle_key_for_platform(
+            "right",
+            None,
+            &cmd_mods(true),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.cursor, 17);
+        assert_eq!(field.selected_text().as_deref(), Some("world again"));
+    }
+
+    #[test]
+    fn macos_option_backspace_deletes_word_and_cmd_backspace_deletes_to_line_start() {
+        let mut field = TextFieldState::new("alpha beta gamma");
+        assert!(field.handle_key_for_platform(
+            "backspace",
+            None,
+            &alt_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.as_str(), "alpha beta ");
+
+        assert!(field.handle_key_for_platform(
+            "backspace",
+            None,
+            &cmd_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.as_str(), "");
+    }
+
+    #[test]
+    fn non_macos_ctrl_preserves_word_navigation_and_deletion() {
+        let mut field = TextFieldState::new("hello world");
+        assert!(field.handle_key_for_platform(
+            "left",
+            None,
+            &ctrl_mods(false),
+            128,
+            false,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.cursor, 6);
+
+        assert!(field.handle_key_for_platform(
+            "right",
+            None,
+            &ctrl_mods(false),
+            128,
+            false,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.cursor, 11);
+
+        assert!(field.handle_key_for_platform(
+            "backspace",
+            None,
+            &ctrl_mods(false),
+            128,
+            false,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.as_str(), "hello ");
+    }
+
+    #[test]
+    fn option_modified_printable_characters_are_inserted() {
+        let mut field = TextFieldState::new("caf");
+        assert!(field.handle_key_for_platform(
+            "e",
+            Some("é"),
+            &alt_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.as_str(), "café");
+
+        assert!(field.handle_key_for_platform(
+            "2",
+            Some("™"),
+            &alt_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.as_str(), "café™");
+
+        // Control characters with Alt must still be rejected
+        assert!(!field.handle_key_for_platform(
+            "f4",
+            None,
+            &alt_mods(false),
+            128,
+            true,
+            || None,
+            |_| {},
+        ));
+        assert_eq!(field.as_str(), "café™");
+    }
 }

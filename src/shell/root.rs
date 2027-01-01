@@ -442,7 +442,10 @@ fn apply_note_key(
         }
         "space" => {
             let prev = snapshot_before_edit(note_doc);
-            let changed = note_doc.insert_str(" ");
+            let text = key_char
+                .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+                .unwrap_or(" ");
+            let changed = note_doc.insert_str(text);
             (Some(prev), changed, true)
         }
         _ => {
@@ -13304,6 +13307,98 @@ impl RootView {
                         }
                         return;
                     }
+                    "left" => {
+                        let extend = mods.shift;
+                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
+                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
+                        if is_macos_cmd || is_non_macos_ctrl {
+                            if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                                let len = m.title.chars().count();
+                                self.title_cursor = self.title_cursor.min(len);
+                                if extend {
+                                    if self.title_anchor.is_none() {
+                                        self.title_anchor = Some(self.title_cursor);
+                                    }
+                                } else {
+                                    self.title_anchor = None;
+                                }
+                                self.title_cursor = if is_macos_cmd {
+                                    0
+                                } else {
+                                    super::text_field::word_left_in_str(&m.title, self.title_cursor)
+                                };
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    "right" => {
+                        let extend = mods.shift;
+                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
+                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
+                        if is_macos_cmd || is_non_macos_ctrl {
+                            if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                                let len = m.title.chars().count();
+                                self.title_cursor = self.title_cursor.min(len);
+                                if extend {
+                                    if self.title_anchor.is_none() {
+                                        self.title_anchor = Some(self.title_cursor);
+                                    }
+                                } else {
+                                    self.title_anchor = None;
+                                }
+                                self.title_cursor = if is_macos_cmd {
+                                    len
+                                } else {
+                                    super::text_field::word_right_in_str(&m.title, self.title_cursor)
+                                };
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    "backspace" => {
+                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
+                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
+                        if is_macos_cmd || is_non_macos_ctrl {
+                            let sel = self.title_selection_range();
+                            let mut updated = None;
+                            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                                if let Some((s, e)) = sel {
+                                    let sb = Self::title_byte_at(&m.title, s);
+                                    let eb = Self::title_byte_at(&m.title, e);
+                                    m.title.drain(sb..eb);
+                                    self.title_cursor = s;
+                                    self.title_anchor = None;
+                                    updated = Some(m.title.clone());
+                                } else if self.title_cursor > 0 {
+                                    let target = if is_macos_cmd {
+                                        0
+                                    } else {
+                                        super::text_field::word_left_in_str(
+                                            &m.title,
+                                            self.title_cursor,
+                                        )
+                                    };
+                                    let sb = Self::title_byte_at(&m.title, target);
+                                    let eb = Self::title_byte_at(&m.title, self.title_cursor);
+                                    m.title.drain(sb..eb);
+                                    self.title_cursor = target;
+                                    updated = Some(m.title.clone());
+                                }
+                            }
+                            if let Some(t) = updated {
+                                self.schedule_title_save(mid, cx);
+                                self.sync_tab_title_for(mid, &t);
+                                self.mark_home_events_dirty();
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
                     _ => {}
                 }
                 return;
@@ -13378,13 +13473,183 @@ impl RootView {
                         }
                         return;
                     }
+                    "left" => {
+                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
+                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
+                        if is_macos_cmd {
+                            self.note_doc.move_home(mods.shift);
+                            self.reset_caret_blink();
+                            cx.notify();
+                        } else if is_non_macos_ctrl {
+                            self.note_doc.move_word_left(mods.shift);
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "right" => {
+                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
+                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
+                        if is_macos_cmd {
+                            self.note_doc.move_end(mods.shift);
+                            self.reset_caret_blink();
+                            cx.notify();
+                        } else if is_non_macos_ctrl {
+                            self.note_doc.move_word_right(mods.shift);
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "backspace" => {
+                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
+                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
+                        if is_macos_cmd || is_non_macos_ctrl {
+                            let prev = self.note_doc.to_markdown();
+                            let len_before = self.note_doc.blocks.len();
+                            let block_before = self.note_doc.cursor_block;
+                            let changed = if is_macos_cmd {
+                                self.note_doc.delete_to_line_start()
+                            } else {
+                                self.note_doc.delete_word_left()
+                            };
+                            if changed {
+                                if self.note_doc.blocks.len() != len_before {
+                                    self.invalidate_note_block_layout();
+                                } else {
+                                    self.invalidate_note_block_height(block_before);
+                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                                }
+                                self.push_undo(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes(cx);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
                     _ => {}
                 }
             }
             return;
         }
         if mods.alt {
-            return;
+            if cfg!(target_os = "macos") && !mods.control && !mods.platform {
+                match self.focus_target {
+                    FocusTarget::Title => {
+                        if let Some(mid) = self.active_meeting_id {
+                            match key {
+                                "left" | "right" => {
+                                    let extend = mods.shift;
+                                    if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                                        let len = m.title.chars().count();
+                                        self.title_cursor = self.title_cursor.min(len);
+                                        if extend {
+                                            if self.title_anchor.is_none() {
+                                                self.title_anchor = Some(self.title_cursor);
+                                            }
+                                        } else {
+                                            self.title_anchor = None;
+                                        }
+                                        self.title_cursor = if key == "left" {
+                                            super::text_field::word_left_in_str(
+                                                &m.title,
+                                                self.title_cursor,
+                                            )
+                                        } else {
+                                            super::text_field::word_right_in_str(
+                                                &m.title,
+                                                self.title_cursor,
+                                            )
+                                        };
+                                        self.reset_caret_blink();
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                "backspace" => {
+                                    let sel = self.title_selection_range();
+                                    let mut updated = None;
+                                    if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid)
+                                    {
+                                        if let Some((s, e)) = sel {
+                                            let sb = Self::title_byte_at(&m.title, s);
+                                            let eb = Self::title_byte_at(&m.title, e);
+                                            m.title.drain(sb..eb);
+                                            self.title_cursor = s;
+                                            self.title_anchor = None;
+                                            updated = Some(m.title.clone());
+                                        } else if self.title_cursor > 0 {
+                                            let target = super::text_field::word_left_in_str(
+                                                &m.title,
+                                                self.title_cursor,
+                                            );
+                                            let sb = Self::title_byte_at(&m.title, target);
+                                            let eb =
+                                                Self::title_byte_at(&m.title, self.title_cursor);
+                                            m.title.drain(sb..eb);
+                                            self.title_cursor = target;
+                                            updated = Some(m.title.clone());
+                                        }
+                                    }
+                                    if let Some(t) = updated {
+                                        self.schedule_title_save(mid, cx);
+                                        self.sync_tab_title_for(mid, &t);
+                                        self.mark_home_events_dirty();
+                                        self.reset_caret_blink();
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    FocusTarget::Notes if self.view_mode == NoteViewMode::MyNotes => match key {
+                        "left" => {
+                            self.note_doc.move_word_left(mods.shift);
+                            self.reset_caret_blink();
+                            cx.notify();
+                            return;
+                        }
+                        "right" => {
+                            self.note_doc.move_word_right(mods.shift);
+                            self.reset_caret_blink();
+                            cx.notify();
+                            return;
+                        }
+                        "backspace" => {
+                            let prev = self.note_doc.to_markdown();
+                            let len_before = self.note_doc.blocks.len();
+                            let block_before = self.note_doc.cursor_block;
+                            if self.note_doc.delete_word_left() {
+                                if self.note_doc.blocks.len() != len_before {
+                                    self.invalidate_note_block_layout();
+                                } else {
+                                    self.invalidate_note_block_height(block_before);
+                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                                }
+                                self.push_undo(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes(cx);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            // Allow Option-modified (and AltGr) printable character insertion to continue,
+            // while ignoring non-printable Alt chords.
+            let has_printable_char =
+                key_char.is_some_and(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
+            if !has_printable_char {
+                return;
+            }
         }
 
         self.reset_caret_blink();
@@ -13485,6 +13750,9 @@ impl RootView {
                             return;
                         }
                         "space" => {
+                            let text = key_char
+                                .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+                                .unwrap_or(" ");
                             if let Some((s, e)) = sel {
                                 let sb = Self::title_byte_at(&m.title, s);
                                 let eb = Self::title_byte_at(&m.title, e);
@@ -13493,8 +13761,8 @@ impl RootView {
                                 self.title_anchor = None;
                             }
                             let bi = Self::title_byte_at(&m.title, self.title_cursor);
-                            m.title.insert(bi, ' ');
-                            self.title_cursor += 1;
+                            m.title.insert_str(bi, text);
+                            self.title_cursor += text.chars().count();
                             updated_title = Some(m.title.clone());
                         }
                         _ => {
