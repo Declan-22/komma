@@ -159,6 +159,7 @@ use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
 #[derive(Clone, Debug)]
 pub enum TranscriptEvent {
     Status(String),
+    Warning(String),
     Ready,
     Partial {
         channel: SpeakerChannel,
@@ -368,7 +369,11 @@ impl RecordingSession {
                 }
             };
 
+            let desktop_warning = capture.desktop_warning().map(str::to_string);
             push(TranscriptEvent::Ready);
+            if let Some(warning) = desktop_warning {
+                push(TranscriptEvent::Warning(warning));
+            }
 
             let opts = RunOptions::default();
 

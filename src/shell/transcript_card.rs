@@ -3556,6 +3556,7 @@ pub fn render_transcript_page(
     partial_live: Option<(SpeakerChannel, &str)>,
     anim_secs: f32,
     status_text: Option<&str>,
+    warning_text: Option<&str>,
     search_query: &str,
     live_bubble_size: (f32, f32),
     live_bubble_target: &std::cell::Cell<(f32, f32)>,
@@ -3703,6 +3704,25 @@ pub fn render_transcript_page(
         .flex()
         .flex_col()
         .gap(rem(TRANSCRIPT_ROW_GAP_REM))
+        .when_some(warning_text, |el, msg| {
+            let warn_bg = (t.warning & 0xFFFF_FF00) | 0x1A;
+            let warn_border = (t.warning & 0xFFFF_FF00) | 0x55;
+            el.child(
+                div()
+                    .w_full()
+                    .px(rem(12.))
+                    .py(rem(8.))
+                    .rounded(rem(8.))
+                    .bg(rgba(warn_bg))
+                    .border_1()
+                    .border_color(rgba(warn_border))
+                    .font_family(FONT_UI)
+                    .text_size(rem(12.5))
+                    .line_height(rem(17.5))
+                    .text_color(rgba(t.text_primary))
+                    .child(msg.to_string()),
+            )
+        })
         .when(rows.is_empty() && live_ch.is_none(), |el| {
             el.child(
                 div()

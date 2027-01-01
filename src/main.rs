@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod audio_macos;
 mod calendar_sync;
 mod diarize;
 mod dictionary;

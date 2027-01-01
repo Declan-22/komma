@@ -26,5 +26,7 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>komma records microphone audio locally for transcription and speaker recognition.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>komma captures system audio locally for meeting transcription and speaker recognition.</string>
 </dict>
 </plist>
