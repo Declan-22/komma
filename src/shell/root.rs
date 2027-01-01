@@ -940,6 +940,9 @@ pub struct RootView {
     license_timer_task: Option<gpui::Task<()>>,
     updater_snapshot: crate::updater::UpdaterSnapshot,
     updater_watch_task: Option<gpui::Task<()>>,
+    update_install_in_flight: bool,
+    #[cfg(test)]
+    update_install_runner_override: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 fn link_external_event_in_memory(
@@ -1416,6 +1419,9 @@ impl RootView {
             license_timer_task: None,
             updater_snapshot: initial_updater_snap,
             updater_watch_task: None,
+            update_install_in_flight: false,
+            #[cfg(test)]
+            update_install_runner_override: None,
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
@@ -10259,19 +10265,45 @@ impl RootView {
             self.open_updates_settings(cx);
             return;
         }
-        self.flush_pending_saves();
-        crate::license::flush_pending_persist(Duration::from_secs(2));
-        match crate::updater::apply_update_and_relaunch() {
-            Ok(()) => {
-                crate::voice_typing_os::shutdown_global_hook();
-                crate::tray::shutdown();
-                cx.quit();
-            }
-            Err(_) => {
-                self.updater_snapshot = crate::updater::snapshot();
-                self.open_updates_settings(cx);
-            }
+        if self.update_install_in_flight {
+            return;
         }
+        self.update_install_in_flight = true;
+        self.flush_pending_saves();
+        cx.notify();
+
+        #[cfg(test)]
+        let runner_override = self.update_install_runner_override.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(test)]
+                    if let Some(runner) = runner_override {
+                        return runner();
+                    }
+                    crate::license::flush_pending_persist(Duration::from_secs(2));
+                    crate::updater::apply_update_and_relaunch()
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.update_install_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        crate::voice_typing_os::shutdown_global_hook();
+                        crate::tray::shutdown();
+                        cx.quit();
+                    }
+                    Err(_) => {
+                        root.updater_snapshot = crate::updater::snapshot();
+                        root.open_updates_settings(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn dismiss_initial_license_prompt(&mut self, cx: &mut Context<Self>) {
@@ -23126,6 +23158,124 @@ mod tests {
                             root.spaces.len(),
                             initial_space_count,
                             "deleting a feed in flight must not create a Space when its fetch finishes"
+                        );
+                    });
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn install_update_and_restart_offloads_to_background_and_guards_reentry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+
+            let ui_thread_id = std::thread::current().id();
+            let call_count = Arc::new(AtomicUsize::new(0));
+            let worker_thread_id = Arc::new(Mutex::new(None));
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let entered_tx = Arc::new(Mutex::new(entered_tx));
+            let release_rx = Arc::new(Mutex::new(release_rx));
+
+            let call_count_cb = Arc::clone(&call_count);
+            let worker_thread_id_cb = Arc::clone(&worker_thread_id);
+            let entered_tx_cb = Arc::clone(&entered_tx);
+            let release_rx_cb = Arc::clone(&release_rx);
+
+            let view = cx.new(|cx| {
+                let mut root = RootView::new(cx, store);
+                root.update_install_runner_override = Some(Arc::new(move || {
+                    call_count_cb.fetch_add(1, Ordering::SeqCst);
+                    *worker_thread_id_cb.lock().unwrap() = Some(std::thread::current().id());
+                    let _ = entered_tx_cb.lock().unwrap().send(());
+                    let _ = release_rx_cb
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    Err("simulated install failure".into())
+                }));
+                root
+            });
+
+            view.update(cx, |root, cx| {
+                let started = Instant::now();
+                root.install_update_and_restart(cx);
+                let first_elapsed = started.elapsed();
+                assert!(
+                    first_elapsed < Duration::from_millis(50),
+                    "install_update_and_restart must return immediately without blocking UI thread, took {first_elapsed:?}"
+                );
+                assert!(
+                    root.update_install_in_flight,
+                    "update_install_in_flight must be set while background install runs"
+                );
+
+                // Rapid second click while in flight must be ignored.
+                root.install_update_and_restart(cx);
+                assert!(root.update_install_in_flight);
+            });
+
+            let view_poll = view.clone();
+            let call_count_check = Arc::clone(&call_count);
+            let worker_thread_id_check = Arc::clone(&worker_thread_id);
+            cx.spawn(async move |cx| {
+                // Wait until the background task actually starts on a worker thread.
+                let entered = cx
+                    .background_executor()
+                    .spawn(async move { entered_rx.recv_timeout(Duration::from_secs(3)).is_ok() })
+                    .await;
+                assert!(
+                    entered,
+                    "background update installer task must start on background_executor"
+                );
+
+                // Release the blocked background task so it returns Err.
+                let _ = release_tx.send(());
+
+                // Wait for the UI completion handler to clear update_install_in_flight.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let cleared = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| !root.update_install_in_flight)
+                    });
+                    if cleared {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+
+                cx.update(|cx| {
+                    assert_eq!(
+                        call_count_check.load(Ordering::SeqCst),
+                        1,
+                        "concurrent re-entry must not invoke background install more than once"
+                    );
+                    let worker_tid = *worker_thread_id_check.lock().unwrap();
+                    assert_ne!(
+                        worker_tid,
+                        Some(ui_thread_id),
+                        "install work must run on background_executor, not on the UI thread"
+                    );
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(
+                            !root.update_install_in_flight,
+                            "in-flight guard must clear after install error"
+                        );
+                        assert!(
+                            root.overlays.contains(OverlayKind::SettingsModal),
+                            "install error must open Settings modal"
+                        );
+                        assert_eq!(
+                            root.settings_tab,
+                            SettingsTab::Updates,
+                            "install error must focus Settings > Updates tab"
                         );
                     });
                     cx.quit();
