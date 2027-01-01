@@ -7,6 +7,7 @@
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
@@ -515,6 +516,28 @@ pub fn parse_ics(raw: &str) -> FetchedIcsFeed {
 
 const MAX_ICS_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+pub const MAX_CONCURRENT_FEED_SYNCS: usize = 4;
+const FEED_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn build_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(FEED_FETCH_TIMEOUT))
+        .https_only(true)
+        .max_redirects(0)
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicIpResolver::default(),
+    )
+}
+
+/// Shared, thread-safe HTTP agent with connection pooling and a 15-second global timeout.
+pub fn shared_http_agent() -> ureq::Agent {
+    SHARED_HTTP_AGENT.get_or_init(build_http_agent).clone()
+}
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
@@ -730,18 +753,7 @@ where
     Err("Too many redirects while fetching calendar feed".to_string())
 }
 
-fn fetch_https_ics_body(initial_url: &str) -> Result<String, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .https_only(true)
-        .max_redirects(0)
-        .build();
-    let agent = ureq::Agent::with_parts(
-        config,
-        ureq::unversioned::transport::DefaultConnector::default(),
-        PublicIpResolver::default(),
-    );
-
+fn fetch_https_ics_body(initial_url: &str, agent: &ureq::Agent) -> Result<String, String> {
     fetch_https_with_redirects(initial_url, |url| {
         let mut resp = agent
             .get(url)
@@ -870,8 +882,18 @@ fn read_local_ics_file(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("Could not read local .ics file: {e}"))
 }
 
-/// Fetch an `.ics` feed from an `https://`, `webcal://`, `webcals://`, or local file path.
+/// Fetch an `.ics` feed from an `https://`, `webcal://`, `webcals://`, or local file path
+/// using the shared pooled HTTP agent.
 pub fn fetch_ics_feed(raw_url: &str) -> Result<FetchedIcsFeed, String> {
+    fetch_ics_feed_with_agent(raw_url, &shared_http_agent())
+}
+
+/// Fetch an `.ics` feed from an `https://`, `webcal://`, `webcals://`, or local file path
+/// using a caller-supplied `ureq::Agent` so concurrent requests share TCP/TLS connection pools.
+pub fn fetch_ics_feed_with_agent(
+    raw_url: &str,
+    agent: &ureq::Agent,
+) -> Result<FetchedIcsFeed, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err("URL or file path is empty".to_string());
@@ -898,7 +920,7 @@ pub fn fetch_ics_feed(raw_url: &str) -> Result<FetchedIcsFeed, String> {
         return Err("Enter an https://, webcal://, or local .ics file path".to_string());
     };
 
-    let body = fetch_https_ics_body(&url)?;
+    let body = fetch_https_ics_body(&url, agent)?;
 
     if !body.contains("BEGIN:VCALENDAR") {
         return Err("Response is not a valid iCalendar (.ics) feed".to_string());
@@ -1348,5 +1370,95 @@ END:VCALENDAR\r\n";
         assert_eq!(sched.start_time, NaiveTime::from_hms_opt(23, 59, 0));
         assert_eq!(sched.end_date, NaiveDate::from_ymd_opt(10000, 1, 1));
         assert_eq!(sched.end_time, NaiveTime::from_hms_opt(0, 59, 0));
+    }
+
+    #[test]
+    fn shared_http_agent_blocks_non_public_ips_and_preserves_timeout() {
+        assert_eq!(FEED_FETCH_TIMEOUT, Duration::from_secs(15));
+        let agent_a = shared_http_agent();
+        let agent_b = shared_http_agent();
+        let err_a = fetch_ics_feed_with_agent("https://localhost/cal.ics", &agent_a)
+            .expect_err("expected localhost to be blocked");
+        let err_b = fetch_ics_feed_with_agent("https://localhost/cal.ics", &agent_b)
+            .expect_err("expected localhost to be blocked");
+        assert!(err_a.contains("Blocked non-public IP address"));
+        assert!(err_b.contains("Blocked non-public IP address"));
+    }
+
+    #[test]
+    fn same_host_feed_batch_reuses_tcp_connection_with_shared_agent() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let addr = listener.local_addr().unwrap();
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let handled_requests = Arc::new(AtomicUsize::new(0));
+
+        let acc_clone = Arc::clone(&accepted_connections);
+        let req_clone = Arc::clone(&handled_requests);
+        let server_thread = std::thread::spawn(move || {
+            listener
+                .set_nonblocking(false)
+                .expect("blocking listener");
+            while req_clone.load(Ordering::SeqCst) < 4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                acc_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                loop {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    // Consume remaining request headers
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if line == "\r\n" || line == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        SAMPLE_ICS.len(),
+                        SAMPLE_ICS
+                    );
+                    if stream.write_all(resp.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    if req_clone.fetch_add(1, Ordering::SeqCst) + 1 >= 4 {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(FEED_FETCH_TIMEOUT))
+            .build();
+        let shared_agent: ureq::Agent = config.into();
+        for i in 0..4 {
+            let url = format!("http://{addr}/feed-{i}.ics");
+            let mut resp = shared_agent.get(&url).call().expect("local HTTP request");
+            let body = resp.body_mut().read_to_string().expect("read body");
+            let parsed = parse_ics(&body);
+            assert_eq!(parsed.events.len(), 1);
+        }
+
+        let _ = server_thread.join();
+        assert_eq!(handled_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            accepted_connections.load(Ordering::SeqCst),
+            1,
+            "expected all 4 requests on the same host to reuse 1 pooled TCP connection"
+        );
     }
 }

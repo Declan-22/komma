@@ -849,7 +849,12 @@ pub struct RootView {
     cal_feed_name_input: TextFieldState,
     cal_feed_url_input: TextFieldState,
     cal_feed_focus: CalFeedField,
-    cal_syncing: bool,
+    cal_syncing_feeds: HashSet<i64>,
+    cal_sync_in_flight: HashSet<i64>,
+    cal_sync_queue: VecDeque<CalendarFeedRecord>,
+    cal_feed_fetcher_override: Option<
+        Arc<dyn Fn(&str) -> Result<calendar_sync::FetchedIcsFeed, String> + Send + Sync>,
+    >,
     cal_status_msg: Option<String>,
     voice_typing_languages: Vec<String>,
     voice_typing_mic: Option<String>,
@@ -1192,7 +1197,10 @@ impl RootView {
             cal_feed_name_input: TextFieldState::default(),
             cal_feed_url_input: TextFieldState::default(),
             cal_feed_focus: CalFeedField::None,
-            cal_syncing: false,
+            cal_syncing_feeds: HashSet::new(),
+            cal_sync_in_flight: HashSet::new(),
+            cal_sync_queue: VecDeque::new(),
+            cal_feed_fetcher_override: None,
             cal_status_msg: None,
             voice_typing_languages,
             voice_typing_mic,
@@ -7732,8 +7740,20 @@ impl RootView {
         self.store.delete_calendar_feed(id);
         self.calendar_feeds.retain(|f| f.id != id);
         self.external_calendar_events.retain(|ev| ev.feed_id != id);
+        self.cal_sync_queue.retain(|f| f.id != id);
+        self.cal_syncing_feeds.remove(&id);
         self.mark_home_events_dirty();
         cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn is_calendar_syncing(&self) -> bool {
+        !self.cal_syncing_feeds.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_calendar_feed_syncing(&self, id: i64) -> bool {
+        self.cal_syncing_feeds.contains(&id)
     }
 
     pub fn sync_calendar_feed_by_id(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -7761,54 +7781,76 @@ impl RootView {
         feeds: Vec<CalendarFeedRecord>,
         cx: &mut Context<Self>,
     ) {
-        if feeds.is_empty() {
-            return;
+        let mut enqueued_any = false;
+        for feed in feeds {
+            if self.cal_syncing_feeds.contains(&feed.id)
+                || self.cal_sync_in_flight.contains(&feed.id)
+            {
+                continue;
+            }
+            self.cal_syncing_feeds.insert(feed.id);
+            self.cal_sync_queue.push_back(feed);
+            enqueued_any = true;
         }
-        self.cal_syncing = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let results: Vec<(i64, Result<calendar_sync::FetchedIcsFeed, String>)> = cx
-                .background_executor()
-                .spawn(async move {
-                    feeds
-                        .into_iter()
-                        .map(|f| {
-                            let res = calendar_sync::fetch_ics_feed(&f.url);
-                            (f.id, res)
-                        })
-                        .collect()
-                })
-                .await;
 
-            let _ = this.update(cx, |root, cx| {
-                let now_ts = chrono::Utc::now().timestamp();
-                for (fid, res) in results {
-                    match res {
-                        Ok(fetched) => {
-                            let tuples: Vec<(String, String, String, String, String)> = fetched
-                                .events
-                                .into_iter()
-                                .map(|ev| {
-                                    (
-                                        ev.uid,
-                                        ev.title,
-                                        ev.schedule.to_tag_string(),
-                                        ev.location,
-                                        ev.description,
-                                    )
-                                })
-                                .collect();
-                            root.store.replace_external_events_for_feed(fid, &tuples);
-                            root.store.update_calendar_feed_sync_status(
-                                fid,
-                                fetched.cal_name.as_deref(),
-                                now_ts,
-                                "",
-                            );
-                            // Ensure this calendar has its own Space on first successful sync
-                            if let Some(feed) =
-                                root.calendar_feeds.iter().find(|f| f.id == fid).cloned()
-                            {
+        let mut started_any = false;
+        while self.cal_sync_in_flight.len() < calendar_sync::MAX_CONCURRENT_FEED_SYNCS {
+            let Some(feed) = self.cal_sync_queue.pop_front() else {
+                break;
+            };
+            if !self.calendar_feeds.iter().any(|f| f.id == feed.id) {
+                self.cal_syncing_feeds.remove(&feed.id);
+                continue;
+            }
+            let fid = feed.id;
+            let url = feed.url.clone();
+            self.cal_sync_in_flight.insert(fid);
+            started_any = true;
+
+            let agent = calendar_sync::shared_http_agent();
+            let fetcher_override = self.cal_feed_fetcher_override.clone();
+
+            cx.spawn(async move |this, cx| {
+                let res: Result<calendar_sync::FetchedIcsFeed, String> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(fetcher) = fetcher_override {
+                            return fetcher(&url);
+                        }
+                        calendar_sync::fetch_ics_feed_with_agent(&url, &agent)
+                    })
+                    .await;
+
+                let _ = this.update(cx, |root, cx| {
+                    root.cal_sync_in_flight.remove(&fid);
+                    root.cal_syncing_feeds.remove(&fid);
+
+                    // Guard against feeds deleted while their network fetch was in flight.
+                    if let Some(feed) = root.calendar_feeds.iter().find(|f| f.id == fid).cloned() {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        match res {
+                            Ok(fetched) => {
+                                let tuples: Vec<(String, String, String, String, String)> = fetched
+                                    .events
+                                    .into_iter()
+                                    .map(|ev| {
+                                        (
+                                            ev.uid,
+                                            ev.title,
+                                            ev.schedule.to_tag_string(),
+                                            ev.location,
+                                            ev.description,
+                                        )
+                                    })
+                                    .collect();
+                                root.store.replace_external_events_for_feed(fid, &tuples);
+                                root.store.update_calendar_feed_sync_status(
+                                    fid,
+                                    fetched.cal_name.as_deref(),
+                                    now_ts,
+                                    "",
+                                );
+                                // Ensure this calendar has its own Space on first successful sync
                                 let has_valid_space = feed
                                     .space_id
                                     .is_some_and(|sid| root.spaces.iter().any(|s| s.id == sid));
@@ -7837,21 +7879,27 @@ impl RootView {
                                     root.spaces = root.store.spaces();
                                 }
                             }
+                            Err(err) => {
+                                root.store
+                                    .update_calendar_feed_sync_status(fid, None, now_ts, &err);
+                            }
                         }
-                        Err(err) => {
-                            root.store
-                                .update_calendar_feed_sync_status(fid, None, now_ts, &err);
-                        }
+                        root.calendar_feeds = root.store.list_calendar_feeds();
+                        root.reload_external_calendar_events();
+                        root.mark_home_events_dirty();
                     }
-                }
-                root.calendar_feeds = root.store.list_calendar_feeds();
-                root.reload_external_calendar_events();
-                root.cal_syncing = false;
-                root.mark_home_events_dirty();
-                cx.notify();
-            });
-        })
-        .detach();
+
+                    // Start the next queued feed if a concurrency slot just freed up.
+                    root.spawn_calendar_feeds_sync(Vec::new(), cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        if enqueued_any || started_any {
+            cx.notify();
+        }
     }
 
     pub fn open_or_create_note_for_external_event(
@@ -17126,7 +17174,7 @@ impl Render for RootView {
                     &self.cal_feed_name_input,
                     &self.cal_feed_url_input,
                     self.cal_feed_focus,
-                    self.cal_syncing,
+                    &self.cal_syncing_feeds,
                     self.cal_status_msg.as_deref(),
                     &self.dict_term_input,
                     &self.dict_hint_input,
@@ -22655,6 +22703,436 @@ mod tests {
             elapsed < Duration::from_millis(1),
             "in-memory link update at 10k events took {elapsed:?}, expected < 1ms"
         );
+    }
+
+    fn make_test_fetched_feed(cal_name: &str, uid: &str, title: &str) -> calendar_sync::FetchedIcsFeed {
+        let schedule = EventSchedule::parse("2026-06-15 10:00-11:00").expect("valid schedule");
+        calendar_sync::FetchedIcsFeed {
+            cal_name: Some(cal_name.to_string()),
+            events: vec![calendar_sync::ParsedIcsEvent {
+                uid: uid.to_string(),
+                title: title.to_string(),
+                schedule,
+                location: "Room 1".to_string(),
+                description: "Test".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn calendar_sync_streams_fast_feeds_before_slow_feed_finishes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+            let f1 = store.create_calendar_feed("Fast 1", "https://example.com/fast1.ics", 0);
+            let f2 = store.create_calendar_feed("Fast 2", "https://example.com/fast2.ics", 1);
+            let f3 = store.create_calendar_feed("Fast 3", "https://example.com/fast3.ics", 2);
+            let f4 = store.create_calendar_feed("Slow 4", "https://example.com/slow4.ics", 3);
+
+            let slow_finished = Arc::new(AtomicBool::new(false));
+            let slow_finished_cb = Arc::clone(&slow_finished);
+
+            let view = cx.new(|cx| {
+                let mut root = RootView::new(cx, store);
+                root.cal_feed_fetcher_override = Some(Arc::new(move |url: &str| match url {
+                    "https://example.com/fast1.ics" => {
+                        std::thread::sleep(Duration::from_millis(150));
+                        Ok(make_test_fetched_feed("Fast 1", "u1", "Fast Event 1"))
+                    }
+                    "https://example.com/fast2.ics" => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        Ok(make_test_fetched_feed("Fast 2", "u2", "Fast Event 2"))
+                    }
+                    "https://example.com/fast3.ics" => {
+                        std::thread::sleep(Duration::from_millis(250));
+                        Ok(make_test_fetched_feed("Fast 3", "u3", "Fast Event 3"))
+                    }
+                    "https://example.com/slow4.ics" => {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        slow_finished_cb.store(true, Ordering::SeqCst);
+                        Ok(make_test_fetched_feed("Slow 4", "u4", "Slow Event 4"))
+                    }
+                    other => Err(format!("unexpected url: {other}")),
+                }));
+                root
+            });
+
+            let started = Instant::now();
+            view.update(cx, |root, cx| {
+                root.sync_all_calendar_feeds(cx);
+                assert!(root.is_calendar_syncing());
+                assert!(root.is_calendar_feed_syncing(f1.id));
+                assert!(root.is_calendar_feed_syncing(f4.id));
+            });
+
+            let view_poll = view.clone();
+            let slow_finished_poll = Arc::clone(&slow_finished);
+            cx.spawn(async move |cx| {
+                // Wait until all 3 fast feeds have streamed to the UI thread
+                let mut fast_done_elapsed = None;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let all_three_ready = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| {
+                            let has_f1 = root.external_calendar_events.iter().any(|e| e.feed_id == f1.id);
+                            let has_f2 = root.external_calendar_events.iter().any(|e| e.feed_id == f2.id);
+                            let has_f3 = root.external_calendar_events.iter().any(|e| e.feed_id == f3.id);
+                            has_f1 && has_f2 && has_f3
+                        })
+                    });
+                    if all_three_ready {
+                        fast_done_elapsed = Some(started.elapsed());
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+
+                let elapsed = fast_done_elapsed.expect("all 3 fast feeds should complete");
+                assert!(
+                    elapsed < Duration::from_millis(600),
+                    "expected all 3 fast feeds to stream well before slow feed finishes, took {elapsed:?}"
+                );
+                assert!(
+                    !slow_finished_poll.load(Ordering::SeqCst),
+                    "slow feed should still be in flight when fast feeds are persisted and visible"
+                );
+                cx.update(|cx| {
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(root.is_calendar_syncing(), "global syncing indicator must remain active while slow feed is in flight");
+                        assert!(!root.is_calendar_feed_syncing(f1.id));
+                        assert!(!root.is_calendar_feed_syncing(f2.id));
+                        assert!(!root.is_calendar_feed_syncing(f3.id));
+                        assert!(root.is_calendar_feed_syncing(f4.id));
+                        assert_eq!(root.external_calendar_events.len(), 3);
+                    });
+                });
+
+                // Now wait for the slow feed to finish as well
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let done = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| !root.is_calendar_syncing())
+                    });
+                    if done {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
+
+                cx.update(|cx| {
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(!root.is_calendar_syncing());
+                        assert_eq!(root.external_calendar_events.len(), 4);
+                        assert!(root.external_calendar_events.iter().any(|e| e.feed_id == f4.id));
+                    });
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn calendar_sync_enforces_bounded_concurrency_and_per_feed_deduplication() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+            let mut feed_ids = Vec::new();
+            for i in 0..6 {
+                let f = store.create_calendar_feed(
+                    &format!("Feed {i}"),
+                    &format!("https://example.com/feed-{i}.ics"),
+                    i as u32,
+                );
+                feed_ids.push(f.id);
+            }
+
+            let active = Arc::new(AtomicUsize::new(0));
+            let max_active = Arc::new(AtomicUsize::new(0));
+            let fetch_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+            let active_cb = Arc::clone(&active);
+            let max_active_cb = Arc::clone(&max_active);
+            let counts_cb = Arc::clone(&fetch_counts);
+
+            let view = cx.new(|cx| {
+                let mut root = RootView::new(cx, store);
+                root.cal_feed_fetcher_override = Some(Arc::new(move |url: &str| {
+                    let cur = active_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active_cb.fetch_max(cur, Ordering::SeqCst);
+                    {
+                        let mut map = counts_cb.lock().unwrap();
+                        *map.entry(url.to_string()).or_insert(0) += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    active_cb.fetch_sub(1, Ordering::SeqCst);
+                    Ok(make_test_fetched_feed("Cal", url, "Event"))
+                }));
+                root
+            });
+
+            view.update(cx, |root, cx| {
+                // Trigger Sync all 3 times and per-feed sync while active — must deduplicate!
+                root.sync_all_calendar_feeds(cx);
+                root.sync_all_calendar_feeds(cx);
+                root.sync_all_calendar_feeds(cx);
+                root.sync_calendar_feed_by_id(feed_ids[0], cx);
+                root.sync_calendar_feed_by_id(feed_ids[5], cx);
+                assert!(root.is_calendar_syncing());
+                assert_eq!(root.cal_sync_in_flight.len(), calendar_sync::MAX_CONCURRENT_FEED_SYNCS);
+                assert_eq!(root.cal_sync_queue.len(), 2);
+            });
+
+            let view_poll = view.clone();
+            let max_active_poll = Arc::clone(&max_active);
+            let counts_poll = Arc::clone(&fetch_counts);
+            cx.spawn(async move |cx| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let done = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| !root.is_calendar_syncing())
+                    });
+                    if done {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+
+                let observed_max = max_active_poll.load(Ordering::SeqCst);
+                assert!(
+                    observed_max >= 2 && observed_max <= calendar_sync::MAX_CONCURRENT_FEED_SYNCS,
+                    "expected bounded concurrency in [2, {}], observed {observed_max}",
+                    calendar_sync::MAX_CONCURRENT_FEED_SYNCS
+                );
+
+                let counts = counts_poll.lock().unwrap();
+                assert_eq!(counts.len(), 6);
+                for i in 0..6 {
+                    let url = format!("https://example.com/feed-{i}.ics");
+                    assert_eq!(
+                        counts.get(&url).copied().unwrap_or(0),
+                        1,
+                        "expected exactly 1 fetch for {url}"
+                    );
+                }
+
+                cx.update(|cx| {
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(!root.is_calendar_syncing());
+                        assert_eq!(root.external_calendar_events.len(), 6);
+                    });
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn adding_new_feed_during_sync_starts_immediately_without_clearing_syncing_early() {
+        use std::sync::mpsc;
+
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+            let slow_feed = store.create_calendar_feed("Slow", "https://example.com/slow.ics", 0);
+
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let release_rx_cb = Arc::clone(&release_rx);
+
+            let view = cx.new(|cx| {
+                let mut root = RootView::new(cx, store);
+                root.cal_feed_fetcher_override = Some(Arc::new(move |url: &str| match url {
+                    "https://example.com/slow.ics" => {
+                        let _ = release_rx_cb
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5));
+                        Ok(make_test_fetched_feed("Slow", "u-slow", "Slow Event"))
+                    }
+                    "https://example.com/new.ics" => {
+                        std::thread::sleep(Duration::from_millis(40));
+                        Ok(make_test_fetched_feed("New", "u-new", "New Event"))
+                    }
+                    other => Err(format!("unexpected url: {other}")),
+                }));
+                root
+            });
+
+            let new_feed_id = view.update(cx, |root, cx| {
+                root.sync_calendar_feed_by_id(slow_feed.id, cx);
+                assert!(root.is_calendar_syncing());
+
+                // Add a new feed while slow_feed is still in flight
+                root.cal_feed_name_input = TextFieldState::new("New");
+                root.cal_feed_url_input = TextFieldState::new("https://example.com/new.ics");
+                root.add_calendar_feed_from_input(cx);
+                let new_id = root
+                    .calendar_feeds
+                    .iter()
+                    .find(|f| f.url == "https://example.com/new.ics")
+                    .expect("new feed created")
+                    .id;
+                assert!(root.is_calendar_feed_syncing(new_id));
+                assert!(root.is_calendar_feed_syncing(slow_feed.id));
+                new_id
+            });
+
+            let view_poll = view.clone();
+            cx.spawn(async move |cx| {
+                // Wait for the newly added feed to finish while slow_feed is still blocked
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let new_done = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| {
+                            !root.is_calendar_feed_syncing(new_feed_id)
+                                && root
+                                    .external_calendar_events
+                                    .iter()
+                                    .any(|e| e.feed_id == new_feed_id)
+                        })
+                    });
+                    if new_done {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+
+                // New feed is done, but slow_feed is still in flight so global syncing must stay true!
+                cx.update(|cx| {
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(
+                            root.external_calendar_events
+                                .iter()
+                                .any(|e| e.feed_id == new_feed_id),
+                            "new feed should complete immediately without waiting for slow feed"
+                        );
+                        assert!(
+                            root.is_calendar_syncing(),
+                            "global syncing must not clear early while slow feed is still in flight"
+                        );
+                        assert!(root.is_calendar_feed_syncing(slow_feed.id));
+                    });
+                });
+
+                // Unblock slow_feed and verify syncing finishes cleanly
+                let _ = release_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let done = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| !root.is_calendar_syncing())
+                    });
+                    if done {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+
+                cx.update(|cx| {
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(!root.is_calendar_syncing());
+                        assert_eq!(root.external_calendar_events.len(), 2);
+                    });
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn deleting_feed_in_flight_does_not_recreate_space_or_write_orphaned_events() {
+        use std::sync::mpsc;
+
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(theme::ThemeMode::Dark));
+            let store = Store::open_in_memory();
+            let doomed = store.create_calendar_feed("Doomed", "https://example.com/doomed.ics", 0);
+
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let release_rx_cb = Arc::clone(&release_rx);
+            let entered_tx = Arc::new(Mutex::new(entered_tx));
+            let entered_tx_cb = Arc::clone(&entered_tx);
+
+            let view = cx.new(|cx| {
+                let mut root = RootView::new(cx, store);
+                root.cal_feed_fetcher_override = Some(Arc::new(move |_url: &str| {
+                    let _ = entered_tx_cb.lock().unwrap().send(());
+                    let _ = release_rx_cb
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    Ok(make_test_fetched_feed(
+                        "Doomed Space",
+                        "u-doomed",
+                        "Orphan Event",
+                    ))
+                }));
+                root
+            });
+
+            let initial_space_count = view.update(cx, |root, cx| {
+                let count = root.spaces.len();
+                root.sync_calendar_feed_by_id(doomed.id, cx);
+                assert!(root.is_calendar_syncing());
+                count
+            });
+
+            let view_poll = view.clone();
+            cx.spawn(async move |cx| {
+                // Wait until background fetch has actually started
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = entered_rx.recv_timeout(Duration::from_secs(3));
+                    })
+                    .await;
+
+                // Delete the feed while its fetch is in flight, then unblock the fetch
+                cx.update(|cx| {
+                    view_poll.update(cx, |root, cx| {
+                        root.delete_calendar_feed(doomed.id, cx);
+                        assert!(!root.is_calendar_syncing());
+                    });
+                });
+                let _ = release_tx.send(());
+
+                // Wait until the background task finishes and clears cal_sync_in_flight
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let finished = cx.update(|cx| {
+                        view_poll.read_with(cx, |root, _| root.cal_sync_in_flight.is_empty())
+                    });
+                    if finished {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(15)).await;
+                }
+
+                cx.update(|cx| {
+                    view_poll.read_with(cx, |root, _| {
+                        assert!(root.cal_sync_in_flight.is_empty());
+                        assert!(!root.is_calendar_syncing());
+                        assert!(root.calendar_feeds.is_empty());
+                        assert!(root.external_calendar_events.is_empty());
+                        assert!(root.store.list_external_calendar_events().is_empty());
+                        assert_eq!(
+                            root.spaces.len(),
+                            initial_space_count,
+                            "deleting a feed in flight must not create a Space when its fetch finishes"
+                        );
+                    });
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
     }
 }
 

@@ -1,7 +1,7 @@
 //! Compact Settings modal with full-height left sidebar and Models-style
 //! elevated cards + dashed dividers for Theme and UI Scale controls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, FontWeight, MouseButton, PathBuilder, ScrollHandle, WeakEntity, Window, canvas,
@@ -290,7 +290,7 @@ pub fn render_settings_modal(
     cal_feed_name: &TextFieldState,
     cal_feed_url: &TextFieldState,
     cal_feed_focus: CalFeedField,
-    cal_syncing: bool,
+    cal_syncing_feeds: &HashSet<i64>,
     cal_status_msg: Option<&str>,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
@@ -466,7 +466,7 @@ pub fn render_settings_modal(
             cal_feed_name,
             cal_feed_url,
             cal_feed_focus,
-            cal_syncing,
+            cal_syncing_feeds,
             cal_status_msg,
             caret_visible,
             calendar_scroll,
@@ -4987,15 +4987,20 @@ fn render_calendar_tab(
     feed_name: &TextFieldState,
     feed_url: &TextFieldState,
     feed_focus: CalFeedField,
-    cal_syncing: bool,
+    cal_syncing_feeds: &HashSet<i64>,
     cal_status_msg: Option<&str>,
     caret_visible: bool,
     calendar_scroll: &ScrollHandle,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
+    let cal_syncing = !cal_syncing_feeds.is_empty();
     let export_hov = fades.get("settings-cal-export").copied().unwrap_or(0.0);
-    let sync_all_hov = fades.get("settings-cal-sync-all").copied().unwrap_or(0.0);
+    let sync_all_hov = if cal_syncing {
+        0.0
+    } else {
+        fades.get("settings-cal-sync-all").copied().unwrap_or(0.0)
+    };
     let add_hov = fades.get("settings-cal-add").copied().unwrap_or(0.0);
     let can_add = !feed_url.as_str().trim().is_empty();
 
@@ -5012,11 +5017,16 @@ fn render_calendar_tab(
     for (idx, feed) in feeds.iter().enumerate() {
         let fid = feed.id;
         let enabled = feed.enabled;
+        let feed_syncing = cal_syncing_feeds.contains(&fid);
         let col = t_copy.tag_color(feed.color).fg;
         let del_key = format!("settings-cal-del-{fid}");
         let sync_key = format!("settings-cal-sync-{fid}");
         let del_hov = fades.get(&del_key).copied().unwrap_or(0.0);
-        let sync_hov = fades.get(&sync_key).copied().unwrap_or(0.0);
+        let sync_hov = if feed_syncing {
+            0.0
+        } else {
+            fades.get(&sync_key).copied().unwrap_or(0.0)
+        };
         let r_tog = root.clone();
         let r_sh = root.clone();
         let r_sc = root.clone();
@@ -5025,7 +5035,9 @@ fn render_calendar_tab(
         let del_key_h = del_key.clone();
         let sync_key_h = sync_key.clone();
 
-        let status_line = if !feed.last_error.is_empty() {
+        let status_line = if feed_syncing {
+            "Syncing...".to_string()
+        } else if !feed.last_error.is_empty() {
             feed.last_error.clone()
         } else if feed.last_synced_at > 0 {
             let secs = (now_ts - feed.last_synced_at).max(0);
@@ -5039,7 +5051,7 @@ fn render_calendar_tab(
         } else {
             "Not synced yet".to_string()
         };
-        let is_err = !feed.last_error.is_empty();
+        let is_err = !feed_syncing && !feed.last_error.is_empty();
 
         feed_rows.push(
             div()
@@ -5139,30 +5151,38 @@ fn render_calendar_tab(
                         .h(rem(24.))
                         .rounded(rem(6.))
                         .bg(rgba(with_alpha(t_copy.bg_hover, sync_hov)))
-                        .cursor_pointer()
+                        .when(!feed_syncing, |d| d.cursor_pointer())
                         .flex()
                         .items_center()
                         .justify_center()
                         .on_hover(move |hovered, _, cx| {
-                            let _ = r_sh.update(cx, |r, cx| {
-                                r.animate_fade(&sync_key_h, if *hovered { 1.0 } else { 0.0 }, cx);
-                            });
+                            if !feed_syncing {
+                                let _ = r_sh.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        &sync_key_h,
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            }
                         })
                         .on_clickable(move |_, _, cx| {
-                            let _ = r_sc.update(cx, |r, cx| {
-                                r.sync_calendar_feed_by_id(fid, cx);
-                            });
+                            if !feed_syncing {
+                                let _ = r_sc.update(cx, |r, cx| {
+                                    r.sync_calendar_feed_by_id(fid, cx);
+                                });
+                            }
                         })
                         .child(
                             svg()
                                 .data(CAL_SYNC_SVG)
                                 .w(rem(13.))
                                 .h(rem(13.))
-                                .text_color(rgba(lerp_rgb(
-                                    t_copy.text_muted,
-                                    t_copy.text_primary,
-                                    sync_hov,
-                                ))),
+                                .text_color(rgba(if feed_syncing {
+                                    t_copy.text_faint
+                                } else {
+                                    lerp_rgb(t_copy.text_muted, t_copy.text_primary, sync_hov)
+                                })),
                         ),
                 )
                 .child(
@@ -5376,45 +5396,57 @@ fn render_calendar_tab(
                                 .px(rem(7.))
                                 .rounded(rem(6.))
                                 .bg(rgba(with_alpha(t_copy.bg_hover, sync_all_hov)))
-                                .cursor_pointer()
+                                .when(!cal_syncing, |d| d.cursor_pointer())
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(rem(4.))
                                 .on_hover(move |hovered, _, cx| {
-                                    let _ = root_sync_h.update(cx, |r, cx| {
-                                        r.animate_fade(
-                                            "settings-cal-sync-all",
-                                            if *hovered { 1.0 } else { 0.0 },
-                                            cx,
-                                        );
-                                    });
+                                    if !cal_syncing {
+                                        let _ = root_sync_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "settings-cal-sync-all",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    }
                                 })
                                 .on_clickable(move |_, _, cx| {
-                                    let _ = root_sync_c.update(cx, |r, cx| {
-                                        r.sync_all_calendar_feeds(cx);
-                                    });
+                                    if !cal_syncing {
+                                        let _ = root_sync_c.update(cx, |r, cx| {
+                                            r.sync_all_calendar_feeds(cx);
+                                        });
+                                    }
                                 })
                                 .child(
                                     svg()
                                         .data(CAL_SYNC_SVG)
                                         .w(rem(11.5))
                                         .h(rem(11.5))
-                                        .text_color(rgba(lerp_rgb(
-                                            t_copy.text_muted,
-                                            t_copy.text_primary,
-                                            sync_all_hov,
-                                        ))),
+                                        .text_color(rgba(if cal_syncing {
+                                            t_copy.text_faint
+                                        } else {
+                                            lerp_rgb(
+                                                t_copy.text_muted,
+                                                t_copy.text_primary,
+                                                sync_all_hov,
+                                            )
+                                        })),
                                 )
                                 .child(
                                     div()
                                         .font_family(FONT_UI)
                                         .text_size(rem(11.5))
-                                        .text_color(rgba(lerp_rgb(
-                                            t_copy.text_muted,
-                                            t_copy.text_primary,
-                                            sync_all_hov,
-                                        )))
+                                        .text_color(rgba(if cal_syncing {
+                                            t_copy.text_faint
+                                        } else {
+                                            lerp_rgb(
+                                                t_copy.text_muted,
+                                                t_copy.text_primary,
+                                                sync_all_hov,
+                                            )
+                                        }))
                                         .child(if cal_syncing { "Syncing..." } else { "Sync all" }),
                                 ),
                         )
