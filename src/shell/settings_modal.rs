@@ -1704,149 +1704,165 @@ pub fn render_settings_modal(
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .px(rem(14.))
-                                            .child(render_dashed_divider(t.border_color, 4.0, 4.0)),
-                                    )
-                                    // Row 4: Keep in system tray on close
-                                    .child(
-                                        div()
-                                            .id("settings-row-close-tray")
-                                            .px(rem(14.))
-                                            .py(rem(12.))
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(rem(10.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(rem(140.))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(rem(10.))
-                                                    .child(
-                                                        div()
-                                                            .w(rem(30.))
-                                                            .h(rem(30.))
-                                                            .rounded(rem(9.))
-                                                            .bg(rgba(t.bg_sunken))
-                                                            .border_1()
-                                                            .border_color(rgba(t.border_subtle))
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(
-                                                                svg()
-                                                                    .data(TRAY_ICON_SVG)
-                                                                    .w(rem(16.))
-                                                                    .h(rem(16.))
-                                                                    .text_color(rgba(
-                                                                        t.text_secondary,
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .flex()
-                                                            .flex_col()
-                                                            .justify_center()
-                                                            .child(
-                                                                div()
-                                                                    .font_family(FONT_UI)
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_size(rem(13.))
-                                                                    .line_height(rem(15.))
-                                                                    .text_color(rgba(
-                                                                        t.text_primary,
-                                                                    ))
-                                                                    .child("Keep in system tray"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .font_family(FONT_UI)
-                                                                    .text_size(rem(11.5))
-                                                                    .line_height(rem(13.))
-                                                                    .text_color(rgba(t.text_muted))
-                                                                    .child(
-                                                                        "Hide to tray when closing window",
-                                                                    ),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("settings-close-tray-toggle")
-                                                    .relative()
-                                                    .w(rem(36.))
-                                                    .h(rem(20.))
-                                                    .rounded(rem(10.))
-                                                    .bg(rgba(lerp_rgb(
-                                                        t.bg_sunken,
-                                                        t.accent,
-                                                        close_tray_pos,
-                                                    )))
-                                                    .border(px(if focused_control
-                                                        == Some(SettingsModalControl::CloseToTrayToggle)
-                                                    {
-                                                        2.0
-                                                    } else {
-                                                        1.0
-                                                    }))
-                                                    .border_color(rgba(if focused_control
-                                                        == Some(SettingsModalControl::CloseToTrayToggle)
-                                                    {
-                                                        if close_to_tray {
-                                                            t.text_primary
-                                                        } else {
-                                                            t.accent
-                                                        }
-                                                    } else {
-                                                        lerp_rgb(
-                                                            t.border_color,
+                                    .when(crate::tray::is_supported(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .px(rem(14.))
+                                                .child(render_dashed_divider(
+                                                    t.border_color,
+                                                    4.0,
+                                                    4.0,
+                                                )),
+                                        )
+                                        // Row 4: Keep in system tray on close
+                                        .child(
+                                            div()
+                                                .id("settings-row-close-tray")
+                                                .px(rem(14.))
+                                                .py(rem(12.))
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(rem(10.))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(rem(140.))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(rem(10.))
+                                                        .child(
+                                                            div()
+                                                                .w(rem(30.))
+                                                                .h(rem(30.))
+                                                                .rounded(rem(9.))
+                                                                .bg(rgba(t.bg_sunken))
+                                                                .border_1()
+                                                                .border_color(rgba(t.border_subtle))
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    svg()
+                                                                        .data(TRAY_ICON_SVG)
+                                                                        .w(rem(16.))
+                                                                        .h(rem(16.))
+                                                                        .text_color(rgba(
+                                                                            t.text_secondary,
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .justify_center()
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(FONT_UI)
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_size(rem(13.))
+                                                                        .line_height(rem(15.))
+                                                                        .text_color(rgba(
+                                                                            t.text_primary,
+                                                                        ))
+                                                                        .child(
+                                                                            "Keep in system tray",
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(FONT_UI)
+                                                                        .text_size(rem(11.5))
+                                                                        .line_height(rem(13.))
+                                                                        .text_color(rgba(
+                                                                            t.text_muted,
+                                                                        ))
+                                                                        .child(
+                                                                            "Hide to tray when closing window",
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("settings-close-tray-toggle")
+                                                        .relative()
+                                                        .w(rem(36.))
+                                                        .h(rem(20.))
+                                                        .rounded(rem(10.))
+                                                        .bg(rgba(lerp_rgb(
+                                                            t.bg_sunken,
                                                             t.accent,
                                                             close_tray_pos,
-                                                        )
-                                                    }))
-                                                    .flex_shrink_0()
-                                                    .cursor_pointer()
-                                                    .on_clickable(move |_, _, cx| {
-                                                        let _ = root_close_tray.update(
-                                                            cx,
-                                                            |r, cx| {
-                                                                r.set_close_to_tray(
-                                                                    !close_to_tray,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        );
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .absolute()
-                                                            .top(rem(1.5))
-                                                            .left(rem(
-                                                                1.5 + 16.0 * close_tray_pos,
-                                                            ))
-                                                            .w(rem(15.))
-                                                            .h(rem(15.))
-                                                            .rounded(rem(7.5))
-                                                            .bg(rgba(lerp_rgb(
-                                                                t.text_muted,
-                                                                0xffffffff,
+                                                        )))
+                                                        .border(px(if focused_control
+                                                            == Some(
+                                                                SettingsModalControl::CloseToTrayToggle,
+                                                            )
+                                                        {
+                                                            2.0
+                                                        } else {
+                                                            1.0
+                                                        }))
+                                                        .border_color(rgba(if focused_control
+                                                            == Some(
+                                                                SettingsModalControl::CloseToTrayToggle,
+                                                            )
+                                                        {
+                                                            if close_to_tray {
+                                                                t.text_primary
+                                                            } else {
+                                                                t.accent
+                                                            }
+                                                        } else {
+                                                            lerp_rgb(
+                                                                t.border_color,
+                                                                t.accent,
                                                                 close_tray_pos,
-                                                            ))),
-                                                    ),
-                                            ),
-                                    )
+                                                            )
+                                                        }))
+                                                        .flex_shrink_0()
+                                                        .cursor_pointer()
+                                                        .on_clickable(move |_, _, cx| {
+                                                            let _ = root_close_tray.update(
+                                                                cx,
+                                                                |r, cx| {
+                                                                    r.set_close_to_tray(
+                                                                        !close_to_tray,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(rem(1.5))
+                                                                .left(rem(
+                                                                    1.5 + 16.0 * close_tray_pos,
+                                                                ))
+                                                                .w(rem(15.))
+                                                                .h(rem(15.))
+                                                                .rounded(rem(7.5))
+                                                                .bg(rgba(lerp_rgb(
+                                                                    t.text_muted,
+                                                                    0xffffffff,
+                                                                    close_tray_pos,
+                                                                ))),
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .w_full()

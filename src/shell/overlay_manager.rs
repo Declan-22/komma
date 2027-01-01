@@ -315,6 +315,22 @@ pub fn settings_modal_focus_ring(
     is_default_scale: bool,
     dictionary_ids: &[i64],
 ) -> Vec<SettingsModalControl> {
+    settings_modal_focus_ring_for_tray(
+        tab,
+        voice_typing_subpage,
+        is_default_scale,
+        dictionary_ids,
+        crate::tray::is_supported(),
+    )
+}
+
+pub fn settings_modal_focus_ring_for_tray(
+    tab: SettingsTab,
+    voice_typing_subpage: VoiceTypingSubpage,
+    is_default_scale: bool,
+    dictionary_ids: &[i64],
+    show_close_to_tray: bool,
+) -> Vec<SettingsModalControl> {
     let mut ring = vec![
         SettingsModalControl::NavAppearance,
         SettingsModalControl::NavDictionary,
@@ -333,7 +349,9 @@ pub fn settings_modal_focus_ring(
             ring.push(SettingsModalControl::ScaleDec);
             ring.push(SettingsModalControl::ScaleInc);
             ring.push(SettingsModalControl::HideTabBarToggle);
-            ring.push(SettingsModalControl::CloseToTrayToggle);
+            if show_close_to_tray {
+                ring.push(SettingsModalControl::CloseToTrayToggle);
+            }
             ring.push(SettingsModalControl::ReduceMotionSystem);
             ring.push(SettingsModalControl::ReduceMotionOn);
             ring.push(SettingsModalControl::ReduceMotionOff);
@@ -495,25 +513,56 @@ mod tests {
             true,
             &[],
         );
+        let mut expected = vec![
+            SettingsModalControl::NavAppearance,
+            SettingsModalControl::NavDictionary,
+            SettingsModalControl::NavVoiceTyping,
+            SettingsModalControl::NavCalendar,
+            SettingsModalControl::NavBilling,
+            SettingsModalControl::NavUpdates,
+            SettingsModalControl::ThemeLight,
+            SettingsModalControl::ThemeDark,
+            SettingsModalControl::ScaleDec,
+            SettingsModalControl::ScaleInc,
+            SettingsModalControl::HideTabBarToggle,
+        ];
+        if crate::tray::is_supported() {
+            expected.push(SettingsModalControl::CloseToTrayToggle);
+        }
+        expected.extend([
+            SettingsModalControl::ReduceMotionSystem,
+            SettingsModalControl::ReduceMotionOn,
+            SettingsModalControl::ReduceMotionOff,
+        ]);
+        assert_eq!(ring, expected);
+    }
+
+    #[test]
+    fn settings_modal_appearance_ring_gates_close_to_tray_toggle() {
+        let with_tray = settings_modal_focus_ring_for_tray(
+            SettingsTab::Appearance,
+            VoiceTypingSubpage::Main,
+            true,
+            &[],
+            true,
+        );
+        assert!(with_tray.contains(&SettingsModalControl::CloseToTrayToggle));
+
+        let without_tray = settings_modal_focus_ring_for_tray(
+            SettingsTab::Appearance,
+            VoiceTypingSubpage::Main,
+            true,
+            &[],
+            false,
+        );
+        assert!(!without_tray.contains(&SettingsModalControl::CloseToTrayToggle));
+        let hide_idx = without_tray
+            .iter()
+            .position(|c| *c == SettingsModalControl::HideTabBarToggle)
+            .expect("HideTabBarToggle present");
         assert_eq!(
-            ring,
-            vec![
-                SettingsModalControl::NavAppearance,
-                SettingsModalControl::NavDictionary,
-                SettingsModalControl::NavVoiceTyping,
-                SettingsModalControl::NavCalendar,
-                SettingsModalControl::NavBilling,
-                SettingsModalControl::NavUpdates,
-                SettingsModalControl::ThemeLight,
-                SettingsModalControl::ThemeDark,
-                SettingsModalControl::ScaleDec,
-                SettingsModalControl::ScaleInc,
-                SettingsModalControl::HideTabBarToggle,
-                SettingsModalControl::CloseToTrayToggle,
-                SettingsModalControl::ReduceMotionSystem,
-                SettingsModalControl::ReduceMotionOn,
-                SettingsModalControl::ReduceMotionOff,
-            ]
+            without_tray[hide_idx + 1],
+            SettingsModalControl::ReduceMotionSystem
         );
     }
 }
