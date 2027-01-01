@@ -29,8 +29,10 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 KOMMA_BIN="${BIN_DIR}/komma"
 LLM_BIN="${BIN_DIR}/komma-llm"
+ENTITLEMENTS_PLIST="${REPO_ROOT}/assets/macos/entitlements.plist"
 if [[ ! -f "${KOMMA_BIN}" ]]; then echo "Missing ${KOMMA_BIN}" >&2; exit 1; fi
 if [[ ! -f "${LLM_BIN}" ]]; then echo "Missing ${LLM_BIN}" >&2; exit 1; fi
+if [[ ! -f "${ENTITLEMENTS_PLIST}" ]]; then echo "Missing ${ENTITLEMENTS_PLIST}" >&2; exit 1; fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -56,15 +58,70 @@ cp "${REPO_ROOT}/assets/macos/Info.plist" "${APP_DIR}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP_DIR}/Contents/Info.plist"
 
-# Code signing (real Developer ID if configured, otherwise free ad-hoc signing)
+# Code signing (inside-out; real Developer ID if configured, otherwise free ad-hoc signing)
+sign_target() {
+  local target="$1"
+  local entitlements="${2:-}"
+  local -a args=(--force)
+
+  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    args+=(--options runtime --timestamp)
+  fi
+  if [[ -n "${entitlements}" ]]; then
+    args+=(--entitlements "${entitlements}")
+  fi
+  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    args+=(--sign "${APPLE_SIGNING_IDENTITY}")
+  else
+    args+=(--sign -)
+  fi
+
+  codesign "${args[@]}" "${target}"
+}
+
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  echo "Signing Komma.app with Developer ID: ${APPLE_SIGNING_IDENTITY}"
-  codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}/Contents/MacOS/komma-llm"
-  codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}/Contents/MacOS/komma"
-  codesign --force --deep --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
+  echo "Signing Komma.app inside-out with Developer ID: ${APPLE_SIGNING_IDENTITY}"
 else
-  echo "No APPLE_SIGNING_IDENTITY set — applying free ad-hoc signature"
-  codesign --force --deep --sign - "${APP_DIR}"
+  echo "No APPLE_SIGNING_IDENTITY set — applying free ad-hoc signature inside-out"
+fi
+
+# 1. Sign nested framework libraries, binaries, and framework bundles first
+if [[ -d "${APP_DIR}/Contents/Frameworks" ]]; then
+  while IFS= read -r -d '' item; do
+    if [[ "${item}" == *.dylib || "${item}" == *.so || -x "${item}" ]]; then
+      sign_target "${item}"
+    fi
+  done < <(find "${APP_DIR}/Contents/Frameworks" -type f -print0)
+
+  while IFS= read -r -d '' framework; do
+    sign_target "${framework}"
+  done < <(find "${APP_DIR}/Contents/Frameworks" -depth -type d -name "*.framework" -print0)
+fi
+
+# 2. Sign sidecar dylibs in Contents/MacOS/
+shopt -s nullglob
+for dylib in "${APP_DIR}/Contents/MacOS/"*.dylib; do
+  sign_target "${dylib}"
+done
+shopt -u nullglob
+
+# 3. Sign sidecar worker binary
+sign_target "${APP_DIR}/Contents/MacOS/komma-llm"
+
+# 4. Sign main executable and app bundle last with audio-input entitlement
+sign_target "${APP_DIR}/Contents/MacOS/komma" "${ENTITLEMENTS_PLIST}"
+sign_target "${APP_DIR}" "${ENTITLEMENTS_PLIST}"
+
+# Verify signatures and embedded audio-input entitlement before creating archives
+echo "Verifying signatures and entitlements..."
+codesign --verify --strict "${APP_DIR}/Contents/MacOS/komma-llm"
+codesign --verify --strict "${APP_DIR}/Contents/MacOS/komma"
+codesign --verify --strict "${APP_DIR}"
+
+ENTITLEMENTS_OUT="$(codesign -d --entitlements - "${APP_DIR}")"
+if ! grep -Fq "com.apple.security.device.audio-input" <<< "${ENTITLEMENTS_OUT}"; then
+  echo "Error: Komma.app is missing required com.apple.security.device.audio-input entitlement." >&2
+  exit 1
 fi
 
 # 1. Auto-updater archive: Komma-macos-<arch>.tar.gz
