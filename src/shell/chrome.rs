@@ -19,6 +19,111 @@ pub const TOP_BAR_HEIGHT: f32 = 36.0;
 const TOP_BAR_BUTTON_SIZE: f32 = 24.0;
 const TOP_BAR_ICON_SIZE: f32 = 20.0;
 pub const TOP_BAR_CONTROL_CLUSTER_WIDTH: f32 = 86.0;
+pub const TOP_BAR_LEFT_PADDING_COMPACT: f32 = 6.0;
+/// Extra design-time left inset (in `rem(...)` units) reserved for macOS traffic
+/// lights in windowed mode: `(6.0 + 62.0) * 1.15 = 78.2px` at 100% UI scale.
+pub const MACOS_LEFT_INSET_REM: f32 = 62.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const MACOS_TRAFFIC_LIGHT_X: f32 = 12.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT: f32 = 16.0;
+pub const WINDOW_CONTROL_BUTTON_WIDTH: f32 = 46.0;
+pub const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_CONTROL_BUTTON_WIDTH * 3.0;
+const LEFT_FADE_W: f32 = 48.0;
+const RIGHT_FADE_W: f32 = 48.0;
+const RIGHT_FADE_DRAG_W: f32 = RIGHT_FADE_W * 0.6;
+const SIDEBAR_DIVIDER_FADE_SPAN: f32 = 16.0;
+
+/// Compute the macOS traffic-light origin so the 16pt native buttons sit vertically
+/// centered inside the scaled `TOP_BAR_HEIGHT` (`41.4 * ui_scale` px) titlebar.
+///
+/// `gpui_macos` sizes the titlebar container to
+/// `button_height + 2.0 * traffic_light_position.y`, so setting
+/// `y = (top_bar_height_px - button_height) / 2.0` centers the traffic lights.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_traffic_light_position(ui_scale: f32) -> gpui::Point<gpui::Pixels> {
+    let rem_size = 18.4 * ui_scale;
+    let top_bar_height_px = TOP_BAR_HEIGHT * (rem_size / 16.0);
+    let y = ((top_bar_height_px - MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT) / 2.0).max(0.0);
+    gpui::point(px(MACOS_TRAFFIC_LIGHT_X), px(y))
+}
+
+#[inline]
+pub fn top_bar_left_extra_inset_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
+    if is_macos && !is_fullscreen {
+        MACOS_LEFT_INSET_REM
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub fn top_bar_left_padding_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
+    TOP_BAR_LEFT_PADDING_COMPACT + top_bar_left_extra_inset_for_platform(is_macos, is_fullscreen)
+}
+
+#[inline]
+pub fn top_bar_left_padding(is_fullscreen: bool) -> f32 {
+    top_bar_left_padding_for_platform(cfg!(target_os = "macos"), is_fullscreen)
+}
+
+#[inline]
+pub fn top_bar_control_cluster_width_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
+    TOP_BAR_CONTROL_CLUSTER_WIDTH + top_bar_left_extra_inset_for_platform(is_macos, is_fullscreen)
+}
+
+#[inline]
+pub fn top_bar_control_cluster_width(is_fullscreen: bool) -> f32 {
+    top_bar_control_cluster_width_for_platform(cfg!(target_os = "macos"), is_fullscreen)
+}
+
+#[inline]
+pub fn right_window_controls_width_for_platform(is_macos: bool) -> f32 {
+    if is_macos {
+        0.0
+    } else {
+        WINDOW_CONTROLS_WIDTH
+    }
+}
+
+#[inline]
+pub fn right_window_controls_width() -> f32 {
+    right_window_controls_width_for_platform(cfg!(target_os = "macos"))
+}
+
+/// Opacity for the `priority(805)` vertical sidebar divider in `TopBar`.
+/// Returns `0.0` until the sliding sidebar edge clears the left toolbar cluster
+/// (and macOS traffic lights), then ramps smoothly to `sidebar_progress`.
+#[inline]
+pub fn sidebar_divider_alpha(
+    sidebar_width_px: f32,
+    sidebar_progress: f32,
+    cluster_width_px: f32,
+    scale: f32,
+) -> f32 {
+    let sp = sidebar_progress.clamp(0.0, 1.0);
+    if sp <= 0.01 || sidebar_width_px <= cluster_width_px {
+        return 0.0;
+    }
+    let fade_span = (SIDEBAR_DIVIDER_FADE_SPAN * scale).max(1.0);
+    let clear_t = ((sidebar_width_px - cluster_width_px) / fade_span).clamp(0.0, 1.0);
+    sp * clear_t
+}
+
+#[inline]
+fn dragged_tab_overflows_fades(
+    vis_left: f32,
+    tab_width: f32,
+    tab_vp_w: f32,
+    ui_scale: f32,
+) -> (bool, bool) {
+    let left_fade_px = LEFT_FADE_W * ui_scale;
+    let right_fade_px = RIGHT_FADE_W * ui_scale;
+    (
+        vis_left < left_fade_px,
+        vis_left + tab_width > tab_vp_w - right_fade_px,
+    )
+}
 
 const MENU_ICON: &[u8] =
     br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -234,9 +339,12 @@ impl gpui::RenderOnce for TopBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
         let scale = window.rem_size().as_f32() / 16.0;
+        let is_fullscreen = window.is_fullscreen();
+        let left_padding = top_bar_left_padding(is_fullscreen);
+        let cluster_width_px = top_bar_control_cluster_width(is_fullscreen) * scale;
 
-        let _ = scale;
         let sp = self.sidebar_progress.clamp(0.0, 1.0);
+        let divider_alpha = sidebar_divider_alpha(self.sidebar_width, sp, cluster_width_px, scale);
         let hide_tabs = self.hide_tab_bar;
         let top_bg = if hide_tabs { t.bg_canvas } else { t.bg_sunken };
         let left_cluster_bg = if hide_tabs {
@@ -245,7 +353,7 @@ impl gpui::RenderOnce for TopBar {
             t.bg_sunken
         };
 
-        div()
+        let top_bar = div()
             .id("top-bar")
             .w_full()
             .h(rem(TOP_BAR_HEIGHT))
@@ -294,7 +402,7 @@ impl gpui::RenderOnce for TopBar {
                         .relative()
                         .h_full()
                         .min_w(px(self.sidebar_width.max(0.)))
-                        .pl(rem(6.))
+                        .pl(rem(left_padding))
                         .pt(px(2.))
                         .flex_shrink_0()
                         .flex()
@@ -365,7 +473,8 @@ impl gpui::RenderOnce for TopBar {
             )
             // Vertical line connecting the sidebar/canvas border straight to the top edge of the
             // window (priority 805 > 800 so it paints cleanly over the left cluster's bottom border).
-            .when(sp > 0.01, |el| {
+            // Clamped/faded until the sidebar clears the left toolbar cluster & macOS traffic lights.
+            .when(divider_alpha > 0.01, |el| {
                 el.child(
                     deferred(
                         div()
@@ -374,7 +483,7 @@ impl gpui::RenderOnce for TopBar {
                             .bottom_0()
                             .left(px((self.sidebar_width - 1.0).max(0.)))
                             .w(px(1.))
-                            .bg(rgba(with_alpha(t.border_color, sp))),
+                            .bg(rgba(with_alpha(t.border_color, divider_alpha))),
                     )
                     .with_priority(805),
                 )
@@ -397,8 +506,17 @@ impl gpui::RenderOnce for TopBar {
                         .h_full()
                         .window_control_area(WindowControlArea::Drag),
                 )
-            })
-            .child(render_window_controls(t, hide_tabs, window.is_maximized(), cx))
+            });
+
+        #[cfg(not(target_os = "macos"))]
+        let top_bar = top_bar.child(render_window_controls(
+            t,
+            hide_tabs,
+            window.is_maximized(),
+            cx,
+        ));
+
+        top_bar
     }
 }
 
@@ -598,6 +716,7 @@ fn render_settings_button(
         .into_any_element()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn render_window_controls(
     t: crate::theme::Theme,
     hide_tab_bar: bool,
@@ -612,7 +731,7 @@ fn render_window_controls(
      -> AnyElement {
         let el = div()
             .id(id)
-            .w(rem(46.))
+            .w(rem(WINDOW_CONTROL_BUTTON_WIDTH))
             .h_full()
             .occlude()
             .window_control_area(area)
@@ -665,7 +784,7 @@ fn render_window_controls(
     div()
         .relative()
         .flex_shrink_0()
-        .w(rem(46.0 * 3.0))
+        .w(rem(WINDOW_CONTROLS_WIDTH))
         .h_full()
         .child(
             deferred(
@@ -730,6 +849,10 @@ impl gpui::RenderOnce for TabBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
         const DRAG_GAP_W: f32 = 64.0;
+        let ui_scale = window.rem_size().as_f32() / 16.0;
+        let is_fullscreen = window.is_fullscreen();
+        let cluster_w = top_bar_control_cluster_width(is_fullscreen);
+        let right_ctrl_w = right_window_controls_width();
         let root_for_scroll = self.root.clone();
         let root_for_move = self.root.clone();
         let root_for_up = self.root.clone();
@@ -756,7 +879,7 @@ impl gpui::RenderOnce for TabBar {
                     s.tab_scroll_offset,
                     s.tab_reorder,
                     s.tab_slide_offsets.clone(),
-                    s.left_occupancy(),
+                    s.left_occupancy(is_fullscreen),
                     s.total_tabs_width(),
                     s.tab_widths.clone(),
                     s.tab_viewport_width.clone(),
@@ -787,17 +910,14 @@ impl gpui::RenderOnce for TabBar {
             measured_vp_w
         } else {
             (window.viewport_size().width.as_f32()
-                - left_occ.max(TOP_BAR_CONTROL_CLUSTER_WIDTH)
-                - 138.0
-                - DRAG_GAP_W
-                - 80.0)
+                - left_occ.max(cluster_w) * ui_scale
+                - right_ctrl_w * ui_scale
+                - DRAG_GAP_W * ui_scale
+                - 80.0 * ui_scale)
                 .max(120.0)
         };
         let max_scroll = (total_tabs_w - tab_vp_w).max(0.0);
         let scroll_offset = tab_scroll_offset.clamp(0.0, max_scroll);
-        const RIGHT_FADE_W: f32 = 48.0;
-        const RIGHT_FADE_DRAG_W: f32 = RIGHT_FADE_W * 0.6;
-        const LEFT_FADE_W: f32 = 48.0;
 
         let (dragged_overflows_left, dragged_overflows_right) = match tab_reorder {
             Some(d) if d.active => {
@@ -813,7 +933,7 @@ impl gpui::RenderOnce for TabBar {
                     left_x += w;
                 }
                 if let Some((vis_left, w)) = found {
-                    (vis_left < LEFT_FADE_W, vis_left + w > tab_vp_w - RIGHT_FADE_W)
+                    dragged_tab_overflows_fades(vis_left, w, tab_vp_w, ui_scale)
                 } else {
                     (false, false)
                 }
@@ -838,7 +958,6 @@ impl gpui::RenderOnce for TabBar {
                 0.0
             }
         };
-        let ui_scale = window.rem_size().as_f32() / 16.0;
         let curve_px = (FOLDER_RADIUS * ui_scale).round();
         let vp_width_ref = tab_viewport_width.clone();
 
@@ -1587,5 +1706,115 @@ impl gpui::RenderOnce for TabBar {
                         .with_priority(750),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_traffic_lights_center_vertically_at_all_scales() {
+        for ui_scale in [0.85_f32, 1.0, 1.25, 1.5] {
+            let pos = macos_traffic_light_position(ui_scale);
+            let top_bar_px = TOP_BAR_HEIGHT * (18.4 * ui_scale / 16.0);
+            let expected_y = (top_bar_px - MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT) / 2.0;
+            assert!((f32::from(pos.x) - MACOS_TRAFFIC_LIGHT_X).abs() < 1e-4);
+            assert!((f32::from(pos.y) - expected_y).abs() < 1e-4);
+            // gpui_macos titlebar container height = button_height + 2 * y == top_bar_px
+            let container_h = MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT + 2.0 * f32::from(pos.y);
+            assert!((container_h - top_bar_px).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn macos_left_inset_applies_in_windowed_and_collapses_in_fullscreen() {
+        let windowed_pad = top_bar_left_padding_for_platform(true, false);
+        let fullscreen_pad = top_bar_left_padding_for_platform(true, true);
+        let other_os_pad = top_bar_left_padding_for_platform(false, false);
+
+        // At 100% UI scale (rem_size = 18.4 => scale = 1.15), windowed padding is ~78px.
+        let windowed_px_100 = windowed_pad * 1.15;
+        assert!((windowed_px_100 - 78.2).abs() < 0.05);
+        assert_eq!(fullscreen_pad, TOP_BAR_LEFT_PADDING_COMPACT);
+        assert_eq!(other_os_pad, TOP_BAR_LEFT_PADDING_COMPACT);
+
+        assert_eq!(
+            top_bar_control_cluster_width_for_platform(true, false),
+            TOP_BAR_CONTROL_CLUSTER_WIDTH + MACOS_LEFT_INSET_REM
+        );
+        assert_eq!(
+            top_bar_control_cluster_width_for_platform(true, true),
+            TOP_BAR_CONTROL_CLUSTER_WIDTH
+        );
+        assert_eq!(
+            top_bar_control_cluster_width_for_platform(false, false),
+            TOP_BAR_CONTROL_CLUSTER_WIDTH
+        );
+    }
+
+    #[test]
+    fn right_window_controls_width_omitted_on_macos_only() {
+        assert_eq!(right_window_controls_width_for_platform(true), 0.0);
+        assert_eq!(
+            right_window_controls_width_for_platform(false),
+            WINDOW_CONTROLS_WIDTH
+        );
+        assert!((WINDOW_CONTROLS_WIDTH * 1.15 - 158.7).abs() < 0.05);
+    }
+
+    #[test]
+    fn sidebar_divider_alpha_never_paints_over_left_cluster_or_traffic_lights() {
+        let scale = 1.15_f32;
+        let cluster_px = top_bar_control_cluster_width_for_platform(true, false) * scale;
+        let full_sidebar_px = 224.0 * scale;
+
+        // While sidebar edge is within traffic lights or toolbar buttons, divider stays hidden.
+        for frac in [0.0_f32, 0.1, 0.25, 0.5, 0.65] {
+            let sw = full_sidebar_px * frac;
+            if sw <= cluster_px {
+                assert_eq!(sidebar_divider_alpha(sw, frac, cluster_px, scale), 0.0);
+            }
+        }
+        assert_eq!(sidebar_divider_alpha(cluster_px, 0.66, cluster_px, scale), 0.0);
+
+        // Once past the cluster + fade span, divider reaches sidebar_progress (and 1.0 when open).
+        let mid_alpha = sidebar_divider_alpha(cluster_px + 8.0 * scale, 0.8, cluster_px, scale);
+        assert!(mid_alpha > 0.0 && mid_alpha < 0.8);
+        assert!(
+            (sidebar_divider_alpha(full_sidebar_px, 1.0, cluster_px, scale) - 1.0).abs() < 1e-5
+        );
+    }
+
+    #[test]
+    fn dragged_tab_fade_overflow_scales_with_ui_scale() {
+        let vp_w = 600.0_f32;
+        for scale_factor in [1.0_f32, 1.25, 1.5] {
+            let ui_scale = 1.15 * scale_factor;
+            let left_fade_px = LEFT_FADE_W * ui_scale;
+            let right_fade_px = RIGHT_FADE_W * ui_scale;
+
+            // Just inside the left fade threshold triggers left overflow; just outside does not.
+            assert_eq!(
+                dragged_tab_overflows_fades(left_fade_px - 1.0, 120.0, vp_w, ui_scale),
+                (true, false)
+            );
+            assert_eq!(
+                dragged_tab_overflows_fades(left_fade_px + 1.0, 120.0, vp_w, ui_scale),
+                (false, false)
+            );
+
+            // Just past the right fade threshold triggers right overflow; just inside does not.
+            let right_edge_just_over = vp_w - right_fade_px + 1.0;
+            assert_eq!(
+                dragged_tab_overflows_fades(right_edge_just_over - 120.0, 120.0, vp_w, ui_scale),
+                (false, true)
+            );
+            let right_edge_just_under = vp_w - right_fade_px - 1.0;
+            assert_eq!(
+                dragged_tab_overflows_fades(right_edge_just_under - 120.0, 120.0, vp_w, ui_scale),
+                (false, false)
+            );
+        }
     }
 }

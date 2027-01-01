@@ -7,12 +7,22 @@ use gpui::{
 };
 
 use super::ClickableControl;
-use super::chrome::TOP_BAR_HEIGHT;
+use super::chrome::{TOP_BAR_HEIGHT, top_bar_left_extra_inset_for_platform};
 use super::menu::{Menu, MenuItem, default_menus};
 use super::root::RootView;
 use crate::theme::{Theme, WEIGHT_MEDIUM, rem, with_alpha};
 
 pub const MENU_LEFT: f32 = 34.0;
+
+#[inline]
+pub fn app_menu_left_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
+    MENU_LEFT + top_bar_left_extra_inset_for_platform(is_macos, is_fullscreen)
+}
+
+#[inline]
+pub fn app_menu_left(is_fullscreen: bool) -> f32 {
+    app_menu_left_for_platform(cfg!(target_os = "macos"), is_fullscreen)
+}
 pub const PANEL_WIDTH: f32 = 200.0;
 pub const SUBMENU_WIDTH: f32 = 232.0;
 pub const ENTRY_HEIGHT: f32 = 24.0;
@@ -35,6 +45,7 @@ pub struct AppMenu {
     pub animation: f32,
     pub focused_menu: Option<usize>,
     pub focused_submenu_item: Option<usize>,
+    pub menu_left: f32,
 }
 
 impl RenderOnce for AppMenu {
@@ -46,7 +57,7 @@ impl RenderOnce for AppMenu {
         div()
             .absolute()
             .top(rem(TOP_BAR_HEIGHT + 2.0))
-            .left(rem(MENU_LEFT))
+            .left(rem(self.menu_left))
             .child(self.render_panel(&menus, t, opacity, cx))
             .children(
                 self.active
@@ -102,6 +113,7 @@ impl AppMenu {
         let is_active = self.active == Some(index);
         let is_focused = self.focused_menu == Some(index) && self.focused_submenu_item.is_none();
         let root = self.root.clone();
+        let menu_left = self.menu_left;
 
         let hov = root
             .upgrade()
@@ -128,6 +140,7 @@ impl AppMenu {
             .bg(rgba(bg))
             .on_hover(move |hovered, window, cx| {
                 let cursor = window.mouse_position();
+                let scale = window.rem_size().as_f32() / 16.0;
                 let fade_target = if *hovered { 1.0 } else { 0.0 };
                 let mut suppressed = false;
                 let _ = root.update(cx, |root, cx| {
@@ -144,7 +157,7 @@ impl AppMenu {
                         return;
                     }
                     if let Some(active) = root.active_menu {
-                        if cursor_in_safe_triangle(Some(active), cursor)
+                        if cursor_in_safe_triangle(Some(active), cursor, menu_left, scale)
                             && moving_toward_submenu(&root.cursor_velocity())
                         {
                             suppressed = true;
@@ -343,7 +356,12 @@ fn submenu_placement(index: usize, menu: &Menu) -> SubmenuPlacement {
     }
 }
 
-fn cursor_in_safe_triangle(active: Option<usize>, cursor: Point<gpui::Pixels>) -> bool {
+fn cursor_in_safe_triangle(
+    active: Option<usize>,
+    cursor: Point<gpui::Pixels>,
+    menu_left: f32,
+    scale: f32,
+) -> bool {
     let Some(active) = active else {
         return false;
     };
@@ -353,15 +371,16 @@ fn cursor_in_safe_triangle(active: Option<usize>, cursor: Point<gpui::Pixels>) -
     };
     let placement = submenu_placement(active, menu);
 
-    let row_cy = TOP_BAR_HEIGHT + placement.rel_top + ENTRY_HEIGHT / 2.;
-    let m = point(px(MENU_LEFT + PANEL_WIDTH / 2.), px(row_cy));
+    let menu_top = TOP_BAR_HEIGHT + 2.0;
+    let row_cy = (menu_top + placement.rel_top + ENTRY_HEIGHT / 2.) * scale;
+    let m = point(px((menu_left + PANEL_WIDTH / 2.) * scale), px(row_cy));
     let rb = point(
-        px(MENU_LEFT + PANEL_WIDTH),
-        px(TOP_BAR_HEIGHT + placement.rel_top + ENTRY_HEIGHT),
+        px((menu_left + PANEL_WIDTH) * scale),
+        px((menu_top + placement.rel_top + ENTRY_HEIGHT) * scale),
     );
     let sb = point(
-        px(MENU_LEFT + PANEL_WIDTH - SUBMENU_OVERLAP),
-        px(TOP_BAR_HEIGHT + placement.rel_top + placement.height),
+        px((menu_left + PANEL_WIDTH - SUBMENU_OVERLAP) * scale),
+        px((menu_top + placement.rel_top + placement.height) * scale),
     );
 
     point_in_triangle(cursor, m, rb, sb)
@@ -395,4 +414,57 @@ fn point_in_triangle(
 
     const TOL: f32 = 0.04;
     l1 >= -TOL && l2 >= -TOL && l3 >= -TOL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::chrome::MACOS_LEFT_INSET_REM;
+
+    #[test]
+    fn app_menu_left_tracks_macos_inset_and_fullscreen() {
+        assert_eq!(app_menu_left_for_platform(false, false), MENU_LEFT);
+        assert_eq!(app_menu_left_for_platform(false, true), MENU_LEFT);
+        assert_eq!(
+            app_menu_left_for_platform(true, false),
+            MENU_LEFT + MACOS_LEFT_INSET_REM
+        );
+        assert_eq!(app_menu_left_for_platform(true, true), MENU_LEFT);
+    }
+
+    #[test]
+    fn safe_triangle_tracks_dynamic_menu_left_and_ui_scale() {
+        let menus = default_menus();
+        let placement = submenu_placement(0, &menus[0]);
+        let menu_top = TOP_BAR_HEIGHT + 2.0;
+
+        for (is_macos, is_fullscreen) in [(false, false), (true, false), (true, true)] {
+            let menu_left = app_menu_left_for_platform(is_macos, is_fullscreen);
+            for scale_factor in [1.0_f32, 1.25, 1.5] {
+                let scale = 1.15 * scale_factor;
+                // Centroid of the safe triangle (m, rb, sb) must always be inside.
+                let mx = (menu_left + PANEL_WIDTH / 2.0) * scale;
+                let my = (menu_top + placement.rel_top + ENTRY_HEIGHT / 2.0) * scale;
+                let rbx = (menu_left + PANEL_WIDTH) * scale;
+                let rby = (menu_top + placement.rel_top + ENTRY_HEIGHT) * scale;
+                let sbx = (menu_left + PANEL_WIDTH - SUBMENU_OVERLAP) * scale;
+                let sby = (menu_top + placement.rel_top + placement.height) * scale;
+
+                let centroid = point(px((mx + rbx + sbx) / 3.0), px((my + rby + sby) / 3.0));
+                assert!(
+                    cursor_in_safe_triangle(Some(0), centroid, menu_left, scale),
+                    "centroid should be inside safe triangle for macos={is_macos} fs={is_fullscreen} scale={scale_factor}"
+                );
+
+                // A point far to the left of the shifted menu must be outside.
+                let left_outside = point(px(menu_left * scale - 20.0), px(my));
+                assert!(!cursor_in_safe_triangle(
+                    Some(0),
+                    left_outside,
+                    menu_left,
+                    scale
+                ));
+            }
+        }
+    }
 }
