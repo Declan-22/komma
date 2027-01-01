@@ -1835,6 +1835,8 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
     let _ = fs::remove_dir_all(&stage_dir);
     let _ = fs::remove_file(archive_path);
 
+    refresh_macos_bundle_registration(&app_bundle);
+
     let pid = std::process::id().to_string();
     Command::new("/bin/sh")
         .arg("-c")
@@ -1846,6 +1848,68 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
         .map_err(|e| format!("Updated successfully, but could not relaunch: {e}"))?;
 
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_TOUCH_PATH: &str = "/usr/bin/touch";
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+#[cfg(any(target_os = "macos", test))]
+fn refresh_macos_bundle_registration_with_runner<F>(
+    app_bundle: &Path,
+    mut run_command: F,
+) -> Vec<String>
+where
+    F: FnMut(&str, &[std::ffi::OsString]) -> Result<bool, String>,
+{
+    let mut warnings = Vec::new();
+    let steps: [(&str, &str, Vec<std::ffi::OsString>); 2] = [
+        (
+            "touch",
+            MACOS_TOUCH_PATH,
+            vec![app_bundle.as_os_str().to_os_string()],
+        ),
+        (
+            "lsregister",
+            MACOS_LSREGISTER_PATH,
+            vec![
+                std::ffi::OsString::from("-f"),
+                app_bundle.as_os_str().to_os_string(),
+            ],
+        ),
+    ];
+
+    for (label, program, args) in &steps {
+        match run_command(program, args) {
+            Ok(true) => {}
+            Ok(false) => warnings.push(format!(
+                "best-effort macOS bundle refresh ({label}) exited with non-zero status for {}",
+                app_bundle.display()
+            )),
+            Err(err) => warnings.push(format!(
+                "best-effort macOS bundle refresh ({label}) failed for {}: {err}",
+                app_bundle.display()
+            )),
+        }
+    }
+
+    warnings
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_macos_bundle_registration(app_bundle: &Path) {
+    let warnings = refresh_macos_bundle_registration_with_runner(app_bundle, |program, args| {
+        Command::new(program)
+            .args(args)
+            .status()
+            .map(|status| status.success())
+            .map_err(|e| e.to_string())
+    });
+    for warning in warnings {
+        eprintln!("[komma::updater] {warning}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -4339,5 +4403,190 @@ TeamIdentifier=ABC123DEF4
 
         set_status(UpdateStatus::Idle);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn macos_bundle_refresh_invokes_touch_and_lsregister_f() {
+        let bundle = Path::new("/Applications/Komma.app");
+        let mut calls: Vec<(String, Vec<std::ffi::OsString>)> = Vec::new();
+
+        let warnings = refresh_macos_bundle_registration_with_runner(bundle, |program, args| {
+            calls.push((program.to_string(), args.to_vec()));
+            Ok(true)
+        });
+
+        assert!(warnings.is_empty(), "expected no warnings, got {warnings:?}");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, MACOS_TOUCH_PATH);
+        assert_eq!(calls[0].1, vec![std::ffi::OsString::from("/Applications/Komma.app")]);
+        assert_eq!(calls[1].0, MACOS_LSREGISTER_PATH);
+        assert_eq!(
+            calls[1].1,
+            vec![
+                std::ffi::OsString::from("-f"),
+                std::ffi::OsString::from("/Applications/Komma.app"),
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_bundle_refresh_handles_failures_non_fatally() {
+        let bundle = Path::new("/Applications/Komma.app");
+
+        // touch spawn error must not prevent lsregister from running
+        let mut called = Vec::new();
+        let warnings = refresh_macos_bundle_registration_with_runner(bundle, |program, _| {
+            called.push(program.to_string());
+            if program == MACOS_TOUCH_PATH {
+                Err("permission denied".to_string())
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(called, vec![MACOS_TOUCH_PATH, MACOS_LSREGISTER_PATH]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("touch"));
+        assert!(warnings[0].contains("permission denied"));
+
+        // non-zero touch and failing lsregister both produce warnings without panicking
+        let mut called_both = Vec::new();
+        let warnings = refresh_macos_bundle_registration_with_runner(bundle, |program, _| {
+            called_both.push(program.to_string());
+            if program == MACOS_TOUCH_PATH {
+                Ok(false)
+            } else {
+                Err("lsregister missing".to_string())
+            }
+        });
+        assert_eq!(called_both, vec![MACOS_TOUCH_PATH, MACOS_LSREGISTER_PATH]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("touch"));
+        assert!(warnings[1].contains("lsregister"));
+
+        // non-zero lsregister alone produces a single warning
+        let warnings = refresh_macos_bundle_registration_with_runner(bundle, |program, _| {
+            Ok(program == MACOS_TOUCH_PATH)
+        });
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("lsregister"));
+    }
+
+    #[test]
+    fn macos_icns_has_toc_icnv_and_rgba_png_chunks_without_icp6() {
+        let icns = include_bytes!("../assets/icons/komma.icns");
+        assert!(icns.len() >= 8, "komma.icns is too short");
+        assert_eq!(&icns[0..4], b"icns", "missing icns magic header");
+        let declared_len = u32::from_be_bytes(icns[4..8].try_into().unwrap()) as usize;
+        assert_eq!(declared_len, icns.len(), "icns header length mismatch");
+
+        let mut pos = 8usize;
+        let mut has_toc = false;
+        let mut has_icnv = false;
+        let mut toc_entries: Vec<([u8; 4], u32)> = Vec::new();
+        let mut icon_entries: Vec<([u8; 4], u32)> = Vec::new();
+
+        while pos < icns.len() {
+            assert!(pos + 8 <= icns.len(), "truncated icns chunk header at {pos}");
+            let chunk_type: [u8; 4] = icns[pos..pos + 4].try_into().unwrap();
+            let chunk_len = u32::from_be_bytes(icns[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            assert!(chunk_len >= 8 && pos + chunk_len <= icns.len(), "invalid chunk length");
+            let payload = &icns[pos + 8..pos + chunk_len];
+
+            match &chunk_type {
+                b"TOC " => {
+                    has_toc = true;
+                    assert_eq!(payload.len() % 8, 0, "TOC payload must be 8-byte entries");
+                    for entry in payload.chunks_exact(8) {
+                        let etype: [u8; 4] = entry[0..4].try_into().unwrap();
+                        let elen = u32::from_be_bytes(entry[4..8].try_into().unwrap());
+                        toc_entries.push((etype, elen));
+                    }
+                }
+                b"icnV" => {
+                    has_icnv = true;
+                    assert_eq!(payload.len(), 4, "icnV payload must be a 4-byte float");
+                }
+                b"icp6" => {
+                    panic!("komma.icns must not contain non-standard icp6 chunk");
+                }
+                _ => {
+                    icon_entries.push((chunk_type, chunk_len as u32));
+                    assert!(
+                        payload.len() >= 29 && &payload[0..8] == b"\x89PNG\r\n\x1a\n",
+                        "chunk {:?} must be a PNG",
+                        std::str::from_utf8(&chunk_type)
+                    );
+                    assert_eq!(&payload[12..16], b"IHDR");
+                    let bit_depth = payload[24];
+                    let color_type = payload[25];
+                    assert_eq!(
+                        (bit_depth, color_type),
+                        (8, 6),
+                        "chunk {:?} must be 8-bit RGBA (color_type=6), got bit_depth={bit_depth} color_type={color_type}",
+                        std::str::from_utf8(&chunk_type)
+                    );
+                }
+            }
+
+            pos += chunk_len;
+        }
+
+        assert!(has_toc, "komma.icns must contain a TOC chunk");
+        assert!(has_icnv, "komma.icns must contain an icnV chunk");
+        assert_eq!(
+            toc_entries, icon_entries,
+            "TOC entries must match icon chunks in komma.icns"
+        );
+        let expected_types: [&[u8; 4]; 10] = [
+            b"icp4", b"icp5", b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12", b"ic13",
+            b"ic14",
+        ];
+        for expected in expected_types {
+            assert!(
+                icon_entries.iter().any(|(t, _)| t == expected),
+                "missing expected chunk {:?}",
+                std::str::from_utf8(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn macos_bundle_metadata_and_packaging_script_are_configured() {
+        let plist = include_str!("../assets/macos/Info.plist");
+        assert!(
+            plist.contains("<key>CFBundleIconFile</key>\n    <string>komma</string>"),
+            "CFBundleIconFile must be set to komma without .icns extension"
+        );
+        assert!(
+            !plist.contains("<string>komma.icns</string>"),
+            "CFBundleIconFile must not include .icns extension"
+        );
+        assert!(
+            plist.contains("<key>CFBundleSignature</key>\n    <string>????</string>"),
+            "Info.plist must declare CFBundleSignature as ????"
+        );
+        assert!(
+            plist.contains("<key>LSMinimumSystemVersion</key>\n    <string>13.4</string>"),
+            "Info.plist must declare LSMinimumSystemVersion as 13.4"
+        );
+
+        let pkg = include_str!("../packaging/macos/package.sh");
+        let iconutil_pos = pkg
+            .find("iconutil -c icns")
+            .expect("package.sh must compile komma.icns using iconutil -c icns");
+        let pkginfo_pos = pkg
+            .find("printf 'APPL????' > \"${APP_DIR}/Contents/PkgInfo\"")
+            .expect("package.sh must write APPL???? to Contents/PkgInfo without a newline");
+        let codesign_pos = pkg
+            .find("sign_target \"${APP_DIR}/Contents/MacOS/komma\"")
+            .expect("package.sh must run codesign");
+        assert!(
+            iconutil_pos < codesign_pos,
+            "iconutil must run before codesign"
+        );
+        assert!(
+            pkginfo_pos < codesign_pos,
+            "Contents/PkgInfo must be written before codesign"
+        );
     }
 }
