@@ -1188,7 +1188,14 @@ fn download_and_verify_asset(
     Ok(final_path)
 }
 
+#[cfg(test)]
+static TEST_VERIFY_SHA256_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn verify_staged_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), String> {
+    #[cfg(test)]
+    TEST_VERIFY_SHA256_CALLS.fetch_add(1, Ordering::SeqCst);
+
     if !is_valid_sha256_hex(expected_sha256) {
         return Err("Missing valid expected SHA-256 checksum for staged update.".into());
     }
@@ -1257,14 +1264,6 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
         }
     }
 
-    if let Err(err) = verify_staged_file_sha256(&staged_path, &expected_sha256) {
-        let _ = fs::remove_file(&staged_path);
-        set_status(UpdateStatus::Error(format!(
-            "Failed to install v{version}: {err}"
-        )));
-        return Err(err);
-    }
-
     let res = apply_platform_update(&staged_path, &expected_sha256);
     if let Err(ref err) = res {
         set_status(UpdateStatus::Error(format!(
@@ -1278,7 +1277,10 @@ pub fn apply_update_and_relaunch() -> Result<(), String> {
 fn apply_platform_update(installer_path: &Path, expected_sha256: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
-    verify_staged_file_sha256(installer_path, expected_sha256)?;
+    if let Err(e) = verify_staged_file_sha256(installer_path, expected_sha256) {
+        let _ = fs::remove_file(installer_path);
+        return Err(e);
+    }
     if !allow_unsigned_updates_debug() {
         windows_authenticode::verify_file_signature(installer_path, EXPECTED_WINDOWS_PUBLISHER)?;
     }
@@ -1782,6 +1784,7 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
     })?;
 
     if let Err(e) = verify_staged_file_sha256(archive_path, expected_sha256) {
+        let _ = fs::remove_file(archive_path);
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(e);
     }
@@ -1956,6 +1959,7 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
     // Re-verify the manifest-bound SHA-256 immediately before extraction to prevent local
     // tampering of the staged archive between download and apply.
     if let Err(e) = verify_staged_file_sha256(archive_path, expected_sha256) {
+        let _ = fs::remove_file(archive_path);
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(e);
     }
@@ -4266,5 +4270,74 @@ TeamIdentifier=ABC123DEF4
 
         // Restore Idle status for subsequent tests.
         set_status(UpdateStatus::Idle);
+    }
+
+    #[test]
+    fn apply_update_verifies_sha256_once_and_cleans_up_tampered_file() {
+        let _lock = TEST_GLOBAL_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "komma-updater-single-sha256-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        // 1. Valid checksum (non-tar payload so extraction fails cleanly without modifying binaries)
+        // must invoke verify_staged_file_sha256 exactly once.
+        let valid_archive = temp_dir.join("valid-non-tar.tar.gz");
+        fs::write(&valid_archive, b"not-a-real-tar-archive").expect("write valid archive");
+        let valid_sha = file_sha256_hex(&valid_archive).expect("hash valid archive");
+
+        mark_ready(
+            "99.3.0".into(),
+            "Single SHA-256 pass test".into(),
+            "2026-12-31T00:00:00Z".into(),
+            valid_archive.clone(),
+            valid_sha,
+        );
+
+        TEST_VERIFY_SHA256_CALLS.store(0, Ordering::SeqCst);
+        let res = apply_update_and_relaunch();
+        assert!(res.is_err(), "non-tar archive should fail during extraction");
+        assert_eq!(
+            TEST_VERIFY_SHA256_CALLS.load(Ordering::SeqCst),
+            1,
+            "apply_update_and_relaunch must hash the staged archive exactly once"
+        );
+
+        // 2. Tampered archive must invoke verify_staged_file_sha256 once, delete the tampered file,
+        // and transition status to Error.
+        let tampered_archive = temp_dir.join("tampered.tar.gz");
+        fs::write(&tampered_archive, b"tampered-bytes").expect("write tampered archive");
+        let wrong_sha = "a".repeat(64);
+
+        mark_ready(
+            "99.3.1".into(),
+            "Tampered cleanup test".into(),
+            "2026-12-31T00:00:00Z".into(),
+            tampered_archive.clone(),
+            wrong_sha,
+        );
+
+        TEST_VERIFY_SHA256_CALLS.store(0, Ordering::SeqCst);
+        let res = apply_update_and_relaunch();
+        assert!(res.is_err(), "tampered archive must be rejected");
+        assert_eq!(
+            TEST_VERIFY_SHA256_CALLS.load(Ordering::SeqCst),
+            1,
+            "tampered archive verification must hash the staged archive exactly once"
+        );
+        assert!(
+            !tampered_archive.exists(),
+            "tampered staged archive must be deleted when SHA-256 verification fails"
+        );
+        assert!(matches!(snapshot().status, UpdateStatus::Error(_)));
+
+        set_status(UpdateStatus::Idle);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
