@@ -60,10 +60,16 @@ case "${UNAME_ARCH}" in
     ;;
 esac
 
+escape_sed_replacement() {
+  printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
 INSTALL_DIR="${HOME}/.local/lib/komma"
 BIN_DIR="${HOME}/.local/bin"
-APP_DIR="${HOME}/.local/share/applications"
-ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+APP_DIR="${DATA_HOME}/applications"
+HICOLOR_DIR="${DATA_HOME}/icons/hicolor"
+ICON_DIR="${HICOLOR_DIR}/256x256/apps"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -102,23 +108,45 @@ cp -f "${TMP_DIR}/komma/komma" "${INSTALL_DIR}/komma"
 cp -f "${TMP_DIR}/komma/komma-llm" "${INSTALL_DIR}/komma-llm"
 chmod +x "${INSTALL_DIR}/komma" "${INSTALL_DIR}/komma-llm"
 
-for so in "${TMP_DIR}/komma/"*.so; do
-  [ -e "${so}" ] && cp -f "${so}" "${INSTALL_DIR}/"
+for so in "${TMP_DIR}/komma/"*.so "${TMP_DIR}/komma/"*.so.*; do
+  if [ -e "${so}" ] || [ -L "${so}" ]; then
+    cp -Pf "${so}" "${INSTALL_DIR}/"
+  fi
 done
 
 ln -sf "${INSTALL_DIR}/komma" "${BIN_DIR}/komma"
 
 ICON_PATH="${ICON_DIR}/komma.png"
-if [ -f "${TMP_DIR}/komma/komma.png" ]; then
+if [ -d "${TMP_DIR}/komma/icons/hicolor" ]; then
+  for size in 16 24 32 48 64 128 256 512; do
+    src_icon="${TMP_DIR}/komma/icons/hicolor/${size}x${size}/apps/komma.png"
+    if [ -f "${src_icon}" ]; then
+      mkdir -p "${HICOLOR_DIR}/${size}x${size}/apps"
+      cp -f "${src_icon}" "${HICOLOR_DIR}/${size}x${size}/apps/komma.png"
+    fi
+  done
+  if [ -f "${TMP_DIR}/komma/icons/hicolor/scalable/apps/komma.svg" ]; then
+    mkdir -p "${HICOLOR_DIR}/scalable/apps"
+    cp -f "${TMP_DIR}/komma/icons/hicolor/scalable/apps/komma.svg" "${HICOLOR_DIR}/scalable/apps/komma.svg"
+  fi
+elif [ -f "${TMP_DIR}/komma/komma.png" ]; then
   cp -f "${TMP_DIR}/komma/komma.png" "${ICON_PATH}"
 fi
 
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "${HICOLOR_DIR}" >/dev/null 2>&1 || true
+fi
+
 if [ -f "${TMP_DIR}/komma/komma.desktop" ]; then
+  ESCAPED_INSTALL_DIR="$(escape_sed_replacement "${INSTALL_DIR}")"
+  ESCAPED_ICON_PATH="$(escape_sed_replacement "${ICON_PATH}")"
   sed \
-    -e "s|%INSTALL_DIR%|${INSTALL_DIR}|g" \
-    -e "s|%ICON_PATH%|${ICON_PATH}|g" \
+    -e "s|%INSTALL_DIR%|${ESCAPED_INSTALL_DIR}|g" \
+    -e "s|%ICON_PATH%|${ESCAPED_ICON_PATH}|g" \
     "${TMP_DIR}/komma/komma.desktop" > "${APP_DIR}/komma.desktop"
-  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+  fi
 fi
 
 echo ""

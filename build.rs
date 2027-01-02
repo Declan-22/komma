@@ -4,7 +4,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/icons/komma.ico");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        return;
+    }
+
+    if target_os != "windows" {
         return;
     }
 

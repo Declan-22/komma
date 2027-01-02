@@ -1752,8 +1752,45 @@ fn resolve_tar_path_from(candidates: &[&Path]) -> Result<PathBuf, String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn resolve_tar_path_from_with_path_env(
+    candidates: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    if let Ok(found) = resolve_tar_path_from(candidates) {
+        return Ok(found);
+    }
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join("tar");
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(&candidate) {
+                        if meta.permissions().mode() & 0o111 == 0 {
+                            continue;
+                        }
+                    }
+                }
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(
+        "Cannot extract Linux update: tar was not found in /usr/bin/tar, /bin/tar, or PATH."
+            .into(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn resolve_linux_tar_path() -> Result<PathBuf, String> {
-    resolve_tar_path_from(&[Path::new("/usr/bin/tar"), Path::new("/bin/tar")])
+    resolve_tar_path_from_with_path_env(
+        &[Path::new("/usr/bin/tar"), Path::new("/bin/tar")],
+        std::env::var_os("PATH").as_deref(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2005,6 +2042,297 @@ fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+const LINUX_HICOLOR_ICON_SIZES: &[&str] = &["16", "24", "32", "48", "64", "128", "256", "512"];
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_RELAUNCH_SHELL_CMD: &str =
+    r#"while kill -0 "$1" 2>/dev/null; do sleep 1; done; nohup "$2" >/dev/null 2>&1 &"#;
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_shared_library_name(name: &str) -> bool {
+    if let Some(stem) = name.strip_suffix(".so") {
+        return !stem.is_empty();
+    }
+    if let Some((stem, version)) = name.split_once(".so.") {
+        return !stem.is_empty() && !version.is_empty();
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_shared_library_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_linux_shared_library_name)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_xdg_data_home_from(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg));
+        }
+    }
+    home.filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("share"))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_xdg_data_home() -> Option<PathBuf> {
+    resolve_linux_xdg_data_home_from(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn install_linux_extracted_payload(
+    extracted_root: &Path,
+    install_dir: &Path,
+    suffix: &str,
+) -> Result<PathBuf, String> {
+    let new_komma = extracted_root.join("komma");
+    let new_llm = extracted_root.join("komma-llm");
+    if !new_komma.is_file() || !new_llm.is_file() {
+        return Err("Update archive did not contain komma and komma-llm binaries.".into());
+    }
+
+    let cur_komma = install_dir.join("komma");
+    let cur_llm = install_dir.join("komma-llm");
+    let bak_komma = install_dir.join(format!(".komma.bak-{suffix}"));
+    let bak_llm = install_dir.join(format!(".komma-llm.bak-{suffix}"));
+
+    // On Linux, renaming a running executable works atomically while keeping its inode open.
+    let _ = fs::rename(&cur_komma, &bak_komma);
+    let _ = fs::rename(&cur_llm, &bak_llm);
+
+    let rollback = || {
+        let _ = fs::rename(&bak_komma, &cur_komma);
+        let _ = fs::rename(&bak_llm, &cur_llm);
+    };
+
+    if let Err(e) = fs::rename(&new_komma, &cur_komma) {
+        rollback();
+        return Err(format!("Could not replace komma binary: {e}"));
+    }
+    if let Err(e) = fs::rename(&new_llm, &cur_llm) {
+        rollback();
+        return Err(format!("Could not replace komma-llm binary: {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&cur_komma, fs::Permissions::from_mode(0o755)) {
+            rollback();
+            return Err(format!("Could not set executable permissions on komma: {e}"));
+        }
+        if let Err(e) = fs::set_permissions(&cur_llm, fs::Permissions::from_mode(0o755)) {
+            rollback();
+            return Err(format!(
+                "Could not set executable permissions on komma-llm: {e}"
+            ));
+        }
+    }
+
+    // Move any updated sidecar .so and versioned .so.* libraries (including symlinks) if present.
+    if let Ok(entries) = fs::read_dir(extracted_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let is_non_dir = entry.file_type().map(|ft| !ft.is_dir()).unwrap_or(false);
+            if is_non_dir && is_linux_shared_library_path(&p) {
+                if let Some(name) = p.file_name() {
+                    let _ = fs::rename(&p, install_dir.join(name));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&bak_komma);
+    let _ = fs::remove_file(&bak_llm);
+
+    Ok(cur_komma)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refresh_linux_desktop_integration_with_runner<F>(
+    extracted_root: &Path,
+    install_dir: &Path,
+    data_home: &Path,
+    mut run_command: F,
+) -> Vec<String>
+where
+    F: FnMut(&str, &[std::ffi::OsString]) -> Result<bool, String>,
+{
+    let mut warnings = Vec::new();
+    let app_dir = data_home.join("applications");
+    let hicolor_dir = data_home.join("icons").join("hicolor");
+    let icon_256_path = hicolor_dir.join("256x256").join("apps").join("komma.png");
+
+    let extracted_hicolor = extracted_root.join("icons").join("hicolor");
+    let mut updated_icons = false;
+    if extracted_hicolor.is_dir() {
+        for size in LINUX_HICOLOR_ICON_SIZES {
+            let rel = PathBuf::from(format!("{size}x{size}"))
+                .join("apps")
+                .join("komma.png");
+            let src = extracted_hicolor.join(&rel);
+            if src.is_file() {
+                let dst = hicolor_dir.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        warnings.push(format!(
+                            "best-effort icon dir create failed for {}: {e}",
+                            parent.display()
+                        ));
+                        continue;
+                    }
+                }
+                if let Err(e) = fs::copy(&src, &dst) {
+                    warnings.push(format!(
+                        "best-effort icon copy failed for {}: {e}",
+                        dst.display()
+                    ));
+                } else {
+                    updated_icons = true;
+                }
+            }
+        }
+        let svg_src = extracted_hicolor
+            .join("scalable")
+            .join("apps")
+            .join("komma.svg");
+        if svg_src.is_file() {
+            let svg_dst = hicolor_dir.join("scalable").join("apps").join("komma.svg");
+            if let Some(parent) = svg_dst.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    warnings.push(format!(
+                        "best-effort scalable icon dir create failed for {}: {e}",
+                        parent.display()
+                    ));
+                } else if let Err(e) = fs::copy(&svg_src, &svg_dst) {
+                    warnings.push(format!(
+                        "best-effort scalable icon copy failed for {}: {e}",
+                        svg_dst.display()
+                    ));
+                } else {
+                    updated_icons = true;
+                }
+            }
+        }
+    } else {
+        let legacy_png = extracted_root.join("komma.png");
+        if legacy_png.is_file() {
+            if let Some(parent) = icon_256_path.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    warnings.push(format!(
+                        "best-effort legacy icon dir create failed for {}: {e}",
+                        parent.display()
+                    ));
+                } else if let Err(e) = fs::copy(&legacy_png, &icon_256_path) {
+                    warnings.push(format!(
+                        "best-effort legacy icon copy failed for {}: {e}",
+                        icon_256_path.display()
+                    ));
+                } else {
+                    updated_icons = true;
+                }
+            }
+        }
+    }
+
+    if updated_icons {
+        let args = vec![
+            std::ffi::OsString::from("-f"),
+            std::ffi::OsString::from("-t"),
+            hicolor_dir.as_os_str().to_os_string(),
+        ];
+        match run_command("gtk-update-icon-cache", &args) {
+            Ok(true) => {}
+            Ok(false) => warnings.push(format!(
+                "best-effort gtk-update-icon-cache exited with non-zero status for {}",
+                hicolor_dir.display()
+            )),
+            Err(err) => warnings.push(format!(
+                "best-effort gtk-update-icon-cache failed for {}: {err}",
+                hicolor_dir.display()
+            )),
+        }
+    }
+
+    let desktop_src = extracted_root.join("komma.desktop");
+    if desktop_src.is_file() {
+        match fs::read_to_string(&desktop_src) {
+            Ok(template) => {
+                let rendered = template
+                    .replace("%INSTALL_DIR%", &install_dir.to_string_lossy())
+                    .replace("%ICON_PATH%", &icon_256_path.to_string_lossy());
+                if let Err(e) = fs::create_dir_all(&app_dir) {
+                    warnings.push(format!(
+                        "best-effort applications dir create failed for {}: {e}",
+                        app_dir.display()
+                    ));
+                } else {
+                    let desktop_dst = app_dir.join("komma.desktop");
+                    if let Err(e) = fs::write(&desktop_dst, rendered) {
+                        warnings.push(format!(
+                            "best-effort desktop entry write failed for {}: {e}",
+                            desktop_dst.display()
+                        ));
+                    } else {
+                        let args = vec![app_dir.as_os_str().to_os_string()];
+                        match run_command("update-desktop-database", &args) {
+                            Ok(true) => {}
+                            Ok(false) => warnings.push(format!(
+                                "best-effort update-desktop-database exited with non-zero status for {}",
+                                app_dir.display()
+                            )),
+                            Err(err) => warnings.push(format!(
+                                "best-effort update-desktop-database failed for {}: {err}",
+                                app_dir.display()
+                            )),
+                        }
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!(
+                "best-effort desktop entry read failed for {}: {e}",
+                desktop_src.display()
+            )),
+        }
+    }
+
+    warnings
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_linux_desktop_integration(extracted_root: &Path, install_dir: &Path) {
+    let Some(data_home) = resolve_linux_xdg_data_home() else {
+        return;
+    };
+    let warnings = refresh_linux_desktop_integration_with_runner(
+        extracted_root,
+        install_dir,
+        &data_home,
+        |program, args| {
+            Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .map_err(|e| e.to_string())
+        },
+    );
+    for warning in warnings {
+        eprintln!("[komma::updater] {warning}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable path: {e}"))?;
@@ -2053,56 +2381,23 @@ fn apply_platform_update(archive_path: &Path, expected_sha256: &str) -> Result<(
     }
 
     let extracted_root = stage_dir.join("komma");
-    let new_komma = extracted_root.join("komma");
-    let new_llm = extracted_root.join("komma-llm");
-    if !new_komma.is_file() || !new_llm.is_file() {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err("Update archive did not contain komma and komma-llm binaries.".into());
-    }
-
-    let cur_komma = install_dir.join("komma");
-    let cur_llm = install_dir.join("komma-llm");
-    let bak_komma = install_dir.join(format!(".komma.bak-{suffix}"));
-    let bak_llm = install_dir.join(format!(".komma-llm.bak-{suffix}"));
-
-    // On Linux, renaming a running executable works atomically while keeping its inode open.
-    let _ = fs::rename(&cur_komma, &bak_komma);
-    let _ = fs::rename(&cur_llm, &bak_llm);
-
-    if let Err(e) = fs::rename(&new_komma, &cur_komma) {
-        let _ = fs::rename(&bak_komma, &cur_komma);
-        let _ = fs::rename(&bak_llm, &cur_llm);
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(format!("Could not replace komma binary: {e}"));
-    }
-    if let Err(e) = fs::rename(&new_llm, &cur_llm) {
-        let _ = fs::rename(&bak_komma, &cur_komma);
-        let _ = fs::rename(&bak_llm, &cur_llm);
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(format!("Could not replace komma-llm binary: {e}"));
-    }
-
-    // Copy any updated sidecar .so libraries if present
-    if let Ok(entries) = fs::read_dir(&extracted_root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("so") {
-                if let Some(name) = p.file_name() {
-                    let _ = fs::rename(&p, install_dir.join(name));
-                }
-            }
+    let cur_komma = match install_linux_extracted_payload(&extracted_root, install_dir, &suffix) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
         }
-    }
+    };
 
-    let _ = fs::remove_file(&bak_komma);
-    let _ = fs::remove_file(&bak_llm);
+    refresh_linux_desktop_integration(&extracted_root, install_dir);
+
     let _ = fs::remove_dir_all(&stage_dir);
     let _ = fs::remove_file(archive_path);
 
     let pid = std::process::id().to_string();
     Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; nohup "$2" >/dev/null 2>&1 &"#)
+        .arg(LINUX_RELAUNCH_SHELL_CMD)
         .arg("_")
         .arg(&pid)
         .arg(&cur_komma)
@@ -4587,6 +4882,282 @@ TeamIdentifier=ABC123DEF4
         assert!(
             pkginfo_pos < codesign_pos,
             "Contents/PkgInfo must be written before codesign"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_tar_resolution_falls_back_to_path_when_fixed_paths_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "komma-tar-path-fallback-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        let non_exec_dir = temp_dir.join("non-exec-bin");
+        let exec_dir = temp_dir.join("exec-bin");
+        fs::create_dir_all(&non_exec_dir).expect("create non_exec_dir");
+        fs::create_dir_all(&exec_dir).expect("create exec_dir");
+
+        let non_exec_tar = non_exec_dir.join("tar");
+        fs::write(&non_exec_tar, b"#!/bin/sh\n").expect("write non-exec tar");
+        fs::set_permissions(&non_exec_tar, fs::Permissions::from_mode(0o644))
+            .expect("chmod non-exec tar");
+
+        let exec_tar = exec_dir.join("tar");
+        fs::write(&exec_tar, b"#!/bin/sh\n").expect("write exec tar");
+        fs::set_permissions(&exec_tar, fs::Permissions::from_mode(0o755)).expect("chmod exec tar");
+
+        let missing_fixed = temp_dir.join("missing-fixed-tar");
+        let path_val = std::env::join_paths([
+            PathBuf::from("relative/bin"),
+            non_exec_dir.clone(),
+            exec_dir.clone(),
+        ])
+        .expect("join PATH");
+
+        let resolved = resolve_tar_path_from_with_path_env(&[&missing_fixed], Some(&path_val))
+            .expect("should fall back to executable tar in PATH");
+        assert_eq!(resolved, exec_tar);
+
+        // Fixed candidate still takes precedence over PATH when present.
+        let fixed_tar = temp_dir.join("fixed-tar");
+        fs::write(&fixed_tar, b"#!/bin/sh\n").expect("write fixed tar");
+        fs::set_permissions(&fixed_tar, fs::Permissions::from_mode(0o755))
+            .expect("chmod fixed tar");
+        let resolved_fixed =
+            resolve_tar_path_from_with_path_env(&[&fixed_tar], Some(&path_val))
+                .expect("fixed candidate should win over PATH");
+        assert_eq!(resolved_fixed, fixed_tar);
+
+        // Missing fixed paths and empty PATH must return Err.
+        assert!(
+            resolve_tar_path_from_with_path_env(
+                &[&missing_fixed],
+                Some(std::ffi::OsStr::new(""))
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn linux_shared_library_matching_handles_unversioned_and_versioned_so() {
+        assert!(is_linux_shared_library_name("libfoo.so"));
+        assert!(is_linux_shared_library_name("libfoo.so.1"));
+        assert!(is_linux_shared_library_name("libonnxruntime.so.1.22.0"));
+        assert!(is_linux_shared_library_path(Path::new("/tmp/libfoo.so.1")));
+        assert!(is_linux_shared_library_path(Path::new("/tmp/libbar.so")));
+
+        assert!(!is_linux_shared_library_name(".so"));
+        assert!(!is_linux_shared_library_name(".so.1"));
+        assert!(!is_linux_shared_library_name("libfoo.so."));
+        assert!(!is_linux_shared_library_name("komma"));
+        assert!(!is_linux_shared_library_name("komma.desktop"));
+        assert!(!is_linux_shared_library_name("komma.png"));
+        assert!(!is_linux_shared_library_name("also.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_install_payload_sets_0755_and_moves_versioned_so_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "komma-linux-payload-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        let install_dir = temp_dir.join("install");
+        let extracted_root = temp_dir.join("stage").join("komma");
+        fs::create_dir_all(&install_dir).expect("create install_dir");
+        fs::create_dir_all(&extracted_root).expect("create extracted_root");
+
+        // Pre-existing installed binaries.
+        fs::write(install_dir.join("komma"), b"old-komma").expect("write old komma");
+        fs::write(install_dir.join("komma-llm"), b"old-llm").expect("write old komma-llm");
+
+        // Extracted binaries with non-executable 0o644 mode plus .so and versioned .so.* libs.
+        let new_komma = extracted_root.join("komma");
+        let new_llm = extracted_root.join("komma-llm");
+        fs::write(&new_komma, b"new-komma").expect("write new komma");
+        fs::write(&new_llm, b"new-llm").expect("write new komma-llm");
+        fs::set_permissions(&new_komma, fs::Permissions::from_mode(0o644))
+            .expect("chmod new komma");
+        fs::set_permissions(&new_llm, fs::Permissions::from_mode(0o644)).expect("chmod new llm");
+
+        fs::write(extracted_root.join("libbar.so"), b"bar").expect("write libbar.so");
+        fs::write(extracted_root.join("libfoo.so.1"), b"foo1").expect("write libfoo.so.1");
+        fs::write(extracted_root.join("libfoo.so.1.2.3"), b"foo123")
+            .expect("write libfoo.so.1.2.3");
+        fs::write(extracted_root.join("komma.desktop"), b"[Desktop Entry]\n")
+            .expect("write desktop");
+
+        let cur_komma = install_linux_extracted_payload(&extracted_root, &install_dir, "test")
+            .expect("install_linux_extracted_payload should succeed");
+        assert_eq!(cur_komma, install_dir.join("komma"));
+
+        assert_eq!(
+            fs::read(install_dir.join("komma")).expect("read komma"),
+            b"new-komma"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("komma-llm")).expect("read komma-llm"),
+            b"new-llm"
+        );
+
+        let komma_mode = fs::metadata(install_dir.join("komma"))
+            .expect("stat komma")
+            .permissions()
+            .mode()
+            & 0o777;
+        let llm_mode = fs::metadata(install_dir.join("komma-llm"))
+            .expect("stat komma-llm")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(komma_mode, 0o755, "komma must have mode 0o755");
+        assert_eq!(llm_mode, 0o755, "komma-llm must have mode 0o755");
+
+        assert!(install_dir.join("libbar.so").is_file());
+        assert!(install_dir.join("libfoo.so.1").is_file());
+        assert!(install_dir.join("libfoo.so.1.2.3").is_file());
+        // Desktop entry must not be moved into install_dir as an .so.
+        assert!(!install_dir.join("komma.desktop").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn linux_desktop_refresh_respects_xdg_data_home_with_spaces_and_installs_icons() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "komma-linux-desktop-test-{}-{}",
+            std::process::id(),
+            random_hex_suffix().expect("rand")
+        ));
+        let install_dir = temp_dir.join("install dir with spaces");
+        let data_home = temp_dir.join("xdg data home & more");
+        let extracted_root = temp_dir.join("stage").join("komma");
+        fs::create_dir_all(&install_dir).expect("create install_dir");
+        fs::create_dir_all(&extracted_root).expect("create extracted_root");
+
+        // Verify XDG_DATA_HOME resolution and fallback.
+        assert_eq!(
+            resolve_linux_xdg_data_home_from(
+                Some(data_home.as_os_str()),
+                Some(std::ffi::OsStr::new("/home/user"))
+            ),
+            Some(data_home.clone())
+        );
+        assert_eq!(
+            resolve_linux_xdg_data_home_from(
+                Some(std::ffi::OsStr::new("")),
+                Some(std::ffi::OsStr::new("/home/user"))
+            ),
+            Some(PathBuf::from("/home/user/.local/share"))
+        );
+
+        // Populate extracted multi-size hicolor icons + SVG + desktop file.
+        for size in LINUX_HICOLOR_ICON_SIZES {
+            let p = extracted_root
+                .join("icons")
+                .join("hicolor")
+                .join(format!("{size}x{size}"))
+                .join("apps")
+                .join("komma.png");
+            fs::create_dir_all(p.parent().unwrap()).expect("create icon parent");
+            fs::write(&p, format!("png-{size}")).expect("write png");
+        }
+        let svg = extracted_root
+            .join("icons")
+            .join("hicolor")
+            .join("scalable")
+            .join("apps")
+            .join("komma.svg");
+        fs::create_dir_all(svg.parent().unwrap()).expect("create svg parent");
+        fs::write(&svg, b"<svg/>").expect("write svg");
+
+        fs::write(
+            extracted_root.join("komma.desktop"),
+            "[Desktop Entry]\nName=Komma\nExec=\"%INSTALL_DIR%/komma\" %U\nIcon=komma\n",
+        )
+        .expect("write desktop template");
+
+        let mut calls: Vec<(String, Vec<std::ffi::OsString>)> = Vec::new();
+        let warnings = refresh_linux_desktop_integration_with_runner(
+            &extracted_root,
+            &install_dir,
+            &data_home,
+            |program, args| {
+                calls.push((program.to_string(), args.to_vec()));
+                Ok(true)
+            },
+        );
+        assert!(warnings.is_empty(), "expected no warnings, got {warnings:?}");
+
+        for size in LINUX_HICOLOR_ICON_SIZES {
+            let installed = data_home
+                .join("icons")
+                .join("hicolor")
+                .join(format!("{size}x{size}"))
+                .join("apps")
+                .join("komma.png");
+            assert!(
+                installed.is_file(),
+                "expected installed icon {}",
+                installed.display()
+            );
+        }
+        assert!(
+            data_home
+                .join("icons")
+                .join("hicolor")
+                .join("scalable")
+                .join("apps")
+                .join("komma.svg")
+                .is_file()
+        );
+
+        let desktop_content =
+            fs::read_to_string(data_home.join("applications").join("komma.desktop"))
+                .expect("read installed komma.desktop");
+        let expected_exec = format!("Exec=\"{}/komma\" %U", install_dir.display());
+        assert!(
+            desktop_content.contains(&expected_exec),
+            "expected quoted Exec line '{expected_exec}', got:\n{desktop_content}"
+        );
+        assert!(desktop_content.contains("Icon=komma"));
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "gtk-update-icon-cache");
+        assert_eq!(
+            calls[0].1,
+            vec![
+                std::ffi::OsString::from("-f"),
+                std::ffi::OsString::from("-t"),
+                data_home.join("icons").join("hicolor").into_os_string(),
+            ]
+        );
+        assert_eq!(calls[1].0, "update-desktop-database");
+        assert_eq!(
+            calls[1].1,
+            vec![data_home.join("applications").into_os_string()]
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn linux_relaunch_command_uses_posix_sleep_1() {
+        assert!(
+            LINUX_RELAUNCH_SHELL_CMD.contains("sleep 1;"),
+            "Linux relaunch command must use POSIX `sleep 1`"
+        );
+        assert!(
+            !LINUX_RELAUNCH_SHELL_CMD.contains("sleep 0.1"),
+            "Linux relaunch command must not use fractional `sleep 0.1`"
         );
     }
 }
