@@ -13651,6 +13651,16 @@ impl RootView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_key_down_for_platform(ev, window, cfg!(target_os = "macos"), cx);
+    }
+
+    fn handle_key_down_for_platform(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        is_macos: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
         let key_char = ev.keystroke.key_char.as_deref();
@@ -13684,8 +13694,14 @@ impl RootView {
             return;
         }
 
-        // Clipboard & Select-All shortcuts in Title or Notes
-        if (mods.control || mods.platform) && !mods.alt {
+        let primary = if is_macos {
+            mods.platform
+        } else {
+            mods.control
+        };
+
+        // Clipboard, Select-All, and primary navigation/deletion shortcuts in Title or Notes
+        if primary && !mods.alt {
             if self.focus_target == FocusTarget::Title {
                 let Some(mid) = self.active_meeting_id else {
                     return;
@@ -13709,9 +13725,51 @@ impl RootView {
                     }
                     "left" => {
                         let extend = mods.shift;
-                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
-                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
-                        if is_macos_cmd || is_non_macos_ctrl {
+                        if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                            let len = m.title.chars().count();
+                            self.title_cursor = self.title_cursor.min(len);
+                            if extend {
+                                if self.title_anchor.is_none() {
+                                    self.title_anchor = Some(self.title_cursor);
+                                }
+                            } else {
+                                self.title_anchor = None;
+                            }
+                            self.title_cursor = if is_macos {
+                                0
+                            } else {
+                                super::text_field::word_left_in_str(&m.title, self.title_cursor)
+                            };
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "right" => {
+                        let extend = mods.shift;
+                        if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                            let len = m.title.chars().count();
+                            self.title_cursor = self.title_cursor.min(len);
+                            if extend {
+                                if self.title_anchor.is_none() {
+                                    self.title_anchor = Some(self.title_cursor);
+                                }
+                            } else {
+                                self.title_anchor = None;
+                            }
+                            self.title_cursor = if is_macos {
+                                len
+                            } else {
+                                super::text_field::word_right_in_str(&m.title, self.title_cursor)
+                            };
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "up" => {
+                        if is_macos {
+                            let extend = mods.shift;
                             if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
                                 let len = m.title.chars().count();
                                 self.title_cursor = self.title_cursor.min(len);
@@ -13722,22 +13780,16 @@ impl RootView {
                                 } else {
                                     self.title_anchor = None;
                                 }
-                                self.title_cursor = if is_macos_cmd {
-                                    0
-                                } else {
-                                    super::text_field::word_left_in_str(&m.title, self.title_cursor)
-                                };
+                                self.title_cursor = 0;
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
                         }
                         return;
                     }
-                    "right" => {
-                        let extend = mods.shift;
-                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
-                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
-                        if is_macos_cmd || is_non_macos_ctrl {
+                    "down" => {
+                        if is_macos {
+                            let extend = mods.shift;
                             if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
                                 let len = m.title.chars().count();
                                 self.title_cursor = self.title_cursor.min(len);
@@ -13748,11 +13800,7 @@ impl RootView {
                                 } else {
                                     self.title_anchor = None;
                                 }
-                                self.title_cursor = if is_macos_cmd {
-                                    len
-                                } else {
-                                    super::text_field::word_right_in_str(&m.title, self.title_cursor)
-                                };
+                                self.title_cursor = len;
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -13760,42 +13808,76 @@ impl RootView {
                         return;
                     }
                     "backspace" => {
-                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
-                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
-                        if is_macos_cmd || is_non_macos_ctrl {
-                            let sel = self.title_selection_range();
-                            let mut updated = None;
-                            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
-                                if let Some((s, e)) = sel {
-                                    let sb = Self::title_byte_at(&m.title, s);
-                                    let eb = Self::title_byte_at(&m.title, e);
-                                    m.title.drain(sb..eb);
-                                    self.title_cursor = s;
-                                    self.title_anchor = None;
-                                    updated = Some(m.title.clone());
-                                } else if self.title_cursor > 0 {
-                                    let target = if is_macos_cmd {
-                                        0
+                        let sel = self.title_selection_range();
+                        let mut updated = None;
+                        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                            if let Some((s, e)) = sel {
+                                let sb = Self::title_byte_at(&m.title, s);
+                                let eb = Self::title_byte_at(&m.title, e);
+                                m.title.drain(sb..eb);
+                                self.title_cursor = s;
+                                self.title_anchor = None;
+                                updated = Some(m.title.clone());
+                            } else if self.title_cursor > 0 {
+                                let target = if is_macos {
+                                    0
+                                } else {
+                                    super::text_field::word_left_in_str(&m.title, self.title_cursor)
+                                };
+                                let sb = Self::title_byte_at(&m.title, target);
+                                let eb = Self::title_byte_at(&m.title, self.title_cursor);
+                                m.title.drain(sb..eb);
+                                self.title_cursor = target;
+                                updated = Some(m.title.clone());
+                            }
+                        }
+                        if let Some(t) = updated {
+                            self.schedule_title_save(mid, cx);
+                            self.sync_tab_title_for(mid, &t);
+                            self.mark_home_events_dirty();
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "delete" => {
+                        let sel = self.title_selection_range();
+                        let mut updated = None;
+                        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                            if let Some((s, e)) = sel {
+                                let sb = Self::title_byte_at(&m.title, s);
+                                let eb = Self::title_byte_at(&m.title, e);
+                                m.title.drain(sb..eb);
+                                self.title_cursor = s;
+                                self.title_anchor = None;
+                                updated = Some(m.title.clone());
+                            } else {
+                                let len = m.title.chars().count();
+                                self.title_cursor = self.title_cursor.min(len);
+                                if self.title_cursor < len {
+                                    let target = if is_macos {
+                                        len
                                     } else {
-                                        super::text_field::word_left_in_str(
+                                        super::text_field::word_right_in_str(
                                             &m.title,
                                             self.title_cursor,
                                         )
                                     };
-                                    let sb = Self::title_byte_at(&m.title, target);
-                                    let eb = Self::title_byte_at(&m.title, self.title_cursor);
-                                    m.title.drain(sb..eb);
-                                    self.title_cursor = target;
-                                    updated = Some(m.title.clone());
+                                    if target > self.title_cursor {
+                                        let sb = Self::title_byte_at(&m.title, self.title_cursor);
+                                        let eb = Self::title_byte_at(&m.title, target);
+                                        m.title.drain(sb..eb);
+                                        updated = Some(m.title.clone());
+                                    }
                                 }
                             }
-                            if let Some(t) = updated {
-                                self.schedule_title_save(mid, cx);
-                                self.sync_tab_title_for(mid, &t);
-                                self.mark_home_events_dirty();
-                                self.reset_caret_blink();
-                                cx.notify();
-                            }
+                        }
+                        if let Some(t) = updated {
+                            self.schedule_title_save(mid, cx);
+                            self.sync_tab_title_for(mid, &t);
+                            self.mark_home_events_dirty();
+                            self.reset_caret_blink();
+                            cx.notify();
                         }
                         return;
                     }
@@ -13835,58 +13917,86 @@ impl RootView {
                         return;
                     }
                     "left" => {
-                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
-                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
-                        if is_macos_cmd {
+                        if is_macos {
                             self.note_doc.move_home(mods.shift);
-                            self.reset_caret_blink();
-                            cx.notify();
-                        } else if is_non_macos_ctrl {
+                        } else {
                             self.note_doc.move_word_left(mods.shift);
+                        }
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                    "right" => {
+                        if is_macos {
+                            self.note_doc.move_end(mods.shift);
+                        } else {
+                            self.note_doc.move_word_right(mods.shift);
+                        }
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                    "up" => {
+                        if is_macos {
+                            self.note_doc.move_doc_start(mods.shift);
                             self.reset_caret_blink();
                             cx.notify();
                         }
                         return;
                     }
-                    "right" => {
-                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
-                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
-                        if is_macos_cmd {
-                            self.note_doc.move_end(mods.shift);
-                            self.reset_caret_blink();
-                            cx.notify();
-                        } else if is_non_macos_ctrl {
-                            self.note_doc.move_word_right(mods.shift);
+                    "down" => {
+                        if is_macos {
+                            self.note_doc.move_doc_end(mods.shift);
                             self.reset_caret_blink();
                             cx.notify();
                         }
                         return;
                     }
                     "backspace" => {
-                        let is_macos_cmd = cfg!(target_os = "macos") && mods.platform;
-                        let is_non_macos_ctrl = !cfg!(target_os = "macos") && mods.control;
-                        if is_macos_cmd || is_non_macos_ctrl {
-                            let prev = self.note_doc.to_markdown();
-                            let len_before = self.note_doc.blocks.len();
-                            let block_before = self.note_doc.cursor_block;
-                            let changed = if is_macos_cmd {
-                                self.note_doc.delete_to_line_start()
+                        let prev = self.note_doc.to_markdown();
+                        let len_before = self.note_doc.blocks.len();
+                        let block_before = self.note_doc.cursor_block;
+                        let changed = if is_macos {
+                            self.note_doc.delete_to_line_start()
+                        } else {
+                            self.note_doc.delete_word_left()
+                        };
+                        if changed {
+                            if self.note_doc.blocks.len() != len_before {
+                                self.invalidate_note_block_layout();
                             } else {
-                                self.note_doc.delete_word_left()
-                            };
-                            if changed {
-                                if self.note_doc.blocks.len() != len_before {
-                                    self.invalidate_note_block_layout();
-                                } else {
-                                    self.invalidate_note_block_height(block_before);
-                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
-                                }
-                                self.push_undo(prev);
-                                self.redo_stack.clear();
-                                self.save_active_notes(cx);
-                                self.reset_caret_blink();
-                                cx.notify();
+                                self.invalidate_note_block_height(block_before);
+                                self.invalidate_note_block_height(self.note_doc.cursor_block);
                             }
+                            self.push_undo(prev);
+                            self.redo_stack.clear();
+                            self.save_active_notes(cx);
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "delete" => {
+                        let prev = self.note_doc.to_markdown();
+                        let len_before = self.note_doc.blocks.len();
+                        let block_before = self.note_doc.cursor_block;
+                        let changed = if is_macos {
+                            self.note_doc.delete_to_line_end()
+                        } else {
+                            self.note_doc.delete_word_right()
+                        };
+                        if changed {
+                            if self.note_doc.blocks.len() != len_before {
+                                self.invalidate_note_block_layout();
+                            } else {
+                                self.invalidate_note_block_height(block_before);
+                                self.invalidate_note_block_height(self.note_doc.cursor_block);
+                            }
+                            self.push_undo(prev);
+                            self.redo_stack.clear();
+                            self.save_active_notes(cx);
+                            self.reset_caret_blink();
+                            cx.notify();
                         }
                         return;
                     }
@@ -13895,8 +14005,14 @@ impl RootView {
             }
             return;
         }
+
+        // Non-primary control/platform chords (without AltGr) should not insert raw characters.
+        if (mods.control || mods.platform) && !mods.alt {
+            return;
+        }
+
         if mods.alt {
-            if cfg!(target_os = "macos") && !mods.control && !mods.platform {
+            if is_macos && !mods.control && !mods.platform {
                 match self.focus_target {
                     FocusTarget::Title => {
                         if let Some(mid) = self.active_meeting_id {
@@ -13963,6 +14079,47 @@ impl RootView {
                                     }
                                     return;
                                 }
+                                "delete" => {
+                                    let sel = self.title_selection_range();
+                                    let mut updated = None;
+                                    if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid)
+                                    {
+                                        if let Some((s, e)) = sel {
+                                            let sb = Self::title_byte_at(&m.title, s);
+                                            let eb = Self::title_byte_at(&m.title, e);
+                                            m.title.drain(sb..eb);
+                                            self.title_cursor = s;
+                                            self.title_anchor = None;
+                                            updated = Some(m.title.clone());
+                                        } else {
+                                            let len = m.title.chars().count();
+                                            self.title_cursor = self.title_cursor.min(len);
+                                            if self.title_cursor < len {
+                                                let target = super::text_field::word_right_in_str(
+                                                    &m.title,
+                                                    self.title_cursor,
+                                                );
+                                                if target > self.title_cursor {
+                                                    let sb = Self::title_byte_at(
+                                                        &m.title,
+                                                        self.title_cursor,
+                                                    );
+                                                    let eb = Self::title_byte_at(&m.title, target);
+                                                    m.title.drain(sb..eb);
+                                                    updated = Some(m.title.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(t) = updated {
+                                        self.schedule_title_save(mid, cx);
+                                        self.sync_tab_title_for(mid, &t);
+                                        self.mark_home_events_dirty();
+                                        self.reset_caret_blink();
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
                                 _ => {}
                             }
                         }
@@ -13985,6 +14142,25 @@ impl RootView {
                             let len_before = self.note_doc.blocks.len();
                             let block_before = self.note_doc.cursor_block;
                             if self.note_doc.delete_word_left() {
+                                if self.note_doc.blocks.len() != len_before {
+                                    self.invalidate_note_block_layout();
+                                } else {
+                                    self.invalidate_note_block_height(block_before);
+                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                                }
+                                self.push_undo(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes(cx);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        "delete" => {
+                            let prev = self.note_doc.to_markdown();
+                            let len_before = self.note_doc.blocks.len();
+                            let block_before = self.note_doc.cursor_block;
+                            if self.note_doc.delete_word_right() {
                                 if self.note_doc.blocks.len() != len_before {
                                     self.invalidate_note_block_layout();
                                 } else {
@@ -24006,6 +24182,366 @@ mod tests {
                 root.paste(cx);
                 // Underlying notes must remain untouched while modal is open.
                 assert_eq!(root.note_doc.to_markdown(), "Pasted note");
+            });
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    fn key_down_event_with_mods(
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: gpui::Modifiers,
+    ) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: key_char.map(|s| s.to_string()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[test]
+    fn macos_rejects_control_clipboard_and_select_all_without_inserting_text() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
+            let ctrl = gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            };
+            let cmd = gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            };
+
+            let _ = win.update(cx, |root, window, cx| {
+                root.license_snapshot.status = crate::license::LicenseStatus::Licensed;
+                root.license_snapshot.show_initial_prompt = false;
+                if let Some(m) = root.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                    m.title = "Weekly Sync".into();
+                }
+                root.enhanced_doc = NoteDoc::from_markdown("Enhanced summary");
+                root.note_doc = NoteDoc::from_markdown("Hello notes");
+
+                // 1. FocusTarget::Title on macOS: Control+A/C/X/V must be ignored and not insert text
+                root.focus_target = FocusTarget::Title;
+                root.title_cursor = 6;
+                root.title_anchor = None;
+                for (k, ch) in [("a", "a"), ("c", "c"), ("x", "x"), ("v", "v")] {
+                    let ev = key_down_event_with_mods(k, Some(ch), ctrl);
+                    root.handle_key_down_for_platform(&ev, window, true, cx);
+                }
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    "Weekly Sync"
+                );
+                assert_eq!(root.title_selection_range(), None);
+
+                // Command+A selects all in Title on macOS; Control+X must NOT cut the selection
+                let cmd_a = key_down_event_with_mods("a", Some("a"), cmd);
+                let ctrl_x = key_down_event_with_mods("x", Some("x"), ctrl);
+                root.handle_key_down_for_platform(&cmd_a, window, true, cx);
+                assert_eq!(root.title_selection_range(), Some((0, 11)));
+                root.handle_key_down_for_platform(&ctrl_x, window, true, cx);
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    "Weekly Sync"
+                );
+                assert_eq!(root.title_selection_range(), Some((0, 11)));
+
+                // Command+X DOES cut the selection in Title on macOS
+                let cmd_x = key_down_event_with_mods("x", Some("x"), cmd);
+                root.handle_key_down_for_platform(&cmd_x, window, true, cx);
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    ""
+                );
+
+                // 2. NoteViewMode::Enhanced on macOS: Control+A/C must be ignored
+                root.focus_target = FocusTarget::Notes;
+                root.view_mode = NoteViewMode::Enhanced;
+                root.enhanced_doc.anchor = None;
+                let ctrl_a = key_down_event_with_mods("a", Some("a"), ctrl);
+                let ctrl_c = key_down_event_with_mods("c", Some("c"), ctrl);
+                root.handle_key_down_for_platform(&ctrl_a, window, true, cx);
+                root.handle_key_down_for_platform(&ctrl_c, window, true, cx);
+                assert_eq!(root.enhanced_doc.selection_range(), None);
+
+                // Command+A works in Enhanced view on macOS
+                root.handle_key_down_for_platform(&cmd_a, window, true, cx);
+                assert_eq!(
+                    root.enhanced_doc.selected_text().as_deref(),
+                    Some("Enhanced summary")
+                );
+
+                // 3. FocusTarget::Notes (MyNotes) on macOS: Control+A/C/X/V must be ignored
+                root.view_mode = NoteViewMode::MyNotes;
+                root.note_doc.anchor = None;
+                root.note_doc.cursor_block = 0;
+                root.note_doc.cursor_col = 5;
+                for (k, ch) in [("a", "a"), ("c", "c"), ("x", "x"), ("v", "v")] {
+                    let ev = key_down_event_with_mods(k, Some(ch), ctrl);
+                    root.handle_key_down_for_platform(&ev, window, true, cx);
+                }
+                assert_eq!(root.note_doc.to_markdown(), "Hello notes");
+                assert_eq!(root.note_doc.selection_range(), None);
+
+                // Command+A selects all, Control+X does NOT cut it, Command+X DOES cut it
+                root.handle_key_down_for_platform(&cmd_a, window, true, cx);
+                assert_eq!(root.note_doc.selected_text().as_deref(), Some("Hello notes"));
+                root.handle_key_down_for_platform(&ctrl_x, window, true, cx);
+                assert_eq!(root.note_doc.to_markdown(), "Hello notes");
+                root.handle_key_down_for_platform(&cmd_x, window, true, cx);
+                assert_eq!(root.note_doc.to_markdown(), "");
+
+                // 4. Non-macOS: Control+A and Control+X work, while Platform+A is ignored and does not insert "a"
+                root.note_doc = NoteDoc::from_markdown("Hello notes");
+                root.note_doc.anchor = None;
+                root.handle_key_down_for_platform(&cmd_a, window, false, cx);
+                assert_eq!(root.note_doc.to_markdown(), "Hello notes");
+                assert_eq!(root.note_doc.selection_range(), None);
+
+                root.handle_key_down_for_platform(&ctrl_a, window, false, cx);
+                assert_eq!(root.note_doc.selected_text().as_deref(), Some("Hello notes"));
+                root.handle_key_down_for_platform(&ctrl_x, window, false, cx);
+                assert_eq!(root.note_doc.to_markdown(), "");
+            });
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn macos_command_and_option_navigation_and_forward_delete_in_title_and_notes() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
+            let cmd = gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            };
+            let shift_cmd = gpui::Modifiers {
+                platform: true,
+                shift: true,
+                ..Default::default()
+            };
+            let opt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let ctrl = gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            };
+
+            let _ = win.update(cx, |root, window, cx| {
+                root.license_snapshot.status = crate::license::LicenseStatus::Licensed;
+                root.license_snapshot.show_initial_prompt = false;
+                if let Some(m) = root.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                    m.title = "alpha beta gamma".into();
+                }
+
+                // --- FocusTarget::Title ---
+                root.focus_target = FocusTarget::Title;
+                root.title_cursor = 6;
+                root.title_anchor = None;
+
+                // Cmd+Up moves to start, Shift+Cmd+Down selects to end
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("up", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.title_cursor, 0);
+                assert_eq!(root.title_anchor, None);
+
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("down", None, shift_cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.title_selection_range(), Some((0, 16)));
+
+                // Cmd+Down collapses to end, Shift+Cmd+Up selects to start
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("down", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.title_cursor, 16);
+                assert_eq!(root.title_anchor, None);
+
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("up", None, shift_cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.title_selection_range(), Some((0, 16)));
+
+                // Option+Delete on macOS deletes next word forward
+                root.title_cursor = 0;
+                root.title_anchor = None;
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, opt),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    "beta gamma"
+                );
+                assert_eq!(root.title_cursor, 0);
+
+                // Cmd+Delete on macOS deletes to end of title
+                root.title_cursor = 4;
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    "beta"
+                );
+
+                // Non-macOS: Ctrl+Delete deletes word right; Alt+Delete does nothing
+                if let Some(m) = root.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                    m.title = "one two three".into();
+                }
+                root.title_cursor = 0;
+                root.title_anchor = None;
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, opt),
+                    window,
+                    false,
+                    cx,
+                );
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    "one two three"
+                );
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, ctrl),
+                    window,
+                    false,
+                    cx,
+                );
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == meeting_id).unwrap().title,
+                    "two three"
+                );
+
+                // --- FocusTarget::Notes ---
+                root.focus_target = FocusTarget::Notes;
+                root.view_mode = NoteViewMode::MyNotes;
+                root.note_doc = NoteDoc::from_markdown("alpha beta\ngamma delta\nomega");
+                root.undo_stack.clear();
+                root.note_doc.cursor_block = 1;
+                root.note_doc.cursor_col = 6;
+                root.note_doc.anchor = None;
+
+                // Cmd+Up -> doc start, Shift+Cmd+Down -> select to doc end
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("up", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!((root.note_doc.cursor_block, root.note_doc.cursor_col), (0, 0));
+                assert_eq!(root.note_doc.anchor, None);
+
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("down", None, shift_cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!((root.note_doc.cursor_block, root.note_doc.cursor_col), (2, 5));
+                assert_eq!(
+                    root.note_doc.selected_text().as_deref(),
+                    Some("alpha beta\ngamma delta\nomega")
+                );
+
+                // Cmd+Down collapses, Shift+Cmd+Up selects to doc start
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("down", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.note_doc.anchor, None);
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("up", None, shift_cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!((root.note_doc.cursor_block, root.note_doc.cursor_col), (0, 0));
+                assert_eq!(
+                    root.note_doc.selected_text().as_deref(),
+                    Some("alpha beta\ngamma delta\nomega")
+                );
+
+                // Cmd+Delete deletes to end of current line and pushes undo; at EOL is a no-op
+                root.note_doc.anchor = None;
+                root.note_doc.cursor_block = 0;
+                root.note_doc.cursor_col = 5;
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.note_doc.blocks[0].text, "alpha");
+                assert_eq!(root.undo_stack.len(), 1);
+
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, cmd),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.undo_stack.len(), 1);
+
+                // Option+Delete at end of block merges next block and invalidates full block layout
+                root.block_row_heights.borrow_mut().insert(0, 24.0);
+                root.block_row_heights.borrow_mut().insert(1, 24.0);
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, opt),
+                    window,
+                    true,
+                    cx,
+                );
+                assert_eq!(root.note_doc.blocks.len(), 2);
+                assert_eq!(root.note_doc.blocks[0].text, "alphagamma delta");
+                assert!(root.block_row_heights.borrow().is_empty());
+                assert_eq!(root.undo_stack.len(), 2);
+
+                // Non-macOS Ctrl+Delete deletes word right in Notes
+                root.note_doc.cursor_block = 0;
+                root.note_doc.cursor_col = 0;
+                root.handle_key_down_for_platform(
+                    &key_down_event_with_mods("delete", None, ctrl),
+                    window,
+                    false,
+                    cx,
+                );
+                assert_eq!(root.note_doc.blocks[0].text, "delta");
+                assert_eq!(root.undo_stack.len(), 3);
             });
 
             cx.spawn(async move |cx| {
