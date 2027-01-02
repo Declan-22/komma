@@ -494,6 +494,22 @@ pub enum FocusTarget {
     DiarizeCount,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveTextFieldTarget {
+    LicenseKey,
+    CreateModalName,
+    CreateModalDescription,
+    SpeakerMergeNewName,
+    CalFeedName,
+    CalFeedUrl,
+    RepTrigger,
+    RepValue,
+    DictTerm,
+    DictHint,
+    DictAliases,
+    EventModalQuery,
+}
+
 struct EnhanceBannerExit {
     meeting_id: i64,
     steps: Vec<EnhanceStep>,
@@ -601,13 +617,13 @@ pub struct RootView {
     store: Store,
     spaces: Vec<SpaceRecord>,
     folders: Vec<FolderRecord>,
-    meetings: Vec<MeetingRecord>,
+    pub(crate) meetings: Vec<MeetingRecord>,
 
     /// Open meeting note tabs (strictly notes only — identical to Peeklet's tab model).
     tabs: Vec<NoteTab>,
     active_tab: usize,
     /// When viewing a sidebar page (Home, Models, Space, Folder) instead of a note tab.
-    active_page: Option<TabTarget>,
+    pub(crate) active_page: Option<TabTarget>,
 
     // Peeklet-identical tab bar state
     pub hovered_tab: Option<i64>,
@@ -643,7 +659,7 @@ pub struct RootView {
     fade_targets: HashMap<String, f32>,
     fade_animating: bool,
 
-    sidebar_open: bool,
+    pub(crate) sidebar_open: bool,
     sidebar_progress: f32,
     sidebar_target: f32,
     sidebar_animating: bool,
@@ -679,7 +695,7 @@ pub struct RootView {
     toolbar_tooltip_animating: bool,
 
     // Active meeting state
-    active_meeting_id: Option<i64>,
+    pub(crate) active_meeting_id: Option<i64>,
     note_doc: NoteDoc,
     note_selecting: bool,
     slash_menu: Option<SlashMenuState>,
@@ -707,7 +723,7 @@ pub struct RootView {
     segments: Vec<TranscriptSegment>,
     selected_segments: HashSet<i64>,
     transcript_sel_last_had_desktop: bool,
-    transcript_expanded: bool,
+    pub(crate) transcript_expanded: bool,
     transcript_progress: f32,
     transcript_target: f32,
     transcript_animating: bool,
@@ -828,7 +844,7 @@ pub struct RootView {
     event_edit_block: Option<usize>,
 
     // Settings modal & persisted UI scale
-    settings_modal_open: bool,
+    pub(crate) settings_modal_open: bool,
     settings_tab: SettingsTab,
     voice_typing_enabled: bool,
     voice_typing_macos_permissions: Option<MacOsVoiceTypingPermissions>,
@@ -4660,6 +4676,391 @@ impl RootView {
             self.invalidate_note_block_layout();
             self.save_active_notes(cx);
             cx.notify();
+        }
+    }
+
+    fn has_modal_or_lock_capture(&self) -> bool {
+        !self.license_snapshot.is_unlocked()
+            || self.license_snapshot.show_initial_prompt
+            || self.overlays.top().is_some()
+    }
+
+    fn active_modal_text_field_target(&self) -> Option<ActiveTextFieldTarget> {
+        if !self.license_snapshot.is_unlocked() || self.license_snapshot.show_initial_prompt {
+            return Some(ActiveTextFieldTarget::LicenseKey);
+        }
+        let top = self.overlays.top().copied()?;
+        match top.kind {
+            OverlayKind::CreateModal => {
+                let kind = self.create_modal.as_ref()?.kind;
+                let ring = create_modal_focus_ring(kind);
+                match ring[top.focus_index % ring.len()] {
+                    CreateModalControl::NameInput => Some(ActiveTextFieldTarget::CreateModalName),
+                    CreateModalControl::DescriptionInput => {
+                        Some(ActiveTextFieldTarget::CreateModalDescription)
+                    }
+                    _ => None,
+                }
+            }
+            OverlayKind::SpeakerMergeModal => {
+                let ring = self.speaker_merge_focus_ring();
+                if ring.is_empty() {
+                    return None;
+                }
+                match ring[top.focus_index % ring.len()] {
+                    SpeakerMergeControl::NewSpeakerNameInput => {
+                        Some(ActiveTextFieldTarget::SpeakerMergeNewName)
+                    }
+                    _ => None,
+                }
+            }
+            OverlayKind::SettingsModal => {
+                if self.settings_tab == SettingsTab::Billing
+                    && self.license_input_focused
+                    && !self.license_snapshot.is_licensed()
+                {
+                    return Some(ActiveTextFieldTarget::LicenseKey);
+                }
+                if self.settings_tab == SettingsTab::Calendar
+                    && self.cal_feed_focus != CalFeedField::None
+                {
+                    return Some(match self.cal_feed_focus {
+                        CalFeedField::Name => ActiveTextFieldTarget::CalFeedName,
+                        CalFeedField::Url | CalFeedField::None => ActiveTextFieldTarget::CalFeedUrl,
+                    });
+                }
+                let dict_ids: Vec<i64> = self.dictionary.iter().map(|e| e.id).collect();
+                let is_default = (self.ui_scale - 1.0).abs() < 0.01;
+                let ring = settings_modal_focus_ring(
+                    self.settings_tab,
+                    self.voice_typing_subpage,
+                    is_default,
+                    &dict_ids,
+                );
+                match ring[top.focus_index % ring.len()] {
+                    SettingsModalControl::VoiceTypingRepTriggerInput => {
+                        Some(ActiveTextFieldTarget::RepTrigger)
+                    }
+                    SettingsModalControl::VoiceTypingRepValueInput => {
+                        Some(ActiveTextFieldTarget::RepValue)
+                    }
+                    SettingsModalControl::DictTermInput => Some(ActiveTextFieldTarget::DictTerm),
+                    SettingsModalControl::DictHintInput => Some(ActiveTextFieldTarget::DictHint),
+                    SettingsModalControl::DictAliasesInput => {
+                        Some(ActiveTextFieldTarget::DictAliases)
+                    }
+                    _ => None,
+                }
+            }
+            OverlayKind::EventPopover => self
+                .event_modal
+                .as_ref()
+                .map(|_| ActiveTextFieldTarget::EventModalQuery),
+            _ => None,
+        }
+    }
+
+    fn modal_text_field_mut(&mut self, target: ActiveTextFieldTarget) -> Option<&mut TextFieldState> {
+        match target {
+            ActiveTextFieldTarget::LicenseKey => Some(&mut self.license_key_input),
+            ActiveTextFieldTarget::CreateModalName => {
+                self.create_modal.as_mut().map(|m| &mut m.name)
+            }
+            ActiveTextFieldTarget::CreateModalDescription => {
+                self.create_modal.as_mut().map(|m| &mut m.description)
+            }
+            ActiveTextFieldTarget::SpeakerMergeNewName => self
+                .speaker_merge_modal
+                .as_mut()
+                .map(|m| &mut m.new_speaker_name),
+            ActiveTextFieldTarget::CalFeedName => Some(&mut self.cal_feed_name_input),
+            ActiveTextFieldTarget::CalFeedUrl => Some(&mut self.cal_feed_url_input),
+            ActiveTextFieldTarget::RepTrigger => Some(&mut self.rep_trigger_input),
+            ActiveTextFieldTarget::RepValue => Some(&mut self.rep_value_input),
+            ActiveTextFieldTarget::DictTerm => Some(&mut self.dict_term_input),
+            ActiveTextFieldTarget::DictHint => Some(&mut self.dict_hint_input),
+            ActiveTextFieldTarget::DictAliases => Some(&mut self.dict_aliases_input),
+            ActiveTextFieldTarget::EventModalQuery => {
+                self.event_modal.as_mut().map(|m| &mut m.query)
+            }
+        }
+    }
+
+    fn finish_modal_text_field_edit(
+        &mut self,
+        target: ActiveTextFieldTarget,
+        mutated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if mutated {
+            match target {
+                ActiveTextFieldTarget::LicenseKey => {
+                    if self.license_error.is_some() {
+                        self.set_license_error(None, cx);
+                    }
+                }
+                ActiveTextFieldTarget::EventModalQuery => {
+                    if let Some(m) = self.event_modal.as_mut() {
+                        m.error_msg = None;
+                        m.query_dirty = true;
+                        let today = Local::now().date_naive();
+                        let suggs =
+                            crate::events::parse_at_date_suggestions(m.query.as_str(), today);
+                        if let Some(first) = suggs.first() {
+                            m.apply_schedule(&first.schedule);
+                        }
+                    }
+                    self.sync_event_block_anim(cx);
+                }
+                _ => {}
+            }
+        }
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.has_modal_or_lock_capture() {
+            let Some(target) = self.active_modal_text_field_target() else {
+                return;
+            };
+            if let Some(field) = self.modal_text_field_mut(target) {
+                field.select_all();
+                self.finish_modal_text_field_edit(target, false, cx);
+            }
+            return;
+        }
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        if self.focus_target == FocusTarget::Title {
+            if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                self.title_anchor = Some(0);
+                self.title_cursor = m.title.chars().count();
+                self.reset_caret_blink();
+                cx.notify();
+            }
+        } else if self.view_mode == NoteViewMode::Enhanced {
+            self.enhanced_doc.select_all();
+            cx.notify();
+        } else if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes
+        {
+            self.note_doc.select_all();
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    fn copy_to_string(&self) -> Option<String> {
+        if self.has_modal_or_lock_capture() {
+            let target = self.active_modal_text_field_target()?;
+            return match target {
+                ActiveTextFieldTarget::LicenseKey => self.license_key_input.selected_text(),
+                ActiveTextFieldTarget::CreateModalName => {
+                    self.create_modal.as_ref()?.name.selected_text()
+                }
+                ActiveTextFieldTarget::CreateModalDescription => {
+                    self.create_modal.as_ref()?.description.selected_text()
+                }
+                ActiveTextFieldTarget::SpeakerMergeNewName => {
+                    self.speaker_merge_modal
+                        .as_ref()?
+                        .new_speaker_name
+                        .selected_text()
+                }
+                ActiveTextFieldTarget::CalFeedName => self.cal_feed_name_input.selected_text(),
+                ActiveTextFieldTarget::CalFeedUrl => self.cal_feed_url_input.selected_text(),
+                ActiveTextFieldTarget::RepTrigger => self.rep_trigger_input.selected_text(),
+                ActiveTextFieldTarget::RepValue => self.rep_value_input.selected_text(),
+                ActiveTextFieldTarget::DictTerm => self.dict_term_input.selected_text(),
+                ActiveTextFieldTarget::DictHint => self.dict_hint_input.selected_text(),
+                ActiveTextFieldTarget::DictAliases => self.dict_aliases_input.selected_text(),
+                ActiveTextFieldTarget::EventModalQuery => {
+                    self.event_modal.as_ref()?.query.selected_text()
+                }
+            };
+        }
+        let mid = self.active_meeting_id?;
+        if self.focus_target == FocusTarget::Title {
+            let (s, e) = self.title_selection_range()?;
+            let m = self.meetings.iter().find(|m| m.id == mid)?;
+            let sb = Self::title_byte_at(&m.title, s);
+            let eb = Self::title_byte_at(&m.title, e);
+            Some(m.title[sb..eb].to_string())
+        } else if self.view_mode == NoteViewMode::Enhanced {
+            if let Some(sel) = self.enhanced_doc.selected_text() {
+                return Some(sel);
+            }
+            self.meetings
+                .iter()
+                .find(|m| m.id == mid)
+                .filter(|m| !m.enhanced_notes.trim().is_empty())
+                .map(|m| m.enhanced_notes.clone())
+        } else if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes
+        {
+            self.note_doc.selected_text()
+        } else {
+            None
+        }
+    }
+
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.copy_to_string() {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+        }
+    }
+
+    fn cut_to_string(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if self.has_modal_or_lock_capture() {
+            let target = self.active_modal_text_field_target()?;
+            let copied = self.modal_text_field_mut(target).and_then(|field| {
+                let sel = field.selected_text()?;
+                field.delete_selection();
+                Some(sel)
+            });
+            if copied.is_some() {
+                self.finish_modal_text_field_edit(target, true, cx);
+            }
+            return copied;
+        }
+        let mid = self.active_meeting_id?;
+        if self.focus_target == FocusTarget::Title {
+            let (s, e) = self.title_selection_range()?;
+            let mut copied = None;
+            let mut updated = None;
+            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                let sb = Self::title_byte_at(&m.title, s);
+                let eb = Self::title_byte_at(&m.title, e);
+                copied = Some(m.title[sb..eb].to_string());
+                m.title.drain(sb..eb);
+                self.title_cursor = s;
+                self.title_anchor = None;
+                updated = Some(m.title.clone());
+            }
+            if let Some(t) = updated {
+                self.schedule_title_save(mid, cx);
+                self.sync_tab_title_for(mid, &t);
+                self.mark_home_events_dirty();
+                self.reset_caret_blink();
+                cx.notify();
+            }
+            copied
+        } else if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes
+        {
+            let sel = self.note_doc.selected_text()?;
+            let prev = self.note_doc.to_markdown();
+            let len_before = self.note_doc.blocks.len();
+            if self.note_doc.delete_selection() {
+                if self.note_doc.blocks.len() != len_before {
+                    self.invalidate_note_block_layout();
+                } else {
+                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                }
+                self.push_undo(prev);
+                self.redo_stack.clear();
+                self.save_active_notes(cx);
+                self.reset_caret_blink();
+                cx.notify();
+            }
+            Some(sel)
+        } else {
+            None
+        }
+    }
+
+    pub fn cut(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.cut_to_string(cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+        }
+    }
+
+    fn paste_text(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if self.has_modal_or_lock_capture() {
+            let Some(target) = self.active_modal_text_field_target() else {
+                return;
+            };
+            let cleaned = match target {
+                ActiveTextFieldTarget::LicenseKey
+                | ActiveTextFieldTarget::CalFeedName
+                | ActiveTextFieldTarget::CalFeedUrl => raw.replace(['\r', '\n'], ""),
+                ActiveTextFieldTarget::EventModalQuery => raw.to_string(),
+                _ => raw.replace(['\r', '\n'], " "),
+            };
+            let max_len = match target {
+                ActiveTextFieldTarget::LicenseKey => 128,
+                ActiveTextFieldTarget::CreateModalName
+                | ActiveTextFieldTarget::CreateModalDescription => 160,
+                ActiveTextFieldTarget::SpeakerMergeNewName => 48,
+                ActiveTextFieldTarget::CalFeedName | ActiveTextFieldTarget::CalFeedUrl => 1024,
+                ActiveTextFieldTarget::RepTrigger | ActiveTextFieldTarget::RepValue => 240,
+                ActiveTextFieldTarget::DictTerm
+                | ActiveTextFieldTarget::DictHint
+                | ActiveTextFieldTarget::DictAliases => 120,
+                ActiveTextFieldTarget::EventModalQuery => 64,
+            };
+            let mut mutated = false;
+            if let Some(field) = self.modal_text_field_mut(target) {
+                let before = field.as_str().to_string();
+                field.insert_str(&cleaned, max_len);
+                mutated = field.as_str() != before;
+            }
+            if mutated {
+                self.finish_modal_text_field_edit(target, true, cx);
+            }
+            return;
+        }
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        if self.focus_target == FocusTarget::Title {
+            let clean = raw.replace(['\r', '\n'], " ");
+            let sel = self.title_selection_range();
+            let mut updated = None;
+            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                if let Some((s, e)) = sel {
+                    let sb = Self::title_byte_at(&m.title, s);
+                    let eb = Self::title_byte_at(&m.title, e);
+                    m.title.drain(sb..eb);
+                    self.title_cursor = s;
+                    self.title_anchor = None;
+                }
+                let bi = Self::title_byte_at(&m.title, self.title_cursor);
+                m.title.insert_str(bi, &clean);
+                self.title_cursor += clean.chars().count();
+                updated = Some(m.title.clone());
+            }
+            if let Some(t) = updated {
+                self.schedule_title_save(mid, cx);
+                self.sync_tab_title_for(mid, &t);
+                self.mark_home_events_dirty();
+                self.reset_caret_blink();
+                cx.notify();
+            }
+        } else if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes
+        {
+            let prev = self.note_doc.to_markdown();
+            let len_before = self.note_doc.blocks.len();
+            if self.note_doc.insert_str(raw) {
+                if self.note_doc.blocks.len() != len_before {
+                    self.invalidate_note_block_layout();
+                } else {
+                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                }
+                self.push_undo(prev);
+                self.redo_stack.clear();
+                self.save_active_notes(cx);
+                self.reset_caret_blink();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(raw) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text().map(|s| s.to_string()))
+        {
+            self.paste_text(&raw, cx);
         }
     }
 
@@ -13275,79 +13676,19 @@ impl RootView {
                 };
                 match key {
                     "a" => {
-                        if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
-                            self.title_anchor = Some(0);
-                            self.title_cursor = m.title.chars().count();
-                            self.reset_caret_blink();
-                            cx.notify();
-                        }
+                        self.select_all(cx);
                         return;
                     }
                     "c" => {
-                        if let Some((s, e)) = self.title_selection_range() {
-                            if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
-                                let sb = Self::title_byte_at(&m.title, s);
-                                let eb = Self::title_byte_at(&m.title, e);
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    m.title[sb..eb].to_string(),
-                                ));
-                            }
-                        }
+                        self.copy(cx);
                         return;
                     }
                     "x" => {
-                        if let Some((s, e)) = self.title_selection_range() {
-                            let mut updated = None;
-                            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
-                                let sb = Self::title_byte_at(&m.title, s);
-                                let eb = Self::title_byte_at(&m.title, e);
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    m.title[sb..eb].to_string(),
-                                ));
-                                m.title.drain(sb..eb);
-                                self.title_cursor = s;
-                                self.title_anchor = None;
-                                updated = Some(m.title.clone());
-                            }
-                            if let Some(t) = updated {
-                                self.schedule_title_save(mid, cx);
-                                self.sync_tab_title_for(mid, &t);
-                                self.mark_home_events_dirty();
-                                self.reset_caret_blink();
-                                cx.notify();
-                            }
-                        }
+                        self.cut(cx);
                         return;
                     }
                     "v" => {
-                        if let Some(raw) = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text().map(|s| s.to_string()))
-                        {
-                            let clean = raw.replace(['\r', '\n'], " ");
-                            let sel = self.title_selection_range();
-                            let mut updated = None;
-                            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
-                                if let Some((s, e)) = sel {
-                                    let sb = Self::title_byte_at(&m.title, s);
-                                    let eb = Self::title_byte_at(&m.title, e);
-                                    m.title.drain(sb..eb);
-                                    self.title_cursor = s;
-                                    self.title_anchor = None;
-                                }
-                                let bi = Self::title_byte_at(&m.title, self.title_cursor);
-                                m.title.insert_str(bi, &clean);
-                                self.title_cursor += clean.chars().count();
-                                updated = Some(m.title.clone());
-                            }
-                            if let Some(t) = updated {
-                                self.schedule_title_save(mid, cx);
-                                self.sync_tab_title_for(mid, &t);
-                                self.mark_home_events_dirty();
-                                self.reset_caret_blink();
-                                cx.notify();
-                            }
-                        }
+                        self.paste(cx);
                         return;
                     }
                     "left" => {
@@ -13449,12 +13790,11 @@ impl RootView {
             if self.view_mode == NoteViewMode::Enhanced && self.focus_target != FocusTarget::Title {
                 match key {
                     "a" => {
-                        self.enhanced_doc.select_all();
-                        cx.notify();
+                        self.select_all(cx);
                         return;
                     }
                     "c" => {
-                        self.copy_enhanced_notes(cx);
+                        self.copy(cx);
                         return;
                     }
                     _ => return,
@@ -13463,57 +13803,19 @@ impl RootView {
             if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes {
                 match key {
                     "a" => {
-                        self.note_doc.select_all();
-                        self.reset_caret_blink();
-                        cx.notify();
+                        self.select_all(cx);
                         return;
                     }
                     "c" => {
-                        if let Some(sel) = self.note_doc.selected_text() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
-                        }
+                        self.copy(cx);
                         return;
                     }
                     "x" => {
-                        if let Some(sel) = self.note_doc.selected_text() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
-                            let prev = self.note_doc.to_markdown();
-                            let len_before = self.note_doc.blocks.len();
-                            if self.note_doc.delete_selection() {
-                                if self.note_doc.blocks.len() != len_before {
-                                    self.invalidate_note_block_layout();
-                                } else {
-                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
-                                }
-                                self.push_undo(prev);
-                                self.redo_stack.clear();
-                                self.save_active_notes(cx);
-                                self.reset_caret_blink();
-                                cx.notify();
-                            }
-                        }
+                        self.cut(cx);
                         return;
                     }
                     "v" => {
-                        if let Some(text) = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text().map(|s| s.to_string()))
-                        {
-                            let prev = self.note_doc.to_markdown();
-                            let len_before = self.note_doc.blocks.len();
-                            if self.note_doc.insert_str(&text) {
-                                if self.note_doc.blocks.len() != len_before {
-                                    self.invalidate_note_block_layout();
-                                } else {
-                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
-                                }
-                                self.push_undo(prev);
-                                self.redo_stack.clear();
-                                self.save_active_notes(cx);
-                                self.reset_caret_blink();
-                                cx.notify();
-                            }
-                        }
+                        self.paste(cx);
                         return;
                     }
                     "left" => {
@@ -23611,6 +23913,87 @@ mod tests {
                     });
                     cx.quit();
                 });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn unified_edit_actions_dispatch_across_notes_title_enhanced_and_modals() {
+        gpui_platform::headless().run(|cx| {
+            crate::theme::init(cx, Some(ThemeMode::Light));
+            let store = Store::open_in_memory();
+            let space_id = store.spaces()[0].id;
+            let mid = store.create_meeting(
+                space_id,
+                None,
+                "Weekly Sync",
+                0,
+                "",
+                0,
+                "Hello notes",
+                "Enhanced summary",
+            );
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, cx| {
+                root.license_snapshot.status = crate::license::LicenseStatus::Licensed;
+                root.license_snapshot.show_initial_prompt = false;
+                root.open_or_focus(TabTarget::Meeting(mid), cx);
+
+                // 1. Notes editor: select_all, copy, cut, paste
+                root.focus_target = FocusTarget::Notes;
+                root.view_mode = NoteViewMode::MyNotes;
+                root.select_all(cx);
+                assert_eq!(root.copy_to_string(), Some("Hello notes".to_string()));
+                assert_eq!(root.cut_to_string(cx), Some("Hello notes".to_string()));
+                assert_eq!(root.note_doc.to_markdown(), "");
+                root.paste_text("Pasted note", cx);
+                assert_eq!(root.note_doc.to_markdown(), "Pasted note");
+
+                // 2. Title field: select_all, copy, cut, paste
+                root.focus_target = FocusTarget::Title;
+                root.select_all(cx);
+                assert_eq!(root.copy_to_string(), Some("Weekly Sync".to_string()));
+                assert_eq!(root.cut_to_string(cx), Some("Weekly Sync".to_string()));
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == mid).unwrap().title,
+                    ""
+                );
+                root.paste_text("Renamed\nTitle", cx);
+                assert_eq!(
+                    root.meetings.iter().find(|m| m.id == mid).unwrap().title,
+                    "Renamed Title"
+                );
+
+                // 3. Enhanced notes view: select_all and copy (cut/paste no-op)
+                root.focus_target = FocusTarget::Notes;
+                root.view_mode = NoteViewMode::Enhanced;
+                root.select_all(cx);
+                assert_eq!(root.copy_to_string(), Some("Enhanced summary".to_string()));
+                assert_eq!(root.cut_to_string(cx), None);
+
+                // 4. Modal text input (CreateModal NameInput): select_all, copy, cut, paste
+                root.open_create_space_modal(cx);
+                root.create_modal.as_mut().unwrap().name = TextFieldState::new("Design");
+                root.select_all(cx);
+                assert_eq!(root.copy_to_string(), Some("Design".to_string()));
+                assert_eq!(root.cut_to_string(cx), Some("Design".to_string()));
+                assert_eq!(root.create_modal.as_ref().unwrap().name.as_str(), "");
+                root.paste_text("Product\nTeam", cx);
+                assert_eq!(
+                    root.create_modal.as_ref().unwrap().name.as_str(),
+                    "Product Team"
+                );
+                // Smoke-call clipboard wrappers to verify no panics in headless mode.
+                root.copy(cx);
+                root.paste(cx);
+                // Underlying notes must remain untouched while modal is open.
+                assert_eq!(root.note_doc.to_markdown(), "Pasted note");
+            });
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
             })
             .detach();
         });
