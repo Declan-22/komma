@@ -1,8 +1,8 @@
-//! Native OS integration for Voice Typing (zero external crate dependencies):
-//! - Windows `WH_KEYBOARD_LL` global keyboard hook supporting Hold-to-talk, Hands-free
-//!   (including double-tap sequences), Paste last dictation, Open history, and Cancel.
-//! - System-wide clipboard copy + `SendInput` (`Ctrl+V`) text injection into any focused app.
-//! - Non-activating topmost window style helper for the floating Voice Typing HUD.
+//! Native OS integration for Voice Typing:
+//! - Windows `WH_KEYBOARD_LL` & macOS `CGEventTap` global keyboard hooks supporting Hold-to-talk,
+//!   Hands-free (including double-tap sequences), Paste last dictation, Open history, and Cancel.
+//! - System-wide clipboard copy + paste (`Ctrl+V` on Windows, `Cmd+V` on macOS) into any focused app.
+//! - Non-activating topmost floating HUD window controls on Windows (Win32) and macOS (AppKit).
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
@@ -472,11 +472,299 @@ fn shared_shortcuts() -> &'static Mutex<Arc<CompiledShortcuts>> {
     SHORTCUTS_SHARED.get_or_init(|| Mutex::new(Arc::new(CompiledShortcuts::default())))
 }
 
+/// macOS TCC permission states required for cross-app Voice Typing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacOsVoiceTypingPermissions {
+    pub accessibility_granted: bool,
+    pub input_monitoring_granted: bool,
+}
+
+impl MacOsVoiceTypingPermissions {
+    pub const fn all_granted(self) -> bool {
+        self.accessibility_granted && self.input_monitoring_granted
+    }
+
+    pub const fn any_missing(self) -> bool {
+        !self.all_granted()
+    }
+}
+
+/// System Settings Privacy & Security pane target on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacOsPrivacyPane {
+    Accessibility,
+    InputMonitoring,
+}
+
+impl MacOsPrivacyPane {
+    #[allow(dead_code)]
+    pub(crate) const fn settings_url(self) -> &'static str {
+        match self {
+            Self::Accessibility => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            Self::InputMonitoring => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+        }
+    }
+}
+
+/// Query current macOS Accessibility and Input Monitoring permission states.
+/// Returns `None` on non-macOS platforms (unless overridden in unit tests).
+pub fn macos_voice_typing_permissions() -> Option<MacOsVoiceTypingPermissions> {
+    #[cfg(test)]
+    if let Some(override_perms) = TEST_MACOS_PERMISSIONS.with(|cell| *cell.borrow()) {
+        return Some(override_perms);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos::query_permissions_macos())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Request macOS permission registration if needed and open the corresponding
+/// System Settings Privacy & Security pane. No-op on non-macOS platforms.
+pub fn open_macos_privacy_pane(pane: MacOsPrivacyPane) {
+    #[cfg(target_os = "macos")]
+    macos::open_privacy_pane_macos(pane);
+    #[cfg(not(target_os = "macos"))]
+    let _ = pane;
+}
+
+/// Ensure the macOS global keyboard hook is started if permissions are now granted.
+/// No-op on non-macOS platforms.
+pub fn ensure_global_hook_started() {
+    #[cfg(target_os = "macos")]
+    macos::start_hook_thread();
+}
+
+/// Map a macOS Carbon virtual keycode (`CGKeyCode` / `kVK_*`) into the canonical VK space
+/// used by `HookState` and `CompiledShortcuts`.
+#[allow(dead_code)]
+pub(crate) fn macos_keycode_to_vk(keycode: u16) -> Option<u32> {
+    match keycode {
+        // Modifiers
+        0x3B => Some(VK_LCONTROL), // kVK_Control
+        0x3E => Some(VK_RCONTROL), // kVK_RightControl
+        0x38 => Some(VK_LSHIFT),   // kVK_Shift
+        0x3C => Some(VK_RSHIFT),   // kVK_RightShift
+        0x3A => Some(VK_LMENU),    // kVK_Option
+        0x3D => Some(VK_RMENU),    // kVK_RightOption
+        0x37 => Some(VK_LWIN),     // kVK_Command ("left cmd")
+        0x36 => Some(VK_RWIN),     // kVK_RightCommand ("right cmd")
+        // Special keys
+        0x31 => Some(0x20), // Space
+        0x35 => Some(0x1B), // Escape
+        0x24 => Some(0x0D), // Return
+        0x4C => Some(0x0D), // Keypad Enter
+        0x30 => Some(0x09), // Tab
+        0x33 => Some(0x08), // Delete (Backspace)
+        0x75 => Some(0x2E), // Forward Delete
+        0x73 => Some(0x24), // Home
+        0x77 => Some(0x23), // End
+        0x74 => Some(0x21), // PageUp
+        0x79 => Some(0x22), // PageDown
+        0x7B => Some(0x25), // LeftArrow
+        0x7E => Some(0x26), // UpArrow
+        0x7C => Some(0x27), // RightArrow
+        0x7D => Some(0x28), // DownArrow
+        // ANSI Letters
+        0x00 => Some(b'A' as u32),
+        0x0B => Some(b'B' as u32),
+        0x08 => Some(b'C' as u32),
+        0x02 => Some(b'D' as u32),
+        0x0E => Some(b'E' as u32),
+        0x03 => Some(b'F' as u32),
+        0x05 => Some(b'G' as u32),
+        0x04 => Some(b'H' as u32),
+        0x22 => Some(b'I' as u32),
+        0x26 => Some(b'J' as u32),
+        0x28 => Some(b'K' as u32),
+        0x25 => Some(b'L' as u32),
+        0x2E => Some(b'M' as u32),
+        0x2D => Some(b'N' as u32),
+        0x1F => Some(b'O' as u32),
+        0x23 => Some(b'P' as u32),
+        0x0C => Some(b'Q' as u32),
+        0x0F => Some(b'R' as u32),
+        0x01 => Some(b'S' as u32),
+        0x11 => Some(b'T' as u32),
+        0x20 => Some(b'U' as u32),
+        0x09 => Some(b'V' as u32),
+        0x0D => Some(b'W' as u32),
+        0x07 => Some(b'X' as u32),
+        0x10 => Some(b'Y' as u32),
+        0x06 => Some(b'Z' as u32),
+        // ANSI Digits
+        0x1D => Some(b'0' as u32),
+        0x12 => Some(b'1' as u32),
+        0x13 => Some(b'2' as u32),
+        0x14 => Some(b'3' as u32),
+        0x15 => Some(b'4' as u32),
+        0x17 => Some(b'5' as u32),
+        0x16 => Some(b'6' as u32),
+        0x1A => Some(b'7' as u32),
+        0x1C => Some(b'8' as u32),
+        0x19 => Some(b'9' as u32),
+        // Punctuation
+        0x1B => Some(0xBD), // Minus '-'
+        0x18 => Some(0xBB), // Equal '='
+        0x21 => Some(0xDB), // LeftBracket '['
+        0x1E => Some(0xDD), // RightBracket ']'
+        0x2A => Some(0xDC), // Backslash '\'
+        0x29 => Some(0xBA), // Semicolon ';'
+        0x27 => Some(0xDE), // Quote '\''
+        0x2B => Some(0xBC), // Comma ','
+        0x2F => Some(0xBE), // Period '.'
+        0x2C => Some(0xBF), // Slash '/'
+        0x32 => Some(0xC0), // Grave '`'
+        // Function keys F1-F20
+        0x7A => Some(0x70), // F1
+        0x78 => Some(0x71), // F2
+        0x63 => Some(0x72), // F3
+        0x76 => Some(0x73), // F4
+        0x60 => Some(0x74), // F5
+        0x61 => Some(0x75), // F6
+        0x62 => Some(0x76), // F7
+        0x64 => Some(0x77), // F8
+        0x65 => Some(0x78), // F9
+        0x6D => Some(0x79), // F10
+        0x67 => Some(0x7A), // F11
+        0x6F => Some(0x7B), // F12
+        0x69 => Some(0x7C), // F13
+        0x6B => Some(0x7D), // F14
+        0x71 => Some(0x7E), // F15
+        0x6A => Some(0x7F), // F16
+        0x40 => Some(0x80), // F17
+        0x4F => Some(0x81), // F18
+        0x50 => Some(0x82), // F19
+        0x5A => Some(0x83), // F20
+        _ => None,
+    }
+}
+
+/// Decode whether a macOS modifier key (`kCGEventFlagsChanged`) is currently pressed
+/// from `CGEventGetFlags(event)`. Uses device-dependent left/right masks when present,
+/// falling back to the generic modifier mask.
+#[allow(dead_code)]
+pub(crate) fn macos_modifier_flag_is_down(keycode: u16, flags: u64) -> Option<bool> {
+    const CG_FLAG_SHIFT: u64 = 1 << 17;
+    const CG_FLAG_CONTROL: u64 = 1 << 18;
+    const CG_FLAG_ALTERNATE: u64 = 1 << 19;
+    const CG_FLAG_COMMAND: u64 = 1 << 20;
+
+    const NX_DEVICELCTL: u64 = 0x0000_0001;
+    const NX_DEVICELSHIFT: u64 = 0x0000_0002;
+    const NX_DEVICERSHIFT: u64 = 0x0000_0004;
+    const NX_DEVICELCMD: u64 = 0x0000_0008;
+    const NX_DEVICERCMD: u64 = 0x0000_0010;
+    const NX_DEVICELALT: u64 = 0x0000_0020;
+    const NX_DEVICERALT: u64 = 0x0000_0040;
+    const NX_DEVICERCTL: u64 = 0x0000_2000;
+
+    let (generic_mask, side_mask, other_side_mask) = match keycode {
+        0x3B => (CG_FLAG_CONTROL, NX_DEVICELCTL, NX_DEVICERCTL),
+        0x3E => (CG_FLAG_CONTROL, NX_DEVICERCTL, NX_DEVICELCTL),
+        0x38 => (CG_FLAG_SHIFT, NX_DEVICELSHIFT, NX_DEVICERSHIFT),
+        0x3C => (CG_FLAG_SHIFT, NX_DEVICERSHIFT, NX_DEVICELSHIFT),
+        0x3A => (CG_FLAG_ALTERNATE, NX_DEVICELALT, NX_DEVICERALT),
+        0x3D => (CG_FLAG_ALTERNATE, NX_DEVICERALT, NX_DEVICELALT),
+        0x37 => (CG_FLAG_COMMAND, NX_DEVICELCMD, NX_DEVICERCMD),
+        0x36 => (CG_FLAG_COMMAND, NX_DEVICERCMD, NX_DEVICELCMD),
+        _ => return None,
+    };
+
+    if (flags & generic_mask) == 0 {
+        return Some(false);
+    }
+    let has_side = (flags & side_mask) != 0;
+    let has_other = (flags & other_side_mask) != 0;
+    if has_side || has_other {
+        Some(has_side)
+    } else {
+        Some(true)
+    }
+}
+
+/// Classify whether a macOS Accessibility (`AXUIElement`) focused element represents an
+/// editable text input.
+#[allow(dead_code)]
+pub(crate) fn ax_element_indicates_editable(
+    role: Option<&str>,
+    subrole: Option<&str>,
+    editable: Option<bool>,
+    value_settable: bool,
+) -> bool {
+    if let Some(is_editable) = editable {
+        return is_editable;
+    }
+    if value_settable {
+        return true;
+    }
+    if matches!(
+        role,
+        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+    ) {
+        return true;
+    }
+    matches!(subrole, Some("AXSearchField" | "AXSecureTextField"))
+}
+
+/// Convert an AppKit bottom-left screen-space rectangle into GPUI top-left logical coordinates
+/// using the primary screen's height (`NSScreen.screens[0].frame.size.height`).
+#[allow(dead_code)]
+pub(crate) fn appkit_rect_to_gpui(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    primary_screen_h: f64,
+) -> (f32, f32, f32, f32) {
+    let gpui_y = primary_screen_h - (y + h);
+    (x as f32, gpui_y as f32, w as f32, h as f32)
+}
+
+/// Convert a GPUI top-left logical rectangle into AppKit bottom-left screen-space coordinates
+/// using the primary screen's height (`NSScreen.screens[0].frame.size.height`).
+#[allow(dead_code)]
+pub(crate) fn gpui_rect_to_appkit(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    primary_screen_h: f64,
+) -> (f64, f64, f64, f64) {
+    let appkit_y = primary_screen_h - (y as f64 + h as f64);
+    (x as f64, appkit_y, w as f64, h as f64)
+}
+
+/// Convert an AppKit screen-space mouse point (bottom-left origin) into HUD-local logical
+/// coordinates (top-left origin) given the HUD window's AppKit frame `(win_x, win_y, win_h)`.
+#[allow(dead_code)]
+pub(crate) fn appkit_mouse_to_hud_local(
+    mouse_x: f64,
+    mouse_y: f64,
+    win_x: f64,
+    win_y: f64,
+    win_h: f64,
+) -> (f32, f32) {
+    let local_x = (mouse_x - win_x) as f32;
+    let local_y = ((win_y + win_h) - mouse_y) as f32;
+    (local_x, local_y)
+}
+
 pub fn init_global_hook() {
     let _ = queue();
     let _ = shared_shortcuts();
     #[cfg(target_os = "windows")]
     win::start_hook_thread();
+    #[cfg(target_os = "macos")]
+    macos::start_hook_thread();
 }
 
 pub fn shutdown_global_hook() {
@@ -486,10 +774,16 @@ pub fn shutdown_global_hook() {
     }
     #[cfg(target_os = "windows")]
     win::stop_hook_thread();
+    #[cfg(target_os = "macos")]
+    macos::stop_hook_thread();
 }
 
 pub fn set_hook_enabled(enabled: bool) {
     HOOK_ENABLED.store(enabled, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    if enabled {
+        macos::start_hook_thread();
+    }
 }
 
 pub fn set_hook_paused_for_recording(paused: bool) {
@@ -515,8 +809,8 @@ pub fn drain_hotkey_events() -> Vec<VoiceTypingHotkeyEvent> {
     queue().drain()
 }
 
-/// Copy `text` to the system clipboard and send `Ctrl+V` to the currently focused app
-/// on a background thread so the UI never blocks.
+/// Copy `text` to the system clipboard and send paste (`Ctrl+V` on Windows, `Cmd+V` on macOS)
+/// to the currently focused app on a background thread so the UI never blocks.
 pub fn copy_and_paste_text(text: String) {
     if text.is_empty() {
         return;
@@ -526,13 +820,15 @@ pub fn copy_and_paste_text(text: String) {
         .spawn(move || {
             #[cfg(target_os = "windows")]
             win::copy_and_paste_win32(&text);
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            macos::copy_and_paste_macos(&text);
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             let _ = text;
         })
         .ok();
 }
 
-/// Copy `text` to the system clipboard without sending `Ctrl+V`.
+/// Copy `text` to the system clipboard without sending a paste shortcut.
 pub fn copy_text_only(text: String) {
     if text.is_empty() {
         return;
@@ -542,7 +838,9 @@ pub fn copy_text_only(text: String) {
         .spawn(move || {
             #[cfg(target_os = "windows")]
             let _ = win::set_clipboard_text_win32(&text);
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            let _ = macos::set_clipboard_text_macos(&text);
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             let _ = text;
         })
         .ok();
@@ -564,14 +862,18 @@ pub fn foreground_focus_state() -> ForegroundFocusState {
     {
         win::foreground_focus_state_win32()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::foreground_focus_state_macos()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         ForegroundFocusState::ExternalNonInput
     }
 }
 
 /// Returns the work area `(x, y, width, height)` in logical pixels of the monitor
-/// containing the current cursor (or primary monitor), above the Windows taskbar.
+/// containing the current cursor (or primary monitor), above the taskbar / Dock and below the menu bar.
 pub fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
     #[cfg(test)]
     if let Some(override_area) = TEST_ACTIVE_MONITOR_WORK_AREA.with(|cell| *cell.borrow()) {
@@ -581,7 +883,11 @@ pub fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
     {
         win::active_monitor_work_area_win32()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::active_monitor_work_area_macos()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }
@@ -709,13 +1015,15 @@ pub(crate) fn logical_window_rect_to_physical(
 pub fn configure_hud_window_hidden(hwnd: usize) {
     #[cfg(target_os = "windows")]
     win::configure_hud_window_hidden_win32(hwnd);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::configure_hud_window_hidden_macos(hwnd);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = hwnd;
 }
 
 /// Complete deferred initial positioning and queue a forced hidden-window update
 /// (`WM_GPUI_FORCE_UPDATE_WINDOW`) on `cx.foreground_executor()` after `cx.open_window` has
-/// released `AppCell`. Guarded against stale or destroyed `HWND`s; flushes any reveal request
+/// released `AppCell`. Guarded against stale or destroyed handles; flushes any reveal request
 /// that arrived before initial positioning completed.
 pub fn position_hud_window_initial(
     hwnd: usize,
@@ -726,20 +1034,24 @@ pub fn position_hud_window_initial(
 ) {
     #[cfg(target_os = "windows")]
     win::position_hud_window_initial_win32(hwnd, logical_x, logical_y, logical_w, logical_h);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::position_hud_window_initial_macos(hwnd, logical_x, logical_y, logical_w, logical_h);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (hwnd, logical_x, logical_y, logical_w, logical_h);
 }
 
-/// Reveal the configured Voice Typing HUD `HWND` without activating it or stealing keyboard focus.
+/// Reveal the configured Voice Typing HUD window without activating it or stealing keyboard focus.
 /// Gated until deferred initial positioning completes.
 pub fn reveal_hud_window_no_activate() {
     #[cfg(target_os = "windows")]
     win::reveal_hud_window_no_activate_win32();
+    #[cfg(target_os = "macos")]
+    macos::reveal_hud_window_no_activate_macos();
 }
 
-/// Reposition the currently open Voice Typing HUD `HWND` to the given logical bounds
+/// Reposition the currently open Voice Typing HUD window to the given logical bounds
 /// without activating it or stealing keyboard focus. Handles mixed-DPI monitor transitions
-/// and guards against stale or destroyed `HWND`s.
+/// and guards against stale or destroyed handles.
 pub fn reposition_hud_window_no_activate(
     expected_hwnd: Option<usize>,
     logical_x: f32,
@@ -759,12 +1071,20 @@ pub fn reposition_hud_window_no_activate(
         logical_w,
         logical_h,
     );
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::reposition_hud_window_no_activate_macos(
+        expected_hwnd,
+        logical_x,
+        logical_y,
+        logical_w,
+        logical_h,
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (expected_hwnd, logical_x, logical_y, logical_w, logical_h);
 }
 
-/// Evaluate and synchronize the HUD's cross-process click-through state (`WS_EX_TRANSPARENT`)
-/// on each tick without touching `WS_EX_LAYERED` or calling `SetWindowLongPtrW` redundantly.
+/// Evaluate and synchronize the HUD's cross-process click-through state on each tick without
+/// redundant OS window calls.
 pub fn sync_hud_click_through(
     rects: &[HudRegionRect],
     cursor_logical: Option<(f32, f32)>,
@@ -772,27 +1092,35 @@ pub fn sync_hud_click_through(
 ) {
     #[cfg(target_os = "windows")]
     win::sync_hud_click_through_win32(rects, cursor_logical, closing);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::sync_hud_click_through_macos(rects, cursor_logical, closing);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (rects, cursor_logical, closing);
 }
 
 /// Update whether the HUD is currently closing. Entering the closing state immediately
-/// enables cross-process click-through (`WS_EX_TRANSPARENT`).
+/// enables cross-process click-through.
 pub fn set_hud_closing(closing: bool) {
     #[cfg(target_os = "windows")]
     win::set_hud_closing_win32(closing);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::set_hud_closing_macos(closing);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = closing;
 }
 
 /// Return the current OS cursor position in logical pixels relative to the HUD client area,
-/// or `None` on non-Windows platforms or if the HUD window handle is unavailable.
+/// or `None` on unsupported platforms or if the HUD window handle is unavailable.
 pub fn hud_cursor_position_logical() -> Option<(f32, f32)> {
     #[cfg(target_os = "windows")]
     {
         win::hud_cursor_position_logical_win32()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::hud_cursor_position_logical_macos()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }
@@ -1426,6 +1754,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_LAST_REPOSITION: std::cell::RefCell<Option<(f32, f32, f32, f32)>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_MACOS_PERMISSIONS: std::cell::RefCell<Option<MacOsVoiceTypingPermissions>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_macos_permissions(perms: Option<MacOsVoiceTypingPermissions>) {
+    TEST_MACOS_PERMISSIONS.with(|cell| {
+        *cell.borrow_mut() = perms;
+    });
 }
 
 #[cfg(test)]
@@ -1445,9 +1782,7 @@ pub(crate) fn take_test_reposition() -> Option<(f32, f32, f32, f32)> {
     TEST_LAST_REPOSITION.with(|cell| cell.borrow_mut().take())
 }
 
-/// Update the stored logical pointer hit-test rectangles for the HUD `HWND` so `WM_NCHITTEST`
-/// returns `HTCLIENT` inside visible containers and `HTTRANSPARENT` outside without calling
-/// `SetWindowRgn`.
+/// Update the stored logical pointer hit-test rectangles for the HUD window.
 pub fn update_hud_hit_test_regions(rects: &[HudRegionRect]) {
     #[cfg(test)]
     TEST_LAST_HIT_TEST_REGIONS.with(|cell| {
@@ -1455,31 +1790,39 @@ pub fn update_hud_hit_test_regions(rects: &[HudRegionRect]) {
     });
     #[cfg(target_os = "windows")]
     win::update_hud_hit_test_regions_win32(rects);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::update_hud_hit_test_regions_macos(rects);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = rects;
 }
 
 /// Register a wakeup callback (backed by `HudAnimWakeup::wake`) so pointer entry detected by
-/// the Windows `WH_MOUSE_LL` hook can immediately interrupt idle `_anim_task` sleeps.
+/// the OS hook can immediately interrupt idle `_anim_task` sleeps.
 pub fn register_hud_anim_wakeup(wakeup: Arc<dyn Fn() + Send + Sync>) {
     #[cfg(target_os = "windows")]
     win::register_hud_anim_wakeup_win32(wakeup);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::register_hud_anim_wakeup_macos(wakeup);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = wakeup;
 }
 
-/// Clear the stored HUD `HWND` and cached hit-test region state when closing the HUD window.
+/// Clear the stored HUD window handle and cached hit-test region state when closing the HUD window.
 pub fn clear_hud_window() {
     #[cfg(target_os = "windows")]
     win::clear_hud_window_win32();
+    #[cfg(target_os = "macos")]
+    macos::clear_hud_window_macos();
 }
 
-/// Clear the stored HUD `HWND` only if it still matches `expected_hwnd` (used on view drop so
+/// Clear the stored HUD window handle only if it still matches `expected_hwnd` (used on view drop so
 /// tearing down an older HUD cannot clobber a newly opened HUD).
 pub fn clear_hud_window_if_matching(expected_hwnd: usize) {
     #[cfg(target_os = "windows")]
     win::clear_hud_window_if_matching_win32(expected_hwnd);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::clear_hud_window_if_matching_macos(expected_hwnd);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = expected_hwnd;
 }
 
@@ -3074,6 +3417,1058 @@ mod win {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::ptr::{self, addr_of};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock, RwLock};
+    use std::time::{Duration, Instant};
+
+    use objc2::encode::{Encode, Encoding};
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::NSString;
+
+    use super::{
+        AtomicHudScreenBounds, DICTATION_ACTIVE, ForegroundFocusState, HOOK_ENABLED, HOOK_PAUSED,
+        HookState, HudRegionRect, MacOsPrivacyPane, MacOsVoiceTypingPermissions,
+        appkit_mouse_to_hud_local, appkit_rect_to_gpui, ax_element_indicates_editable,
+        compute_hud_screen_bounds, gpui_rect_to_appkit, hud_screen_bounds_contains_point,
+        macos_keycode_to_vk, macos_modifier_flag_is_down, queue, shared_shortcuts,
+        should_hud_be_click_through,
+    };
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_KEY_UP: u32 = 11;
+    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 1 << 20;
+    const K_VK_ANSI_V: u16 = 0x09;
+
+    const KOMMA_SYNTHETIC_EVENT_TAG: i64 = 0x4B4F_4D4D_4156_5401;
+
+    // AppKit window constants
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY: usize = 1 << 4;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE: usize = 1 << 6;
+    const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+    const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+
+    const CLICK_THROUGH_UNKNOWN: u8 = 0;
+    const CLICK_THROUGH_INTERACTIVE: u8 = 1;
+    const CLICK_THROUGH_TRANSPARENT: u8 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct MacPoint {
+        x: f64,
+        y: f64,
+    }
+
+    unsafe impl Encode for MacPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct MacSize {
+        width: f64,
+        height: f64,
+    }
+
+    unsafe impl Encode for MacSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct MacRect {
+        origin: MacPoint,
+        size: MacSize,
+    }
+
+    unsafe impl Encode for MacRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[MacPoint::ENCODING, MacSize::ENCODING]);
+    }
+
+    type CGEventTapCallBack = unsafe extern "C" fn(
+        proxy: *mut c_void,
+        event_type: u32,
+        event: *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+
+    unsafe extern "C" {
+        fn pthread_main_np() -> libc::c_int;
+        static _dispatch_main_q: c_void;
+        fn dispatch_sync_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopCommonModes: *const c_void;
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut u8,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: *mut c_void,
+            order: isize,
+        ) -> *mut c_void;
+        fn CFMachPortInvalidate(port: *mut c_void);
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRun();
+        fn CFRunLoopStop(rl: *mut c_void);
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        fn AXUIElementCreateSystemWide() -> *mut c_void;
+        fn AXUIElementCopyAttributeValue(
+            element: *mut c_void,
+            attribute: *const c_void,
+            value: *mut *const c_void,
+        ) -> i32;
+        fn AXUIElementIsAttributeSettable(
+            element: *mut c_void,
+            attribute: *const c_void,
+            settable: *mut u8,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> *mut c_void;
+        fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+        fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventGetFlags(event: *mut c_void) -> u64;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventGetLocation(event: *mut c_void) -> MacPoint;
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *mut c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    fn run_on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+        if unsafe { pthread_main_np() != 0 } {
+            return autoreleasepool(|_| f());
+        }
+
+        struct Context<F, R> {
+            func: Option<F>,
+            result: Option<R>,
+        }
+
+        extern "C" fn trampoline<F: FnOnce() -> R, R>(ctx: *mut c_void) {
+            let ctx = unsafe { &mut *(ctx as *mut Context<F, R>) };
+            if let Some(func) = ctx.func.take() {
+                ctx.result = Some(autoreleasepool(|_| func()));
+            }
+        }
+
+        let mut ctx = Context {
+            func: Some(f),
+            result: None,
+        };
+        unsafe {
+            dispatch_sync_f(
+                addr_of!(_dispatch_main_q) as *mut c_void,
+                (&mut ctx as *mut Context<F, R>).cast::<c_void>(),
+                trampoline::<F, R>,
+            );
+        }
+        ctx.result
+            .expect("main-thread dispatch closure did not produce a result")
+    }
+
+    fn create_cf_string(s: &str) -> *const c_void {
+        unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                s.as_ptr(),
+                s.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        }
+    }
+
+    unsafe fn cf_string_to_rust(cf: *const c_void) -> Option<String> {
+        if cf.is_null() {
+            return None;
+        }
+        unsafe {
+            if CFGetTypeID(cf) != CFStringGetTypeID() {
+                return None;
+            }
+            let mut buf = [0u8; 256];
+            if CFStringGetCString(
+                cf,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            ) != 0
+            {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                std::str::from_utf8(&buf[..len]).ok().map(str::to_string)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn ax_copy_string_attr(elem: *mut c_void, attr_name: &str) -> Option<String> {
+        let attr = create_cf_string(attr_name);
+        if attr.is_null() {
+            return None;
+        }
+        let mut val: *const c_void = ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(elem, attr, &mut val) };
+        unsafe { CFRelease(attr) };
+        if err != 0 || val.is_null() {
+            return None;
+        }
+        let out = unsafe { cf_string_to_rust(val) };
+        unsafe { CFRelease(val) };
+        out
+    }
+
+    unsafe fn ax_copy_bool_attr(elem: *mut c_void, attr_name: &str) -> Option<bool> {
+        let attr = create_cf_string(attr_name);
+        if attr.is_null() {
+            return None;
+        }
+        let mut val: *const c_void = ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(elem, attr, &mut val) };
+        unsafe { CFRelease(attr) };
+        if err != 0 || val.is_null() {
+            return None;
+        }
+        let out = unsafe {
+            if CFGetTypeID(val) == CFBooleanGetTypeID() {
+                Some(CFBooleanGetValue(val) != 0)
+            } else {
+                None
+            }
+        };
+        unsafe { CFRelease(val) };
+        out
+    }
+
+    unsafe fn ax_is_attr_settable(elem: *mut c_void, attr_name: &str) -> bool {
+        let attr = create_cf_string(attr_name);
+        if attr.is_null() {
+            return false;
+        }
+        let mut settable: u8 = 0;
+        let err = unsafe { AXUIElementIsAttributeSettable(elem, attr, &mut settable) };
+        unsafe { CFRelease(attr) };
+        err == 0 && settable != 0
+    }
+
+    pub fn query_permissions_macos() -> MacOsVoiceTypingPermissions {
+        let accessibility_granted = unsafe { AXIsProcessTrusted() };
+        let input_monitoring_granted = unsafe { CGPreflightListenEventAccess() };
+        MacOsVoiceTypingPermissions {
+            accessibility_granted,
+            input_monitoring_granted,
+        }
+    }
+
+    pub fn open_privacy_pane_macos(pane: MacOsPrivacyPane) {
+        match pane {
+            MacOsPrivacyPane::Accessibility => unsafe {
+                let keys = [kAXTrustedCheckOptionPrompt];
+                let values = [kCFBooleanTrue];
+                let dict = CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    addr_of!(kCFTypeDictionaryKeyCallBacks),
+                    addr_of!(kCFTypeDictionaryValueCallBacks),
+                );
+                if !dict.is_null() {
+                    let _ = AXIsProcessTrustedWithOptions(dict);
+                    CFRelease(dict);
+                }
+            },
+            MacOsPrivacyPane::InputMonitoring => unsafe {
+                let _ = CGRequestListenEventAccess();
+            },
+        }
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(pane.settings_url())
+            .spawn();
+    }
+
+    static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
+    static HOOK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static HOOK_RUNLOOP: AtomicUsize = AtomicUsize::new(0);
+    static HOOK_TAP_PORT: AtomicUsize = AtomicUsize::new(0);
+
+    static HUD_NS_VIEW: AtomicUsize = AtomicUsize::new(0);
+    static HUD_NS_WINDOW: AtomicUsize = AtomicUsize::new(0);
+    static HUD_CLOSING: AtomicBool = AtomicBool::new(false);
+    static HUD_INITIAL_POSITIONED: AtomicBool = AtomicBool::new(false);
+    static HUD_REVEAL_WAITING_FOR_POSITION: AtomicBool = AtomicBool::new(false);
+    static HUD_CLICK_THROUGH_STATE: AtomicU8 = AtomicU8::new(CLICK_THROUGH_UNKNOWN);
+    static HUD_POINTER_ENTRY_PENDING: AtomicBool = AtomicBool::new(false);
+    static HUD_SCREEN_BOUNDS: AtomicHudScreenBounds = AtomicHudScreenBounds::new();
+    static HUD_HIT_TEST_RECTS: OnceLock<RwLock<Vec<HudRegionRect>>> = OnceLock::new();
+    static HUD_ANIM_WAKEUP: OnceLock<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> =
+        OnceLock::new();
+
+    fn hud_hit_test_rects() -> &'static RwLock<Vec<HudRegionRect>> {
+        HUD_HIT_TEST_RECTS.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
+    fn hud_anim_wakeup_slot() -> &'static RwLock<Option<Arc<dyn Fn() + Send + Sync>>> {
+        HUD_ANIM_WAKEUP.get_or_init(|| RwLock::new(None))
+    }
+
+    fn wake_hud_anim_loop_macos() {
+        let cb = hud_anim_wakeup_slot()
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(wake) = cb {
+            wake();
+        }
+    }
+
+    thread_local! {
+        static HOOK_STATE: RefCell<HookState> = RefCell::new(HookState::default());
+    }
+
+    unsafe extern "C" fn event_tap_callback(
+        _proxy: *mut c_void,
+        event_type: u32,
+        event: *mut c_void,
+        _user_info: *mut c_void,
+    ) -> *mut c_void {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let tap = HOOK_TAP_PORT.load(Ordering::Acquire) as *mut c_void;
+            if !tap.is_null() {
+                unsafe { CGEventTapEnable(tap, true) };
+            }
+            return event;
+        }
+
+        if event.is_null() {
+            return event;
+        }
+
+        if event_type == K_CG_EVENT_MOUSE_MOVED {
+            if HUD_NS_WINDOW.load(Ordering::Relaxed) != 0
+                && !HUD_CLOSING.load(Ordering::Relaxed)
+                && HUD_CLICK_THROUGH_STATE.load(Ordering::Relaxed) == CLICK_THROUGH_TRANSPARENT
+                && !HUD_POINTER_ENTRY_PENDING.load(Ordering::Relaxed)
+            {
+                if let Some(bounds) = HUD_SCREEN_BOUNDS.load() {
+                    let loc = unsafe { CGEventGetLocation(event) };
+                    if hud_screen_bounds_contains_point(
+                        bounds,
+                        loc.x.round() as i32,
+                        loc.y.round() as i32,
+                    ) && !HUD_POINTER_ENTRY_PENDING.swap(true, Ordering::AcqRel)
+                    {
+                        wake_hud_anim_loop_macos();
+                    }
+                }
+            }
+            return event;
+        }
+
+        // Ignore synthetic paste events injected by Komma itself.
+        let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+        if user_data == KOMMA_SYNTHETIC_EVENT_TAG {
+            return event;
+        }
+
+        if !HOOK_ENABLED.load(Ordering::Acquire) || HOOK_PAUSED.load(Ordering::Acquire) {
+            HOOK_STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                if !st.pressed.is_empty()
+                    || st.holding_chord.is_some()
+                    || st.latched_action.is_some()
+                {
+                    st.pressed.clear();
+                    st.holding_chord = None;
+                    st.hold_started_at = None;
+                    st.latched_action = None;
+                }
+            });
+            return event;
+        }
+
+        let keycode =
+            unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
+        let Some(vk) = macos_keycode_to_vk(keycode) else {
+            return event;
+        };
+
+        let is_down = match event_type {
+            K_CG_EVENT_KEY_DOWN => true,
+            K_CG_EVENT_KEY_UP => false,
+            K_CG_EVENT_FLAGS_CHANGED => {
+                let flags = unsafe { CGEventGetFlags(event) };
+                match macos_modifier_flag_is_down(keycode, flags) {
+                    Some(down) => down,
+                    None => return event,
+                }
+            }
+            _ => return event,
+        };
+
+        let now = Instant::now();
+        let dictation_active = DICTATION_ACTIVE.load(Ordering::Acquire);
+        let shortcuts = shared_shortcuts()
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(super::CompiledShortcuts::default()));
+
+        let (swallow, emitted) = HOOK_STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            if is_down {
+                st.handle_key_down(vk, now, dictation_active, &shortcuts)
+            } else {
+                (false, st.handle_key_up(vk, now))
+            }
+        });
+
+        if let Some(ev) = emitted {
+            queue().push(ev);
+        }
+
+        if swallow { ptr::null_mut() } else { event }
+    }
+
+    pub fn start_hook_thread() {
+        let perms = query_permissions_macos();
+        if perms.any_missing() {
+            return;
+        }
+        if HOOK_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        HOOK_STOP_REQUESTED.store(false, Ordering::Release);
+
+        let spawned = std::thread::Builder::new()
+            .name("komma-vt-hook".into())
+            .spawn(|| unsafe {
+                let mask: u64 = (1u64 << K_CG_EVENT_KEY_DOWN)
+                    | (1u64 << K_CG_EVENT_KEY_UP)
+                    | (1u64 << K_CG_EVENT_FLAGS_CHANGED)
+                    | (1u64 << K_CG_EVENT_MOUSE_MOVED);
+
+                let tap = CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_DEFAULT,
+                    mask,
+                    event_tap_callback,
+                    ptr::null_mut(),
+                );
+                if tap.is_null() {
+                    HOOK_RUNNING.store(false, Ordering::Release);
+                    return;
+                }
+
+                let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
+                if source.is_null() {
+                    CFMachPortInvalidate(tap);
+                    CFRelease(tap as *const c_void);
+                    HOOK_RUNNING.store(false, Ordering::Release);
+                    return;
+                }
+
+                let rl = CFRunLoopGetCurrent();
+                HOOK_TAP_PORT.store(tap as usize, Ordering::Release);
+                HOOK_RUNLOOP.store(rl as usize, Ordering::Release);
+
+                if !HOOK_STOP_REQUESTED.load(Ordering::Acquire) {
+                    CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(tap, true);
+                    CFRunLoopRun();
+                    CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+                }
+
+                HOOK_RUNLOOP.store(0, Ordering::Release);
+                HOOK_TAP_PORT.store(0, Ordering::Release);
+                CFMachPortInvalidate(tap);
+                CFRelease(source as *const c_void);
+                CFRelease(tap as *const c_void);
+                HOOK_RUNNING.store(false, Ordering::Release);
+            });
+
+        if spawned.is_err() {
+            HOOK_RUNNING.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn stop_hook_thread() {
+        HOOK_STOP_REQUESTED.store(true, Ordering::Release);
+        let rl = HOOK_RUNLOOP.load(Ordering::Acquire) as *mut c_void;
+        if !rl.is_null() {
+            unsafe { CFRunLoopStop(rl) };
+        }
+    }
+
+    pub fn set_clipboard_text_macos(text: &str) -> bool {
+        let text_owned = text.to_string();
+        run_on_main_thread_sync(move || unsafe {
+            let Some(pb_cls) = AnyClass::get(c"NSPasteboard") else {
+                return false;
+            };
+            let pb: *mut AnyObject = msg_send![pb_cls, generalPasteboard];
+            if pb.is_null() {
+                return false;
+            }
+            let _: isize = msg_send![&*pb, clearContents];
+            let ns_text = NSString::from_str(&text_owned);
+            let pb_type = NSString::from_str("public.utf8-plain-text");
+            let ok: bool = msg_send![&*pb, setString: &*ns_text, forType: &*pb_type];
+            ok
+        })
+    }
+
+    pub fn copy_and_paste_macos(text: &str) {
+        if !set_clipboard_text_macos(text) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        unsafe {
+            let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            let down = CGEventCreateKeyboardEvent(source, K_VK_ANSI_V, true);
+            let up = CGEventCreateKeyboardEvent(source, K_VK_ANSI_V, false);
+            if !down.is_null() && !up.is_null() {
+                CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventSetIntegerValueField(
+                    down,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KOMMA_SYNTHETIC_EVENT_TAG,
+                );
+                CGEventSetIntegerValueField(
+                    up,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    KOMMA_SYNTHETIC_EVENT_TAG,
+                );
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                std::thread::sleep(Duration::from_millis(15));
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+            }
+            if !down.is_null() {
+                CFRelease(down as *const c_void);
+            }
+            if !up.is_null() {
+                CFRelease(up as *const c_void);
+            }
+            if !source.is_null() {
+                CFRelease(source as *const c_void);
+            }
+        }
+    }
+
+    pub fn foreground_focus_state_macos() -> ForegroundFocusState {
+        let front_pid = run_on_main_thread_sync(|| unsafe {
+            let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+                return None;
+            };
+            let ws: *mut AnyObject = msg_send![ws_cls, sharedWorkspace];
+            if ws.is_null() {
+                return None;
+            }
+            let app: *mut AnyObject = msg_send![&*ws, frontmostApplication];
+            if app.is_null() {
+                return None;
+            }
+            let pid: i32 = msg_send![&*app, processIdentifier];
+            Some(pid)
+        });
+
+        if front_pid == Some(std::process::id() as i32) {
+            return ForegroundFocusState::SelfApp;
+        }
+
+        if !unsafe { AXIsProcessTrusted() } {
+            return ForegroundFocusState::ExternalNonInput;
+        }
+
+        unsafe {
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                return ForegroundFocusState::ExternalNonInput;
+            }
+
+            let focused_attr = create_cf_string("AXFocusedUIElement");
+            let mut focused: *const c_void = ptr::null();
+            let mut err = if !focused_attr.is_null() {
+                AXUIElementCopyAttributeValue(system, focused_attr, &mut focused)
+            } else {
+                -1
+            };
+
+            if err != 0 || focused.is_null() {
+                let app_attr = create_cf_string("AXFocusedApplication");
+                if !app_attr.is_null() {
+                    let mut app_elem: *const c_void = ptr::null();
+                    if AXUIElementCopyAttributeValue(system, app_attr, &mut app_elem) == 0
+                        && !app_elem.is_null()
+                    {
+                        if !focused_attr.is_null() {
+                            err = AXUIElementCopyAttributeValue(
+                                app_elem as *mut c_void,
+                                focused_attr,
+                                &mut focused,
+                            );
+                        }
+                        CFRelease(app_elem);
+                    }
+                    CFRelease(app_attr);
+                }
+            }
+
+            if !focused_attr.is_null() {
+                CFRelease(focused_attr);
+            }
+            CFRelease(system as *const c_void);
+
+            if err != 0 || focused.is_null() {
+                return ForegroundFocusState::ExternalNonInput;
+            }
+
+            let elem = focused as *mut c_void;
+            let role = ax_copy_string_attr(elem, "AXRole");
+            let subrole = ax_copy_string_attr(elem, "AXSubrole");
+            let editable = ax_copy_bool_attr(elem, "AXEditable");
+            let value_settable = ax_is_attr_settable(elem, "AXValue");
+            CFRelease(focused);
+
+            if ax_element_indicates_editable(
+                role.as_deref(),
+                subrole.as_deref(),
+                editable,
+                value_settable,
+            ) {
+                ForegroundFocusState::ExternalTextInput
+            } else {
+                ForegroundFocusState::ExternalNonInput
+            }
+        }
+    }
+
+    unsafe fn primary_screen_height_main_thread() -> Option<f64> {
+        let screen_cls = AnyClass::get(c"NSScreen")?;
+        let screens: *mut AnyObject = unsafe { msg_send![screen_cls, screens] };
+        if screens.is_null() {
+            return None;
+        }
+        let count: usize = unsafe { msg_send![&*screens, count] };
+        if count == 0 {
+            return None;
+        }
+        let primary: *mut AnyObject = unsafe { msg_send![&*screens, objectAtIndex: 0usize] };
+        if primary.is_null() {
+            return None;
+        }
+        let frame: MacRect = unsafe { msg_send![&*primary, frame] };
+        Some(frame.size.height)
+    }
+
+    pub fn active_monitor_work_area_macos() -> Option<(f32, f32, f32, f32)> {
+        run_on_main_thread_sync(|| unsafe {
+            let screen_cls = AnyClass::get(c"NSScreen")?;
+            let screens: *mut AnyObject = msg_send![screen_cls, screens];
+            if screens.is_null() {
+                return None;
+            }
+            let count: usize = msg_send![&*screens, count];
+            if count == 0 {
+                return None;
+            }
+
+            let primary: *mut AnyObject = msg_send![&*screens, objectAtIndex: 0usize];
+            if primary.is_null() {
+                return None;
+            }
+            let primary_frame: MacRect = msg_send![&*primary, frame];
+            let primary_h = primary_frame.size.height;
+
+            let mouse_loc = AnyClass::get(c"NSEvent").map(|ev_cls| {
+                let pt: MacPoint = msg_send![ev_cls, mouseLocation];
+                pt
+            });
+
+            let mut target_screen: *mut AnyObject = ptr::null_mut();
+            if let Some(pt) = mouse_loc {
+                for i in 0..count {
+                    let s: *mut AnyObject = msg_send![&*screens, objectAtIndex: i];
+                    if s.is_null() {
+                        continue;
+                    }
+                    let f: MacRect = msg_send![&*s, frame];
+                    if pt.x >= f.origin.x
+                        && pt.x < f.origin.x + f.size.width
+                        && pt.y >= f.origin.y
+                        && pt.y < f.origin.y + f.size.height
+                    {
+                        target_screen = s;
+                        break;
+                    }
+                }
+            }
+
+            if target_screen.is_null() {
+                let main_s: *mut AnyObject = msg_send![screen_cls, mainScreen];
+                target_screen = if !main_s.is_null() { main_s } else { primary };
+            }
+
+            let vis: MacRect = msg_send![&*target_screen, visibleFrame];
+            Some(appkit_rect_to_gpui(
+                vis.origin.x,
+                vis.origin.y,
+                vis.size.width,
+                vis.size.height,
+                primary_h,
+            ))
+        })
+    }
+
+    fn refresh_hud_screen_bounds_macos(logical_x: f32, logical_y: f32) {
+        let rects = hud_hit_test_rects()
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let bounds = compute_hud_screen_bounds(
+            logical_x.round() as i32,
+            logical_y.round() as i32,
+            96.0,
+            &rects,
+        );
+        HUD_SCREEN_BOUNDS.store(logical_x.round() as i32, logical_y.round() as i32, bounds);
+    }
+
+    pub fn configure_hud_window_hidden_macos(ns_view_raw: usize) {
+        if ns_view_raw == 0 {
+            return;
+        }
+        HUD_NS_VIEW.store(ns_view_raw, Ordering::Release);
+        HUD_CLOSING.store(false, Ordering::Release);
+        HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
+        HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
+        HUD_CLICK_THROUGH_STATE.store(CLICK_THROUGH_TRANSPARENT, Ordering::Release);
+        HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+
+        let win_ptr = run_on_main_thread_sync(move || unsafe {
+            let view = ns_view_raw as *mut AnyObject;
+            let win: *mut AnyObject = msg_send![&*view, window];
+            if win.is_null() {
+                return 0usize;
+            }
+
+            let _: () = msg_send![&*win, setLevel: NS_STATUS_WINDOW_LEVEL];
+            let behavior = NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+                | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY
+                | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
+                | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY;
+            let _: () = msg_send![&*win, setCollectionBehavior: behavior];
+            let _: () = msg_send![&*win, setOpaque: false];
+            if let Some(color_cls) = AnyClass::get(c"NSColor") {
+                let clear: *mut AnyObject = msg_send![color_cls, clearColor];
+                if !clear.is_null() {
+                    let _: () = msg_send![&*win, setBackgroundColor: &*clear];
+                }
+            }
+            let _: () = msg_send![&*win, setHasShadow: false];
+            let _: () = msg_send![&*win, setHidesOnDeactivate: false];
+            let _: () = msg_send![&*win, setIgnoresMouseEvents: true];
+            let _: () = msg_send![&*win, setAcceptsMouseMovedEvents: true];
+
+            let is_panel: bool =
+                msg_send![&*win, respondsToSelector: sel!(setFloatingPanel:)];
+            if is_panel {
+                let mask: usize = msg_send![&*win, styleMask];
+                let _: () = msg_send![
+                    &*win,
+                    setStyleMask: mask | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+                ];
+                let _: () = msg_send![&*win, setFloatingPanel: true];
+                let _: () = msg_send![&*win, setBecomesKeyOnlyIfNeeded: true];
+                let _: () = msg_send![&*win, setWorksWhenModal: true];
+            }
+
+            win as usize
+        });
+
+        HUD_NS_WINDOW.store(win_ptr, Ordering::Release);
+    }
+
+    fn set_hud_window_frame_macos(
+        win_raw: usize,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        if win_raw == 0 {
+            return;
+        }
+        run_on_main_thread_sync(move || unsafe {
+            let Some(primary_h) = primary_screen_height_main_thread() else {
+                return;
+            };
+            let (ax, ay, aw, ah) =
+                gpui_rect_to_appkit(logical_x, logical_y, logical_w, logical_h, primary_h);
+            let rect = MacRect {
+                origin: MacPoint { x: ax, y: ay },
+                size: MacSize {
+                    width: aw,
+                    height: ah,
+                },
+            };
+            let win = win_raw as *mut AnyObject;
+            let _: () = msg_send![&*win, setFrame: rect, display: true];
+        });
+        refresh_hud_screen_bounds_macos(logical_x, logical_y);
+    }
+
+    pub fn position_hud_window_initial_macos(
+        ns_view_raw: usize,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        if ns_view_raw == 0 || HUD_NS_VIEW.load(Ordering::Acquire) != ns_view_raw {
+            return;
+        }
+        let win_raw = HUD_NS_WINDOW.load(Ordering::Acquire);
+        if win_raw == 0 {
+            return;
+        }
+        set_hud_window_frame_macos(win_raw, logical_x, logical_y, logical_w, logical_h);
+        HUD_INITIAL_POSITIONED.store(true, Ordering::Release);
+        if HUD_REVEAL_WAITING_FOR_POSITION.swap(false, Ordering::AcqRel) {
+            reveal_hud_window_no_activate_macos();
+        }
+    }
+
+    pub fn reposition_hud_window_no_activate_macos(
+        expected_ns_view: Option<usize>,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        let current_view = HUD_NS_VIEW.load(Ordering::Acquire);
+        if current_view == 0 {
+            return;
+        }
+        if let Some(expected) = expected_ns_view {
+            if expected == 0 || expected != current_view {
+                return;
+            }
+        }
+        let win_raw = HUD_NS_WINDOW.load(Ordering::Acquire);
+        if win_raw == 0 {
+            return;
+        }
+        set_hud_window_frame_macos(win_raw, logical_x, logical_y, logical_w, logical_h);
+    }
+
+    pub fn reveal_hud_window_no_activate_macos() {
+        let win_raw = HUD_NS_WINDOW.load(Ordering::Acquire);
+        if win_raw == 0 {
+            return;
+        }
+        if !HUD_INITIAL_POSITIONED.load(Ordering::Acquire) {
+            HUD_REVEAL_WAITING_FOR_POSITION.store(true, Ordering::Release);
+            return;
+        }
+        run_on_main_thread_sync(move || unsafe {
+            let win = win_raw as *mut AnyObject;
+            let _: () = msg_send![&*win, orderFrontRegardless];
+        });
+    }
+
+    fn apply_ignores_mouse_events_macos(click_through: bool) {
+        let desired = if click_through {
+            CLICK_THROUGH_TRANSPARENT
+        } else {
+            CLICK_THROUGH_INTERACTIVE
+        };
+        let prev = HUD_CLICK_THROUGH_STATE.swap(desired, Ordering::AcqRel);
+        if prev == desired {
+            return;
+        }
+        if !click_through {
+            HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        }
+        let win_raw = HUD_NS_WINDOW.load(Ordering::Acquire);
+        if win_raw == 0 {
+            return;
+        }
+        run_on_main_thread_sync(move || unsafe {
+            let win = win_raw as *mut AnyObject;
+            let _: () = msg_send![&*win, setIgnoresMouseEvents: click_through];
+        });
+    }
+
+    pub fn sync_hud_click_through_macos(
+        rects: &[HudRegionRect],
+        cursor_logical: Option<(f32, f32)>,
+        closing: bool,
+    ) {
+        HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        let click_through = should_hud_be_click_through(rects, cursor_logical, closing);
+        apply_ignores_mouse_events_macos(click_through);
+    }
+
+    pub fn set_hud_closing_macos(closing: bool) {
+        HUD_CLOSING.store(closing, Ordering::Release);
+        if closing {
+            apply_ignores_mouse_events_macos(true);
+        }
+    }
+
+    pub fn hud_cursor_position_logical_macos() -> Option<(f32, f32)> {
+        let win_raw = HUD_NS_WINDOW.load(Ordering::Acquire);
+        if win_raw == 0 {
+            return None;
+        }
+        run_on_main_thread_sync(move || unsafe {
+            let ev_cls = AnyClass::get(c"NSEvent")?;
+            let mouse: MacPoint = msg_send![ev_cls, mouseLocation];
+            let win = win_raw as *mut AnyObject;
+            let frame: MacRect = msg_send![&*win, frame];
+            Some(appkit_mouse_to_hud_local(
+                mouse.x,
+                mouse.y,
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.height,
+            ))
+        })
+    }
+
+    pub fn update_hud_hit_test_regions_macos(rects: &[HudRegionRect]) {
+        if let Ok(mut guard) = hud_hit_test_rects().write() {
+            guard.clear();
+            guard.extend_from_slice(rects);
+        }
+        if let Some((ox, oy, dpi)) = HUD_SCREEN_BOUNDS.origin_and_dpi() {
+            let bounds = compute_hud_screen_bounds(ox, oy, dpi, rects);
+            HUD_SCREEN_BOUNDS.store(ox, oy, bounds);
+        }
+    }
+
+    pub fn register_hud_anim_wakeup_macos(wakeup: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = hud_anim_wakeup_slot().write() {
+            *guard = Some(wakeup);
+        }
+    }
+
+    pub fn clear_hud_window_macos() {
+        HUD_NS_VIEW.store(0, Ordering::Release);
+        HUD_NS_WINDOW.store(0, Ordering::Release);
+        HUD_CLOSING.store(false, Ordering::Release);
+        HUD_INITIAL_POSITIONED.store(false, Ordering::Release);
+        HUD_REVEAL_WAITING_FOR_POSITION.store(false, Ordering::Release);
+        HUD_CLICK_THROUGH_STATE.store(CLICK_THROUGH_UNKNOWN, Ordering::Release);
+        HUD_POINTER_ENTRY_PENDING.store(false, Ordering::Release);
+        HUD_SCREEN_BOUNDS.reset();
+        if let Ok(mut guard) = hud_hit_test_rects().write() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = hud_anim_wakeup_slot().write() {
+            *guard = None;
+        }
+    }
+
+    pub fn clear_hud_window_if_matching_macos(expected_ns_view: usize) {
+        if expected_ns_view != 0 && HUD_NS_VIEW.load(Ordering::Acquire) == expected_ns_view {
+            clear_hud_window_macos();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4204,5 +5599,178 @@ mod tests {
         let cursor_lp = pack_set_cursor_lparam(1, 0x0200);
         assert_eq!((cursor_lp & 0xFFFF) as u16, 1);
         assert_eq!(((cursor_lp >> 16) & 0xFFFF) as u16, 0x0200);
+    }
+
+    #[test]
+    fn macos_keycodes_map_to_canonical_vks_for_shortcuts() {
+        // Modifiers (left/right Ctrl, Shift, Option, Command)
+        assert_eq!(macos_keycode_to_vk(0x3B), Some(VK_LCONTROL));
+        assert_eq!(macos_keycode_to_vk(0x3E), Some(VK_RCONTROL));
+        assert_eq!(macos_keycode_to_vk(0x38), Some(VK_LSHIFT));
+        assert_eq!(macos_keycode_to_vk(0x3C), Some(VK_RSHIFT));
+        assert_eq!(macos_keycode_to_vk(0x3A), Some(VK_LMENU));
+        assert_eq!(macos_keycode_to_vk(0x3D), Some(VK_RMENU));
+        assert_eq!(macos_keycode_to_vk(0x37), Some(VK_LWIN));
+        assert_eq!(macos_keycode_to_vk(0x36), Some(VK_RWIN));
+
+        // Common shortcut keys (Space, Esc, Z, H, V, F12)
+        assert_eq!(macos_keycode_to_vk(0x31), key_label_to_vk("Space"));
+        assert_eq!(macos_keycode_to_vk(0x35), key_label_to_vk("Esc"));
+        assert_eq!(macos_keycode_to_vk(0x06), key_label_to_vk("Z"));
+        assert_eq!(macos_keycode_to_vk(0x04), key_label_to_vk("H"));
+        assert_eq!(macos_keycode_to_vk(0x09), key_label_to_vk("V"));
+        assert_eq!(macos_keycode_to_vk(0x6F), key_label_to_vk("F12"));
+        assert_eq!(macos_keycode_to_vk(0xFFFF), None);
+    }
+
+    #[test]
+    fn macos_modifier_flags_distinguish_left_and_right_press_release() {
+        const CG_FLAG_CONTROL: u64 = 1 << 18;
+        const CG_FLAG_COMMAND: u64 = 1 << 20;
+        const NX_DEVICELCTL: u64 = 0x0000_0001;
+        const NX_DEVICERCTL: u64 = 0x0000_2000;
+        const NX_DEVICELCMD: u64 = 0x0000_0008;
+
+        // Left Ctrl down, Right Ctrl up
+        assert_eq!(
+            macos_modifier_flag_is_down(0x3B, CG_FLAG_CONTROL | NX_DEVICELCTL),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_flag_is_down(0x3E, CG_FLAG_CONTROL | NX_DEVICELCTL),
+            Some(false)
+        );
+        // Right Ctrl down while Left Ctrl is also down
+        assert_eq!(
+            macos_modifier_flag_is_down(0x3E, CG_FLAG_CONTROL | NX_DEVICELCTL | NX_DEVICERCTL),
+            Some(true)
+        );
+        // Generic flag without device bits falls back to pressed
+        assert_eq!(
+            macos_modifier_flag_is_down(0x37, CG_FLAG_COMMAND),
+            Some(true)
+        );
+        // Generic flag cleared -> released
+        assert_eq!(macos_modifier_flag_is_down(0x37, NX_DEVICELCMD), Some(false));
+        // Non-modifier keycode returns None
+        assert_eq!(macos_modifier_flag_is_down(0x31, CG_FLAG_CONTROL), None);
+    }
+
+    #[test]
+    fn macos_ax_element_editability_classification() {
+        // Native text inputs
+        assert!(ax_element_indicates_editable(
+            Some("AXTextField"),
+            None,
+            None,
+            false
+        ));
+        assert!(ax_element_indicates_editable(
+            Some("AXTextArea"),
+            None,
+            None,
+            false
+        ));
+        assert!(ax_element_indicates_editable(
+            Some("AXComboBox"),
+            None,
+            None,
+            false
+        ));
+        assert!(ax_element_indicates_editable(
+            Some("AXGroup"),
+            Some("AXSearchField"),
+            None,
+            false
+        ));
+        // Explicit AXEditable overrides role
+        assert!(ax_element_indicates_editable(
+            Some("AXWebArea"),
+            None,
+            Some(true),
+            false
+        ));
+        assert!(!ax_element_indicates_editable(
+            Some("AXTextField"),
+            None,
+            Some(false),
+            true
+        ));
+        // Value settable indicates editable custom control
+        assert!(ax_element_indicates_editable(
+            Some("AXGroup"),
+            None,
+            None,
+            true
+        ));
+        // Read-only / desktop / non-input elements
+        assert!(!ax_element_indicates_editable(
+            Some("AXStaticText"),
+            None,
+            None,
+            false
+        ));
+        assert!(!ax_element_indicates_editable(
+            Some("AXScrollArea"),
+            None,
+            None,
+            false
+        ));
+        assert!(!ax_element_indicates_editable(None, None, None, false));
+    }
+
+    #[test]
+    fn appkit_and_gpui_coordinate_conversions_round_trip_single_and_multi_monitor() {
+        // Primary 1440x900 display with 25px menu bar and 70px bottom Dock:
+        // AppKit visibleFrame = (0, 70, 1440, 805)
+        let primary_h = 900.0;
+        let gpui_work = appkit_rect_to_gpui(0.0, 70.0, 1440.0, 805.0, primary_h);
+        assert_eq!(gpui_work, (0.0, 25.0, 1440.0, 805.0));
+
+        // HUD placed 6px above bottom of work area: y = 25 + 805 - 276 - 6 = 548
+        let (ax, ay, aw, ah) = gpui_rect_to_appkit(548.0, 548.0, 344.0, 276.0, primary_h);
+        assert_eq!((ax, ay, aw, ah), (548.0, 76.0, 344.0, 276.0));
+
+        // Secondary 1920x1080 display to the right (y=0 bottom-aligned, 25px menu bar)
+        let sec_gpui = appkit_rect_to_gpui(1440.0, 0.0, 1920.0, 1055.0, primary_h);
+        assert_eq!(sec_gpui, (1440.0, -155.0, 1920.0, 1055.0));
+        let sec_back = gpui_rect_to_appkit(sec_gpui.0, sec_gpui.1, sec_gpui.2, sec_gpui.3, primary_h);
+        assert_eq!(sec_back, (1440.0, 0.0, 1920.0, 1055.0));
+
+        // Mouse point in AppKit screen space converted to HUD-local top-left space
+        // Top-left corner of HUD window (win_x=548, win_y=76, win_h=276) is AppKit (548, 352)
+        assert_eq!(appkit_mouse_to_hud_local(548.0, 352.0, 548.0, 76.0, 276.0), (0.0, 0.0));
+        // Bottom-right corner (win_w=344) is AppKit (892, 76) -> HUD local (344, 276)
+        assert_eq!(appkit_mouse_to_hud_local(892.0, 76.0, 548.0, 76.0, 276.0), (344.0, 276.0));
+    }
+
+    #[test]
+    fn macos_permissions_and_privacy_pane_urls() {
+        let granted = MacOsVoiceTypingPermissions {
+            accessibility_granted: true,
+            input_monitoring_granted: true,
+        };
+        assert!(granted.all_granted());
+        assert!(!granted.any_missing());
+
+        let missing_ax = MacOsVoiceTypingPermissions {
+            accessibility_granted: false,
+            input_monitoring_granted: true,
+        };
+        assert!(!missing_ax.all_granted());
+        assert!(missing_ax.any_missing());
+
+        assert_eq!(
+            MacOsPrivacyPane::Accessibility.settings_url(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        );
+        assert_eq!(
+            MacOsPrivacyPane::InputMonitoring.settings_url(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        );
+
+        set_test_macos_permissions(Some(missing_ax));
+        assert_eq!(macos_voice_typing_permissions(), Some(missing_ax));
+        set_test_macos_permissions(None);
     }
 }
