@@ -994,4 +994,41 @@ mod tests {
             .detach();
         });
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_application_initializes_without_missing_backend_panic() {
+        // Verifies that `gpui_platform` is built with Linux display backends (`wayland` and `x11`)
+        // enabled so `gpui_platform::application()` initializes cleanly (including headless fallback
+        // when `WAYLAND_DISPLAY` and `DISPLAY` are unset) without hitting `gpui_linux`'s
+        // missing-backend `unreachable!` panic, and uses `CosmicTextSystem` instead of
+        // `NoopTextSystem`.
+        let callback_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let geist_loaded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let callback_ran_inner = callback_ran.clone();
+        let geist_loaded_inner = geist_loaded.clone();
+        application().run(move |cx| {
+            callback_ran_inner.set(true);
+            load_fonts(cx);
+            geist_loaded_inner.set(
+                cx.text_system()
+                    .all_font_names()
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("Geist")),
+            );
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(
+            callback_ran.get(),
+            "gpui_platform::application() callback must run"
+        );
+        assert!(
+            geist_loaded.get(),
+            "Linux text system should load bundled Geist font (not NoopTextSystem)"
+        );
+    }
 }

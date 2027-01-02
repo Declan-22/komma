@@ -306,8 +306,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkg-config clang libclang-dev \
             libasound2-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libvulkan-dev libfontconfig1-dev libssl-dev
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libvulkan-dev libfontconfig1-dev libfreetype-dev libssl-dev
 
       - name: Build komma + komma-llm (${{ matrix.target }})
         env:
