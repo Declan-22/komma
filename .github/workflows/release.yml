@@ -94,8 +94,10 @@ jobs:
             vulkan_sha256: c74289e4589a77b37f3289dca6cda59bfbb1a0af70c359ece14b823653740e3c
     runs-on: ${{ matrix.runner }}
     env:
-      # Shortest possible path on Windows so nested llama.cpp vulkan-shaders-gen CMake paths stay under MAX_PATH (260 chars)
+      # Shortest possible path on Windows + Ninja generator so nested llama.cpp vulkan-shaders-gen
+      # CMake builds avoid MSBuild's parallel race bug and stay under MAX_PATH (260 chars)
       CARGO_TARGET_DIR: D:\b
+      CMAKE_GENERATOR: Ninja
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -192,11 +194,10 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
     runs-on: macos-latest
     env:
-      # Override .cargo/config.toml's Windows-only C:/b target-dir and Ninja generator
-      CARGO_TARGET_DIR: target
-      CMAKE_GENERATOR: Unix Makefiles
       MACOSX_DEPLOYMENT_TARGET: "13.4"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -285,9 +286,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    env:
-      CARGO_TARGET_DIR: target
-      CMAKE_GENERATOR: Unix Makefiles
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -390,6 +388,8 @@ jobs:
             Komma-Setup-windows-arm64.exe \
             Komma-macos-arm64.tar.gz \
             Komma-macos-arm64.dmg \
+            Komma-macos-x64.tar.gz \
+            Komma-macos-x64.dmg \
             Komma-linux-x64.tar.gz \
             Komma-linux-arm64.tar.gz \
             checksums.txt; do
@@ -403,6 +403,7 @@ jobs:
             Komma-Setup-windows-x64.exe \
             Komma-Setup-windows-arm64.exe \
             Komma-macos-arm64.dmg \
+            Komma-macos-x64.dmg \
             Komma-linux-x64.tar.gz \
             Komma-linux-x64.tar.gz.sha256 \
             Komma-linux-arm64.tar.gz \
@@ -439,6 +440,8 @@ jobs:
             dist/Komma-Setup-windows-arm64.exe
             dist/Komma-macos-arm64.dmg
             dist/Komma-macos-arm64.tar.gz
+            dist/Komma-macos-x64.dmg
+            dist/Komma-macos-x64.tar.gz
             dist/Komma-linux-x64.tar.gz
             dist/Komma-linux-arm64.tar.gz
             dist/latest.json

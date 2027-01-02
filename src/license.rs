@@ -372,10 +372,27 @@ pub fn machine_id() -> &'static str {
     })
 }
 
+fn resolve_device_label(
+    os_host: Option<&str>,
+    computername: Option<&str>,
+    hostname_env: Option<&str>,
+    os: &str,
+) -> String {
+    let host = os_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| computername.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| hostname_env.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("Komma Desktop");
+    format!("{host} ({os})")
+}
+
 fn device_label() -> String {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Komma Desktop".to_string());
+    let os_host = hostname::get()
+        .ok()
+        .map(|h| h.to_string_lossy().into_owned());
+    let computername = std::env::var("COMPUTERNAME").ok();
+    let hostname_env = std::env::var("HOSTNAME").ok();
     let os = if cfg!(target_os = "macos") {
         "macOS"
     } else if cfg!(target_os = "windows") {
@@ -383,7 +400,12 @@ fn device_label() -> String {
     } else {
         "Desktop"
     };
-    format!("{} ({})", host.trim(), os)
+    resolve_device_label(
+        os_host.as_deref(),
+        computername.as_deref(),
+        hostname_env.as_deref(),
+        os,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -2829,5 +2851,54 @@ mod tests {
                 "expected RUNTIME lock wait p50 < 1 ms, got {async_lock_p50:.3} ms"
             );
         }
+    }
+
+    #[test]
+    fn device_label_returns_non_empty_trimmed_label() {
+        let label = device_label();
+        assert_eq!(label, label.trim(), "device label should be trimmed");
+        let expected_suffix = if cfg!(target_os = "macos") {
+            " (macOS)"
+        } else if cfg!(target_os = "windows") {
+            " (Windows)"
+        } else {
+            " (Desktop)"
+        };
+        let host_part = label
+            .strip_suffix(expected_suffix)
+            .expect("device label should end with OS suffix");
+        assert!(
+            !host_part.trim().is_empty(),
+            "device label host prefix should be non-empty, got {label:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_device_label_prefers_os_hostname_and_handles_empty_fallbacks() {
+        assert_eq!(
+            resolve_device_label(
+                Some("  MacBook-Pro.local \n"),
+                Some("WIN-BOX"),
+                Some("shell-host"),
+                "macOS"
+            ),
+            "MacBook-Pro.local (macOS)"
+        );
+        assert_eq!(
+            resolve_device_label(Some("   "), Some("  DESKTOP-123  "), Some("ignored"), "Windows"),
+            "DESKTOP-123 (Windows)"
+        );
+        assert_eq!(
+            resolve_device_label(None, Some(""), Some("  linux-dev\t"), "Desktop"),
+            "linux-dev (Desktop)"
+        );
+        assert_eq!(
+            resolve_device_label(None, None, None, "macOS"),
+            "Komma Desktop (macOS)"
+        );
+        assert_eq!(
+            resolve_device_label(Some(" \t\n "), Some("   "), Some(""), "macOS"),
+            "Komma Desktop (macOS)"
+        );
     }
 }
