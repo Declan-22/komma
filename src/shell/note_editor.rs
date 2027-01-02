@@ -1176,6 +1176,25 @@ impl NoteDoc {
         self.cursor_col = self.blocks[self.cursor_block].text.chars().count();
     }
 
+    pub fn move_doc_start(&mut self, extend: bool) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        self.prepare_move(extend);
+        self.cursor_block = 0;
+        self.cursor_col = 0;
+    }
+
+    pub fn move_doc_end(&mut self, extend: bool) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        self.prepare_move(extend);
+        let last = self.blocks.len() - 1;
+        self.cursor_block = last;
+        self.cursor_col = self.blocks[last].text.chars().count();
+    }
+
     pub fn move_word_left(&mut self, extend: bool) {
         if self.blocks.is_empty() {
             return;
@@ -1257,6 +1276,67 @@ impl NoteDoc {
         b.adjust_event_span_delete(0, self.cursor_col);
         self.cursor_col = 0;
         true
+    }
+
+    pub fn delete_to_line_end(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
+        let b = &mut self.blocks[self.cursor_block];
+        let len = b.text.chars().count();
+        if self.cursor_col >= len {
+            return false;
+        }
+        let start = Self::byte_index_at(&b.text, self.cursor_col);
+        b.text.truncate(start);
+        b.adjust_event_span_delete(self.cursor_col, len);
+        true
+    }
+
+    pub fn delete_word_right(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
+        let len = self.blocks[self.cursor_block].text.chars().count();
+        if self.cursor_col < len {
+            let b = &mut self.blocks[self.cursor_block];
+            let target = super::text_field::word_right_in_str(&b.text, self.cursor_col);
+            if target <= self.cursor_col {
+                return false;
+            }
+            let start = Self::byte_index_at(&b.text, self.cursor_col);
+            let end = Self::byte_index_at(&b.text, target);
+            b.text.drain(start..end);
+            b.adjust_event_span_delete(self.cursor_col, target);
+            return true;
+        }
+        if self.cursor_block + 1 < self.blocks.len() {
+            let removed = self.blocks.remove(self.cursor_block + 1);
+            let cur = &mut self.blocks[self.cursor_block];
+            let cur_len = cur.text.chars().count();
+            cur.text.push_str(&removed.text);
+            if cur.event_span.is_none() && removed.event_span.is_some() {
+                if let Some((es, ee)) = removed.event_span {
+                    cur.event_span = Some((es + cur_len, ee + cur_len));
+                    cur.schedule = removed.schedule;
+                    cur.kind = match cur.kind {
+                        BlockKind::Checklist { checked } => BlockKind::Event {
+                            checked: Some(checked),
+                        },
+                        _ => BlockKind::Event { checked: None },
+                    };
+                }
+            }
+            self.cursor_col = cur_len;
+            return true;
+        }
+        false
     }
 }
 
@@ -4945,6 +5025,123 @@ mod tests {
         assert_eq!(doc.cursor_col, 0);
         // Deleting to line start at column 0 is a no-op
         assert!(!doc.delete_to_line_start());
+    }
+
+    #[test]
+    fn note_doc_move_doc_start_and_end_with_and_without_selection() {
+        let mut doc = doc_from_lines(&["first line", "middle line", "last line"]);
+        doc.cursor_block = 1;
+        doc.cursor_col = 6;
+
+        doc.move_doc_start(false);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 0));
+        assert_eq!(doc.anchor, None);
+
+        doc.move_doc_end(false);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (2, 9));
+        assert_eq!(doc.anchor, None);
+
+        doc.cursor_block = 1;
+        doc.cursor_col = 7;
+        doc.move_doc_start(true);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 0));
+        assert_eq!(doc.selected_text().as_deref(), Some("first line\nmiddle "));
+
+        doc.move_doc_end(true);
+        assert_eq!((doc.cursor_block, doc.cursor_col), (2, 9));
+        assert_eq!(doc.selected_text().as_deref(), Some("line\nlast line"));
+    }
+
+    #[test]
+    fn note_doc_delete_to_line_end_and_delete_word_right_and_block_merge() {
+        let mut doc = doc_from_lines(&["alpha beta gamma", "second line"]);
+        doc.cursor_block = 0;
+        doc.cursor_col = 0;
+
+        // Forward word delete within block
+        assert!(doc.delete_word_right());
+        assert_eq!(doc.blocks[0].text, "beta gamma");
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 0));
+
+        // Selection deletion takes precedence over delete_word_right
+        doc.anchor = Some((0, 0));
+        doc.cursor_col = 4;
+        assert!(doc.delete_word_right());
+        assert_eq!(doc.blocks[0].text, " gamma");
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 0));
+        assert_eq!(doc.anchor, None);
+
+        // delete_to_line_end removes rest of line; at EOL it is a no-op
+        assert!(doc.delete_to_line_end());
+        assert_eq!(doc.blocks[0].text, "");
+        assert!(!doc.delete_to_line_end());
+
+        // Selection deletion takes precedence over delete_to_line_end
+        doc.blocks[0].text = "hello world".into();
+        doc.anchor = Some((0, 0));
+        doc.cursor_col = 6;
+        assert!(doc.delete_to_line_end());
+        assert_eq!(doc.blocks[0].text, "world");
+        assert_eq!(doc.cursor_col, 0);
+
+        // delete_word_right at end of block merges the next block
+        doc.cursor_col = 5;
+        assert!(doc.delete_word_right());
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].text, "worldsecond line");
+        assert_eq!((doc.cursor_block, doc.cursor_col), (0, 5));
+
+        // delete_word_right at end of last block is a no-op
+        doc.move_doc_end(false);
+        assert!(!doc.delete_word_right());
+    }
+
+    #[test]
+    fn note_doc_forward_delete_updates_and_preserves_event_span() {
+        let mut doc = doc_from_lines(&["Meet team @tomorrow sync", "next @friday"]);
+        let sched0 = crate::events::EventSchedule::on_date(
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+        );
+        doc.blocks[0].kind = BlockKind::Event { checked: None };
+        doc.blocks[0].schedule = Some(sched0.clone());
+        doc.blocks[0].event_span = Some((10, 19)); // "@tomorrow"
+
+        // Deleting word before event span shifts event_span left
+        doc.cursor_block = 0;
+        doc.cursor_col = 0;
+        assert!(doc.delete_word_right());
+        assert_eq!(doc.blocks[0].text, "team @tomorrow sync");
+        assert_eq!(doc.blocks[0].event_span, Some((5, 14)));
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Event { .. }));
+
+        // Deleting to line end after event span preserves event_span
+        doc.cursor_col = 14;
+        assert!(doc.delete_to_line_end());
+        assert_eq!(doc.blocks[0].text, "team @tomorrow");
+        assert_eq!(doc.blocks[0].event_span, Some((5, 14)));
+
+        // Deleting to line end overlapping event span clears event metadata
+        doc.cursor_col = 8;
+        assert!(doc.delete_to_line_end());
+        assert_eq!(doc.blocks[0].text, "team @to");
+        assert_eq!(doc.blocks[0].event_span, None);
+        assert!(doc.blocks[0].schedule.is_none());
+        assert_eq!(doc.blocks[0].kind, BlockKind::Paragraph);
+
+        // Merging a block that has an event_span transfers and shifts it
+        let sched1 = crate::events::EventSchedule::on_date(
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 5).unwrap(),
+        );
+        doc.blocks[1].kind = BlockKind::Event { checked: None };
+        doc.blocks[1].schedule = Some(sched1);
+        doc.blocks[1].event_span = Some((5, 12)); // "@friday"
+        doc.cursor_block = 0;
+        doc.cursor_col = 8;
+        assert!(doc.delete_word_right());
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].text, "team @tonext @friday");
+        assert_eq!(doc.blocks[0].event_span, Some((13, 20)));
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Event { checked: None }));
     }
 }
 
