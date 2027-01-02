@@ -137,17 +137,50 @@ fn shutdown_app_resources(cx: &mut App) {
     crate::tray::shutdown();
 }
 
+const BUNDLED_FONTS: &[(&str, &[u8])] = &[
+    (
+        "Geist-Regular.ttf",
+        include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    ),
+    (
+        "Geist-Medium.ttf",
+        include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    ),
+    (
+        "Geist-SemiBold.ttf",
+        include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    ),
+    (
+        "Geist-Bold.ttf",
+        include_bytes!("../assets/fonts/Geist-Bold.ttf"),
+    ),
+    (
+        "LibreBaskerville-Regular.ttf",
+        include_bytes!("../assets/fonts/LibreBaskerville-Regular.ttf"),
+    ),
+    (
+        "LibreBaskerville-Bold.ttf",
+        include_bytes!("../assets/fonts/LibreBaskerville-Bold.ttf"),
+    ),
+    (
+        "LibreBaskerville-Italic.ttf",
+        include_bytes!("../assets/fonts/LibreBaskerville-Italic.ttf"),
+    ),
+    (
+        "LibreBaskerville-BoldItalic.ttf",
+        include_bytes!("../assets/fonts/LibreBaskerville-BoldItalic.ttf"),
+    ),
+    (
+        "PaperMono-Regular.ttf",
+        include_bytes!("../assets/fonts/PaperMono-Regular.ttf"),
+    ),
+];
+
 fn load_fonts(cx: &mut App) {
-    let fonts: Vec<Cow<'static, [u8]>> = vec![
-        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-VariableFont_wght.ttf")),
-        Cow::Borrowed(include_bytes!(
-            "../assets/fonts/LibreBaskerville-VariableFont.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../assets/fonts/LibreBaskerville-Italic-VariableFont.ttf"
-        )),
-        Cow::Borrowed(include_bytes!("../assets/fonts/PaperMono-Regular.ttf")),
-    ];
+    let fonts: Vec<Cow<'static, [u8]>> = BUNDLED_FONTS
+        .iter()
+        .map(|(_, bytes)| Cow::Borrowed(*bytes))
+        .collect();
     cx.text_system()
         .add_fonts(fonts)
         .expect("failed to load bundled fonts");
@@ -283,6 +316,170 @@ fn bind_keys(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI};
+
+    fn read_u16_be(bytes: &[u8], offset: usize) -> u16 {
+        u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+    }
+
+    fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
+    fn find_sfnt_table<'a>(font: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+        if font.len() < 12 {
+            return None;
+        }
+        let num_tables = read_u16_be(font, 4) as usize;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if rec + 16 > font.len() {
+                break;
+            }
+            if &font[rec..rec + 4] == tag {
+                let offset = read_u32_be(font, rec + 8) as usize;
+                let length = read_u32_be(font, rec + 12) as usize;
+                return font.get(offset..offset + length);
+            }
+        }
+        None
+    }
+
+    fn read_name_id(name_table: &[u8], target_id: u16) -> Option<String> {
+        if name_table.len() < 6 {
+            return None;
+        }
+        let count = read_u16_be(name_table, 2) as usize;
+        let string_offset = read_u16_be(name_table, 4) as usize;
+        let mut fallback_mac = None;
+        for i in 0..count {
+            let rec = 6 + i * 12;
+            if rec + 12 > name_table.len() {
+                break;
+            }
+            let platform_id = read_u16_be(name_table, rec);
+            let encoding_id = read_u16_be(name_table, rec + 2);
+            let name_id = read_u16_be(name_table, rec + 6);
+            if name_id != target_id {
+                continue;
+            }
+            let length = read_u16_be(name_table, rec + 8) as usize;
+            let offset = string_offset + read_u16_be(name_table, rec + 10) as usize;
+            let Some(raw) = name_table.get(offset..offset + length) else {
+                continue;
+            };
+            // Prefer Windows Unicode BMP (platform 3, encoding 1) or Unicode (platform 0).
+            if (platform_id == 3 && encoding_id == 1) || platform_id == 0 {
+                let utf16: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                if let Ok(decoded) = String::from_utf16(&utf16) {
+                    return Some(decoded);
+                }
+            } else if platform_id == 1 && encoding_id == 0 && fallback_mac.is_none() {
+                fallback_mac = Some(raw.iter().map(|&b| b as char).collect());
+            }
+        }
+        fallback_mac
+    }
+
+    #[test]
+    fn bundled_fonts_expose_expected_static_family_weight_and_style() {
+        let expected: &[(&str, &str, u16, bool, bool)] = &[
+            ("Geist-Regular.ttf", FONT_UI, 400, false, false),
+            ("Geist-Medium.ttf", FONT_UI, 500, false, false),
+            ("Geist-SemiBold.ttf", FONT_UI, 600, false, false),
+            ("Geist-Bold.ttf", FONT_UI, 700, false, true),
+            (
+                "LibreBaskerville-Regular.ttf",
+                FONT_SERIF,
+                400,
+                false,
+                false,
+            ),
+            ("LibreBaskerville-Bold.ttf", FONT_SERIF, 700, false, true),
+            ("LibreBaskerville-Italic.ttf", FONT_SERIF, 400, true, false),
+            (
+                "LibreBaskerville-BoldItalic.ttf",
+                FONT_SERIF,
+                700,
+                true,
+                true,
+            ),
+            ("PaperMono-Regular.ttf", FONT_MONO, 400, false, false),
+        ];
+
+        assert_eq!(BUNDLED_FONTS.len(), expected.len());
+
+        for ((file_name, bytes), &(exp_file, exp_family, exp_weight, exp_italic, exp_bold)) in
+            BUNDLED_FONTS.iter().zip(expected.iter())
+        {
+            assert_eq!(*file_name, exp_file);
+            assert!(
+                find_sfnt_table(bytes, b"fvar").is_none(),
+                "{file_name} must be a static TTF without an fvar table"
+            );
+
+            let name_table = find_sfnt_table(bytes, b"name")
+                .unwrap_or_else(|| panic!("{file_name} missing name table"));
+            // OpenType typographic family (nameID 16) takes precedence over legacy family (nameID 1).
+            let family = read_name_id(name_table, 16)
+                .or_else(|| read_name_id(name_table, 1))
+                .unwrap_or_else(|| panic!("{file_name} missing family name"));
+            assert_eq!(family, exp_family, "{file_name} family name mismatch");
+
+            let os2 = find_sfnt_table(bytes, b"OS/2")
+                .unwrap_or_else(|| panic!("{file_name} missing OS/2 table"));
+            let weight_class = read_u16_be(os2, 4);
+            assert_eq!(
+                weight_class, exp_weight,
+                "{file_name} OS/2 usWeightClass mismatch"
+            );
+
+            let fs_selection = read_u16_be(os2, 62);
+            let head = find_sfnt_table(bytes, b"head")
+                .unwrap_or_else(|| panic!("{file_name} missing head table"));
+            let mac_style = read_u16_be(head, 44);
+
+            assert_eq!(
+                (fs_selection & 0x0001) != 0,
+                exp_italic,
+                "{file_name} OS/2 fsSelection ITALIC bit mismatch"
+            );
+            assert_eq!(
+                (mac_style & 0x0002) != 0,
+                exp_italic,
+                "{file_name} head macStyle ITALIC bit mismatch"
+            );
+            assert_eq!(
+                (fs_selection & 0x0020) != 0,
+                exp_bold,
+                "{file_name} OS/2 fsSelection BOLD bit mismatch"
+            );
+            assert_eq!(
+                (mac_style & 0x0001) != 0,
+                exp_bold,
+                "{file_name} head macStyle BOLD bit mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn load_fonts_registers_all_bundled_static_faces() {
+        gpui_platform::headless().run(|cx| {
+            load_fonts(cx);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
 
     #[test]
     fn close_callback_flushes_and_closes_when_tray_is_unsupported() {
