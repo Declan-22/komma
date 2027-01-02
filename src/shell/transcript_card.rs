@@ -1196,6 +1196,92 @@ pub fn render_live_waveform(
         .into_any_element()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AudioSettingsFocusLayout {
+    pub out_base: usize,
+    pub model_base: usize,
+    pub total_len: usize,
+    pub selectable_outputs: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioSettingsFocusTarget {
+    DefaultInput,
+    Input(usize),
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    DefaultOutput,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Output(usize),
+    Model(usize),
+}
+
+impl AudioSettingsFocusLayout {
+    pub(crate) fn new(
+        input_count: usize,
+        output_count: usize,
+        model_count: usize,
+        selectable_outputs: bool,
+    ) -> Self {
+        let out_base = 1 + input_count;
+        let model_base = if selectable_outputs {
+            out_base + 1 + output_count
+        } else {
+            out_base
+        };
+        let total_len = model_base + model_count;
+        Self {
+            out_base,
+            model_base,
+            total_len,
+            selectable_outputs,
+        }
+    }
+
+    pub(crate) fn resolve(&self, index: usize) -> Option<AudioSettingsFocusTarget> {
+        if index >= self.total_len {
+            return None;
+        }
+        if index == 0 {
+            Some(AudioSettingsFocusTarget::DefaultInput)
+        } else if index < self.out_base {
+            Some(AudioSettingsFocusTarget::Input(index - 1))
+        } else if self.selectable_outputs && index == self.out_base {
+            Some(AudioSettingsFocusTarget::DefaultOutput)
+        } else if self.selectable_outputs && index < self.model_base {
+            Some(AudioSettingsFocusTarget::Output(index - self.out_base - 1))
+        } else {
+            Some(AudioSettingsFocusTarget::Model(index - self.model_base))
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn render_macos_system_audio_status(t: &Theme) -> AnyElement {
+    div()
+        .px(rem(6.))
+        .py(rem(4.))
+        .rounded(rem(8.))
+        .flex()
+        .flex_col()
+        .gap(rem(2.))
+        .child(
+            div()
+                .text_sm()
+                .font_family(FONT_UI)
+                .font_weight(WEIGHT_MEDIUM)
+                .text_color(rgba(t.text_primary))
+                .child("All System Audio"),
+        )
+        .child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(rem(11.))
+                .text_color(rgba(t.text_muted))
+                .child("Captured via CoreAudio Process Tap"),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_audio_settings_popover(
     t: &Theme,
@@ -1210,7 +1296,8 @@ fn render_audio_settings_popover(
 ) -> AnyElement {
     let t_copy = *t;
     let opacity = progress.clamp(0.0, 1.0);
-    let out_base = 1 + inputs.len();
+    #[cfg(target_os = "macos")]
+    let _ = (outputs, selected_output);
 
     let mut content = smooth_scroll_wrapper(
         SmoothScrollId::AudioSettingsPopover,
@@ -1274,39 +1361,55 @@ fn render_audio_settings_popover(
                 .text_size(rem(11.))
                 .text_color(rgba(t.text_muted))
                 .child("Output (Desktop Audio)"),
-        )
-        .child(render_device_row(
-            "audio-out-default",
-            "System Default",
-            selected_output.is_none(),
-            focused_index == Some(out_base),
-            &t_copy,
-            {
-                let root = root.clone();
-                move |cx| {
-                    let _ = root.update(cx, |r, cx| r.set_output_device(None, cx));
-                }
-            },
-        ))
-        .children(outputs.iter().enumerate().map(|(i, name)| {
-            let is_sel = selected_output == Some(name.as_str());
-            let name_owned = name.clone();
-            let root = root.clone();
-            render_device_row(
-                &format!("audio-out-{i}"),
-                name,
-                is_sel,
-                focused_index == Some(out_base + 1 + i),
-                &t_copy,
-                move |cx| {
-                    let _ = root.update(cx, |r, cx| {
-                        r.set_output_device(Some(name_owned.clone()), cx)
-                    });
-                },
-            )
-        }));
+        );
 
-    if inputs.is_empty() && outputs.is_empty() {
+    #[cfg(target_os = "macos")]
+    {
+        content = content.child(render_macos_system_audio_status(t));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let out_base = AudioSettingsFocusLayout::new(inputs.len(), outputs.len(), 0, true).out_base;
+        content = content
+            .child(render_device_row(
+                "audio-out-default",
+                "System Default",
+                selected_output.is_none(),
+                focused_index == Some(out_base),
+                &t_copy,
+                {
+                    let root = root.clone();
+                    move |cx| {
+                        let _ = root.update(cx, |r, cx| r.set_output_device(None, cx));
+                    }
+                },
+            ))
+            .children(outputs.iter().enumerate().map(|(i, name)| {
+                let is_sel = selected_output == Some(name.as_str());
+                let name_owned = name.clone();
+                let root = root.clone();
+                render_device_row(
+                    &format!("audio-out-{i}"),
+                    name,
+                    is_sel,
+                    focused_index == Some(out_base + 1 + i),
+                    &t_copy,
+                    move |cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.set_output_device(Some(name_owned.clone()), cx)
+                        });
+                    },
+                )
+            }));
+    }
+
+    #[cfg(target_os = "macos")]
+    let no_devices = inputs.is_empty();
+    #[cfg(not(target_os = "macos"))]
+    let no_devices = inputs.is_empty() && outputs.is_empty();
+
+    if no_devices {
         content = content.child(
             div()
                 .px(rem(6.))
@@ -1608,8 +1711,8 @@ pub fn render_recording_settings_modal(
 ) -> AnyElement {
     let t_copy = *t;
     let p = progress.clamp(0.0, 1.0);
-    let out_base = 1 + inputs.len();
-    let model_base = out_base + 1 + outputs.len();
+    #[cfg(target_os = "macos")]
+    let _ = selected_output;
     let parakeet_ready = model_readiness.get(PARAKEET_V3_ID).copied().unwrap_or(false);
     let cohere_q8_ready = model_readiness
         .get(COHERE_NANO_Q8_ID)
@@ -1638,122 +1741,122 @@ pub fn render_recording_settings_modal(
         ("moonshine-base", "Moonshine Base", Some("Soon")),
         ("whisper-base-en", "Whisper base.en", Some("Soon")),
     ];
+    let focus_layout = AudioSettingsFocusLayout::new(
+        inputs.len(),
+        outputs.len(),
+        models.len(),
+        cfg!(not(target_os = "macos")),
+    );
+    let model_base = focus_layout.model_base;
 
-    let panel = div()
-        .id("recording-settings-modal")
-        .track_scroll(scroll_handle)
-        .occlude()
-        .absolute()
-        .top(rem(34.))
-        .right_0()
-        .w(rem(252.))
-        .max_h(rem(380.))
-        .overflow_y_scroll()
-        .rounded(rem(12.))
-        .bg(rgba(t.bg_canvas))
-        .border_1()
-        .border_color(rgba(t.border_color))
-        .shadow(vec![t.shadow_lg()])
-        .opacity(p)
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent recording settings modal press from dismissing backdrop
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            smooth_scroll_wrapper(
-                SmoothScrollId::RecordingSettingsModal,
-                scroll_handle.clone(),
-                root.clone(),
-            )
-            .px(rem(PANEL_PADDING_X))
-            .py(rem(PANEL_PADDING_Y))
-            .flex()
-            .flex_col()
-            .gap(rem(2.))
-            // Section 1: Microphone
-            .child(
-            div()
-                .px(rem(6.))
-                .pt(rem(4.))
-                .pb(rem(3.))
-                .font_family(FONT_UI)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(rem(11.))
-                .text_color(rgba(t.text_muted))
-                .child("Microphone"),
-        )
-        .child(render_device_row(
-            "rec-in-default",
-            "System Default",
-            selected_input.is_none(),
-            focused_index == Some(0),
-            t,
-            {
-                let root = root.clone();
-                move |cx| {
-                    let _ = root.update(cx, |r, cx| r.set_input_device(None, cx));
-                }
-            },
-        ))
-        .children(inputs.iter().enumerate().map(|(i, name)| {
-            let name_owned = name.clone();
-            let sel = selected_input == Some(name.as_str());
+    let mut content = smooth_scroll_wrapper(
+        SmoothScrollId::RecordingSettingsModal,
+        scroll_handle.clone(),
+        root.clone(),
+    )
+    .px(rem(PANEL_PADDING_X))
+    .py(rem(PANEL_PADDING_Y))
+    .flex()
+    .flex_col()
+    .gap(rem(2.))
+    // Section 1: Microphone
+    .child(
+        div()
+            .px(rem(6.))
+            .pt(rem(4.))
+            .pb(rem(3.))
+            .font_family(FONT_UI)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(rem(11.))
+            .text_color(rgba(t.text_muted))
+            .child("Microphone"),
+    )
+    .child(render_device_row(
+        "rec-in-default",
+        "System Default",
+        selected_input.is_none(),
+        focused_index == Some(0),
+        t,
+        {
             let root = root.clone();
-            render_device_row(
-                &format!("rec-in-{i}"),
-                name,
-                sel,
-                focused_index == Some(1 + i),
-                &t_copy,
-                move |cx| {
-                    let _ = root.update(cx, |r, cx| {
-                        r.set_input_device(Some(name_owned.clone()), cx);
-                    });
-                },
-            )
-        }))
-        .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
-        // Section 2: Desktop Audio
-        .child(
-            div()
-                .px(rem(6.))
-                .pt(rem(2.))
-                .pb(rem(3.))
-                .font_family(FONT_UI)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(rem(11.))
-                .text_color(rgba(t.text_muted))
-                .child("Desktop Audio"),
-        )
-        .child(render_device_row(
-            "rec-out-default",
-            "System Default",
-            selected_output.is_none(),
-            focused_index == Some(out_base),
-            t,
-            {
-                let root = root.clone();
-                move |cx| {
-                    let _ = root.update(cx, |r, cx| r.set_output_device(None, cx));
-                }
+            move |cx| {
+                let _ = root.update(cx, |r, cx| r.set_input_device(None, cx));
+            }
+        },
+    ))
+    .children(inputs.iter().enumerate().map(|(i, name)| {
+        let name_owned = name.clone();
+        let sel = selected_input == Some(name.as_str());
+        let root = root.clone();
+        render_device_row(
+            &format!("rec-in-{i}"),
+            name,
+            sel,
+            focused_index == Some(1 + i),
+            &t_copy,
+            move |cx| {
+                let _ = root.update(cx, |r, cx| {
+                    r.set_input_device(Some(name_owned.clone()), cx);
+                });
             },
-        ))
-        .children(outputs.iter().enumerate().map(|(i, name)| {
-            let name_owned = name.clone();
-            let sel = selected_output == Some(name.as_str());
-            let root = root.clone();
-            render_device_row(
-                &format!("rec-out-{i}"),
-                name,
-                sel,
-                focused_index == Some(out_base + 1 + i),
-                &t_copy,
-                move |cx| {
-                    let _ = root.update(cx, |r, cx| {
-                        r.set_output_device(Some(name_owned.clone()), cx);
-                    });
+        )
+    }))
+    .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
+    // Section 2: Desktop Audio
+    .child(
+        div()
+            .px(rem(6.))
+            .pt(rem(2.))
+            .pb(rem(3.))
+            .font_family(FONT_UI)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(rem(11.))
+            .text_color(rgba(t.text_muted))
+            .child("Desktop Audio"),
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        content = content.child(render_macos_system_audio_status(t));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let out_base = focus_layout.out_base;
+        content = content
+            .child(render_device_row(
+                "rec-out-default",
+                "System Default",
+                selected_output.is_none(),
+                focused_index == Some(out_base),
+                t,
+                {
+                    let root = root.clone();
+                    move |cx| {
+                        let _ = root.update(cx, |r, cx| r.set_output_device(None, cx));
+                    }
                 },
-            )
-        }))
+            ))
+            .children(outputs.iter().enumerate().map(|(i, name)| {
+                let name_owned = name.clone();
+                let sel = selected_output == Some(name.as_str());
+                let root = root.clone();
+                render_device_row(
+                    &format!("rec-out-{i}"),
+                    name,
+                    sel,
+                    focused_index == Some(out_base + 1 + i),
+                    &t_copy,
+                    move |cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.set_output_device(Some(name_owned.clone()), cx);
+                        });
+                    },
+                )
+            }));
+    }
+
+    let content = content
         .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         // Section 3: Models
         .child(
@@ -1838,8 +1941,28 @@ pub fn render_recording_settings_modal(
                             )
                         }),
                 )
-        })),
-        );
+        }));
+
+    let panel = div()
+        .id("recording-settings-modal")
+        .track_scroll(scroll_handle)
+        .occlude()
+        .absolute()
+        .top(rem(34.))
+        .right_0()
+        .w(rem(252.))
+        .max_h(rem(380.))
+        .overflow_y_scroll()
+        .rounded(rem(12.))
+        .bg(rgba(t.bg_canvas))
+        .border_1()
+        .border_color(rgba(t.border_color))
+        .shadow(vec![t.shadow_lg()])
+        .opacity(p)
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent recording settings modal press from dismissing backdrop
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(content);
 
     deferred(panel).with_priority(1070).into_any_element()
 }
@@ -4674,5 +4797,60 @@ mod tests {
         assert_eq!(effective_transcript_col_w_rem(0.0, 760.0, 2.0, 610.0), 268.0);
         // Ultra-narrow viewport clamps to minimum safe column width (160 rem)
         assert_eq!(effective_transcript_col_w_rem(400.0, 400.0, 2.0, 610.0), 160.0);
+    }
+
+    #[test]
+    fn audio_settings_focus_layout_with_selectable_outputs() {
+        let layout = AudioSettingsFocusLayout::new(2, 3, 5, true);
+        assert_eq!(layout.out_base, 3);
+        assert_eq!(layout.model_base, 7);
+        assert_eq!(layout.total_len, 12);
+
+        assert_eq!(layout.resolve(0), Some(AudioSettingsFocusTarget::DefaultInput));
+        assert_eq!(layout.resolve(1), Some(AudioSettingsFocusTarget::Input(0)));
+        assert_eq!(layout.resolve(2), Some(AudioSettingsFocusTarget::Input(1)));
+        assert_eq!(layout.resolve(3), Some(AudioSettingsFocusTarget::DefaultOutput));
+        assert_eq!(layout.resolve(4), Some(AudioSettingsFocusTarget::Output(0)));
+        assert_eq!(layout.resolve(5), Some(AudioSettingsFocusTarget::Output(1)));
+        assert_eq!(layout.resolve(6), Some(AudioSettingsFocusTarget::Output(2)));
+        assert_eq!(layout.resolve(7), Some(AudioSettingsFocusTarget::Model(0)));
+        assert_eq!(layout.resolve(11), Some(AudioSettingsFocusTarget::Model(4)));
+        assert_eq!(layout.resolve(12), None);
+    }
+
+    #[test]
+    fn audio_settings_focus_layout_without_selectable_outputs() {
+        // Even when output devices are enumerated, macOS skips output rows completely.
+        let layout = AudioSettingsFocusLayout::new(2, 3, 5, false);
+        assert_eq!(layout.out_base, 3);
+        assert_eq!(layout.model_base, 3);
+        assert_eq!(layout.total_len, 8);
+
+        assert_eq!(layout.resolve(0), Some(AudioSettingsFocusTarget::DefaultInput));
+        assert_eq!(layout.resolve(1), Some(AudioSettingsFocusTarget::Input(0)));
+        assert_eq!(layout.resolve(2), Some(AudioSettingsFocusTarget::Input(1)));
+        assert_eq!(layout.resolve(3), Some(AudioSettingsFocusTarget::Model(0)));
+        assert_eq!(layout.resolve(7), Some(AudioSettingsFocusTarget::Model(4)));
+        assert_eq!(layout.resolve(8), None);
+    }
+
+    #[test]
+    fn audio_settings_focus_layout_empty_devices() {
+        let with_out = AudioSettingsFocusLayout::new(0, 0, 5, true);
+        assert_eq!(with_out.out_base, 1);
+        assert_eq!(with_out.model_base, 2);
+        assert_eq!(with_out.total_len, 7);
+        assert_eq!(with_out.resolve(0), Some(AudioSettingsFocusTarget::DefaultInput));
+        assert_eq!(with_out.resolve(1), Some(AudioSettingsFocusTarget::DefaultOutput));
+        assert_eq!(with_out.resolve(2), Some(AudioSettingsFocusTarget::Model(0)));
+
+        let without_out = AudioSettingsFocusLayout::new(0, 0, 5, false);
+        assert_eq!(without_out.out_base, 1);
+        assert_eq!(without_out.model_base, 1);
+        assert_eq!(without_out.total_len, 6);
+        assert_eq!(without_out.resolve(0), Some(AudioSettingsFocusTarget::DefaultInput));
+        assert_eq!(without_out.resolve(1), Some(AudioSettingsFocusTarget::Model(0)));
+        assert_eq!(without_out.resolve(5), Some(AudioSettingsFocusTarget::Model(4)));
+        assert_eq!(without_out.resolve(6), None);
     }
 }

@@ -78,11 +78,11 @@ use super::speakers_page::{
 };
 use super::text_field::TextFieldState;
 use super::transcript_card::{
-    DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
-    TranscriptLayoutCache, TranscriptRowHeights, compute_sticky_timestamp_from_marks,
-    effective_transcript_col_w_rem, render_live_waveform, render_recording_settings_modal,
-    render_transcript_header_actions, render_transcript_jump_pill, render_transcript_page,
-    render_transcript_selection_pill,
+    AudioSettingsFocusLayout, AudioSettingsFocusTarget, DEFAULT_TRANSCRIPT_RAIL_WIDTH,
+    MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH, TranscriptLayoutCache,
+    TranscriptRowHeights, compute_sticky_timestamp_from_marks, effective_transcript_col_w_rem,
+    render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
+    render_transcript_jump_pill, render_transcript_page, render_transcript_selection_pill,
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::diarize::{
@@ -1069,9 +1069,12 @@ impl RootView {
         let selected_input_device = store
             .get("audio.input_device")
             .filter(|s| !s.trim().is_empty());
+        #[cfg(not(target_os = "macos"))]
         let selected_output_device = store
             .get("audio.output_device")
             .filter(|s| !s.trim().is_empty());
+        #[cfg(target_os = "macos")]
+        let selected_output_device = None;
 
         let standalone_events = store.list_standalone_events();
         let home_calendar_date = chrono::Local::now().date_naive();
@@ -9515,6 +9518,7 @@ impl RootView {
         cx.notify();
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn set_output_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
         self.store
             .set("audio.output_device", name.as_deref().unwrap_or(""));
@@ -13532,8 +13536,6 @@ impl RootView {
                 }
             }
             OverlayKind::AudioSettings => {
-                let out_base = 1 + self.audio_inputs.len();
-                let model_base = out_base + 1 + self.audio_outputs.len();
                 let models = [
                     PARAKEET_V3_ID,
                     COHERE_NANO_Q8_ID,
@@ -13541,7 +13543,13 @@ impl RootView {
                     "moonshine-base",
                     "whisper-base-en",
                 ];
-                let len = model_base + models.len();
+                let layout = AudioSettingsFocusLayout::new(
+                    self.audio_inputs.len(),
+                    self.audio_outputs.len(),
+                    models.len(),
+                    cfg!(not(target_os = "macos")),
+                );
+                let len = layout.total_len;
                 let cur = top.focus_index % len;
                 match key {
                     "up" => {
@@ -13565,25 +13573,33 @@ impl RootView {
                             .set_focus_index(OverlayKind::AudioSettings, len - 1);
                         cx.notify();
                     }
-                    "enter" | "space" => {
-                        if cur == 0 {
+                    "enter" | "space" => match layout.resolve(cur) {
+                        Some(AudioSettingsFocusTarget::DefaultInput) => {
                             self.set_input_device(None, cx);
-                        } else if cur < out_base {
-                            if let Some(name) = self.audio_inputs.get(cur - 1).cloned() {
+                        }
+                        Some(AudioSettingsFocusTarget::Input(i)) => {
+                            if let Some(name) = self.audio_inputs.get(i).cloned() {
                                 self.set_input_device(Some(name), cx);
                             }
-                        } else if cur == out_base {
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        Some(AudioSettingsFocusTarget::DefaultOutput) => {
                             self.set_output_device(None, cx);
-                        } else if cur < model_base {
-                            if let Some(name) = self.audio_outputs.get(cur - out_base - 1).cloned()
-                            {
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        Some(AudioSettingsFocusTarget::Output(i)) => {
+                            if let Some(name) = self.audio_outputs.get(i).cloned() {
                                 self.set_output_device(Some(name), cx);
                             }
-                        } else if let Some(&model_id) = models.get(cur - model_base) {
-                            self.set_selected_asr(model_id, cx);
-                            self.close_transcript_popovers(cx);
                         }
-                    }
+                        Some(AudioSettingsFocusTarget::Model(i)) => {
+                            if let Some(&model_id) = models.get(i) {
+                                self.set_selected_asr(model_id, cx);
+                                self.close_transcript_popovers(cx);
+                            }
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
