@@ -192,32 +192,76 @@ fn with_root(cx: &mut App, f: impl FnOnce(&mut RootView, &mut gpui::Context<Root
     }
 }
 
+fn with_or_reopen_root(
+    cx: &mut App,
+    make_store: impl FnOnce() -> Store,
+    f: impl FnOnce(&mut RootView, &mut gpui::Context<RootView>),
+) {
+    let existing = cx.try_global::<RootHandle>().and_then(|h| h.0.upgrade());
+    if let Some(root) = existing {
+        root.update(cx, f);
+        return;
+    }
+    reopen_or_focus_main_window_with_store(cx, make_store);
+    with_root(cx, f);
+}
+
+fn is_recording_voice_typing_shortcut(cx: &App) -> bool {
+    cx.try_global::<RootHandle>()
+        .and_then(|h| {
+            h.0.read_with(cx, |root, _| root.is_recording_voice_typing_shortcut())
+                .ok()
+        })
+        .unwrap_or(false)
+}
+
+fn active_or_main_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
+    cx.active_window().or_else(|| {
+        cx.windows()
+            .into_iter()
+            .find(|w| w.downcast::<RootView>().is_some())
+    })
+}
+
+fn close_active_window(cx: &mut App) {
+    let Some(window) = active_or_main_window(cx) else {
+        return;
+    };
+    let should_remove = if let Some(root_win) = window.downcast::<RootView>() {
+        if let Ok(root_weak) = root_win.update(cx, |_, _, cx| cx.entity().downgrade()) {
+            handle_main_window_should_close(&root_weak, cx)
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+    if should_remove {
+        let _ = window.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+}
+
 fn register_action_handlers(cx: &mut App) {
+    register_action_handlers_with_store(cx, Store::open_default);
+}
+
+fn register_action_handlers_with_store(
+    cx: &mut App,
+    make_store: impl Fn() -> Store + Clone + 'static,
+) {
     cx.on_action(|_: &Quit, cx| {
         shutdown_app_resources(cx);
         cx.quit();
     });
     cx.on_action(|_: &Hide, cx| {
-        let recording = cx
-            .try_global::<RootHandle>()
-            .and_then(|h| {
-                h.0.read_with(cx, |root, _| root.is_recording_voice_typing_shortcut())
-                    .ok()
-            })
-            .unwrap_or(false);
-        if !recording {
+        if !is_recording_voice_typing_shortcut(cx) {
             cx.hide();
         }
     });
     cx.on_action(|_: &Minimize, cx| {
-        let recording = cx
-            .try_global::<RootHandle>()
-            .and_then(|h| {
-                h.0.read_with(cx, |root, _| root.is_recording_voice_typing_shortcut())
-                    .ok()
-            })
-            .unwrap_or(false);
-        if !recording {
+        if !is_recording_voice_typing_shortcut(cx) {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, _| {
                     window.minimize_window();
@@ -225,55 +269,90 @@ fn register_action_handlers(cx: &mut App) {
             }
         }
     });
-    cx.on_action(|_: &ToggleTheme, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.toggle_theme(cx);
+    cx.on_action(|_: &Zoom, cx| {
+        if !is_recording_voice_typing_shortcut(cx) {
+            if let Some(window) = active_or_main_window(cx) {
+                let _ = window.update(cx, |_, window, _| {
+                    window.zoom_window();
+                });
             }
-        });
+        }
     });
-    cx.on_action(|_: &ToggleSidebar, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.toggle_sidebar(cx);
-            }
-        });
+    cx.on_action(|_: &CloseWindow, cx| {
+        if !is_recording_voice_typing_shortcut(cx) {
+            close_active_window(cx);
+        }
     });
-    cx.on_action(|_: &ToggleTranscript, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.toggle_transcript(cx);
-            }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &ToggleTheme, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.toggle_theme(cx);
+                }
+            });
         });
-    });
-    cx.on_action(|_: &ToggleSettings, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.toggle_settings(cx);
-            }
+    }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &ToggleSidebar, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.toggle_sidebar(cx);
+                }
+            });
         });
-    });
-    cx.on_action(|_: &ShowHome, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.open_or_focus(TabTarget::Home, cx);
-            }
+    }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &ToggleTranscript, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.toggle_transcript(cx);
+                }
+            });
         });
-    });
-    cx.on_action(|_: &ShowModels, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.open_or_focus(TabTarget::Models, cx);
-            }
+    }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &ToggleSettings, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.toggle_settings(cx);
+                }
+            });
         });
-    });
-    cx.on_action(|_: &NewMeeting, cx| {
-        with_root(cx, |root, cx| {
-            if !root.is_recording_voice_typing_shortcut() {
-                root.create_and_open_meeting(cx);
-            }
+    }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &ShowHome, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.open_or_focus(TabTarget::Home, cx);
+                }
+            });
         });
-    });
+    }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &ShowModels, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.open_or_focus(TabTarget::Models, cx);
+                }
+            });
+        });
+    }
+    {
+        let make_store = make_store.clone();
+        cx.on_action(move |_: &NewMeeting, cx| {
+            with_or_reopen_root(cx, &make_store, |root, cx| {
+                if !root.is_recording_voice_typing_shortcut() {
+                    root.create_and_open_meeting(cx);
+                }
+            });
+        });
+    }
     cx.on_action(|_: &CloseTab, cx| {
         with_root(cx, |root, cx| {
             if !root.is_recording_voice_typing_shortcut() {
@@ -295,28 +374,61 @@ fn register_action_handlers(cx: &mut App) {
             }
         });
     });
+    cx.on_action(|_: &Cut, cx| {
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.cut(cx);
+            }
+        });
+    });
+    cx.on_action(|_: &Copy, cx| {
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.copy(cx);
+            }
+        });
+    });
+    cx.on_action(|_: &Paste, cx| {
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.paste(cx);
+            }
+        });
+    });
+    cx.on_action(|_: &SelectAll, cx| {
+        with_root(cx, |root, cx| {
+            if !root.is_recording_voice_typing_shortcut() {
+                root.select_all(cx);
+            }
+        });
+    });
 }
 
-fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("secondary-n", NewMeeting, Some("KommaNormal")),
+        KeyBinding::new("secondary-n", NewMeeting, None),
         KeyBinding::new("secondary-w", CloseTab, Some("KommaNormal")),
         KeyBinding::new("secondary-\\", ToggleSidebar, Some("KommaNormal")),
         KeyBinding::new("secondary-shift-t", ToggleTheme, Some("KommaNormal")),
         KeyBinding::new("secondary-j", ToggleTranscript, Some("KommaNormal")),
         KeyBinding::new("secondary-z", Undo, Some("KommaNormal")),
         KeyBinding::new("secondary-shift-z", Redo, Some("KommaNormal")),
-        KeyBinding::new("secondary-,", ToggleSettings, Some("KommaNormal")),
-        KeyBinding::new("secondary-h", Hide, Some("KommaNormal")),
+        KeyBinding::new("secondary-,", ToggleSettings, None),
+        KeyBinding::new("secondary-h", Hide, None),
         KeyBinding::new("secondary-m", Minimize, Some("KommaNormal")),
-    ]);
+    ]
+}
+
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys(key_bindings());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI};
+    use gpui::Action;
 
     fn read_u16_be(bytes: &[u8], offset: usize) -> u16 {
         u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
@@ -593,6 +705,288 @@ mod tests {
             reopen_or_focus_main_window_with_store(cx, Store::open_in_memory);
             assert_eq!(cx.windows().len(), 1);
             assert!(cx.windows()[0].downcast::<RootView>().is_some());
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn windowless_content_actions_reopen_single_window_and_apply_action() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(ThemeMode::Light));
+            register_action_handlers_with_store(cx, Store::open_in_memory);
+
+            let close_all = |cx: &mut App| {
+                for w in cx.windows() {
+                    let _ = w.update(cx, |_, window, _| window.remove_window());
+                }
+                assert_eq!(cx.windows().len(), 0);
+            };
+
+            // 1. NewMeeting
+            close_all(cx);
+            cx.dispatch_action(&NewMeeting);
+            assert_eq!(cx.windows().len(), 1);
+            let win = cx.windows()[0].downcast::<RootView>().expect("RootView");
+            win.read_with(cx, |root, _| {
+                assert!(
+                    root.active_meeting_id.is_some(),
+                    "NewMeeting should create and open a meeting"
+                );
+            })
+            .unwrap();
+
+            // 2. ToggleSettings
+            close_all(cx);
+            cx.dispatch_action(&ToggleSettings);
+            assert_eq!(cx.windows().len(), 1);
+            let win = cx.windows()[0].downcast::<RootView>().expect("RootView");
+            win.read_with(cx, |root, _| {
+                assert!(
+                    root.settings_modal_open,
+                    "ToggleSettings should open settings modal"
+                );
+            })
+            .unwrap();
+
+            // 3. ShowHome
+            close_all(cx);
+            cx.dispatch_action(&ShowHome);
+            assert_eq!(cx.windows().len(), 1);
+            let win = cx.windows()[0].downcast::<RootView>().expect("RootView");
+            win.read_with(cx, |root, _| {
+                assert_eq!(
+                    root.active_page,
+                    Some(TabTarget::Home),
+                    "ShowHome should focus Home"
+                );
+            })
+            .unwrap();
+
+            // 4. ShowModels
+            close_all(cx);
+            cx.dispatch_action(&ShowModels);
+            assert_eq!(cx.windows().len(), 1);
+            let win = cx.windows()[0].downcast::<RootView>().expect("RootView");
+            win.read_with(cx, |root, _| {
+                assert_eq!(
+                    root.active_page,
+                    Some(TabTarget::Models),
+                    "ShowModels should open Models page"
+                );
+            })
+            .unwrap();
+
+            // 5. ToggleTheme
+            close_all(cx);
+            let mode_before = theme::mode(cx);
+            cx.dispatch_action(&ToggleTheme);
+            assert_eq!(cx.windows().len(), 1);
+            assert_ne!(
+                theme::mode(cx),
+                mode_before,
+                "ToggleTheme should toggle theme mode"
+            );
+
+            // 6. ToggleSidebar
+            close_all(cx);
+            cx.dispatch_action(&ToggleSidebar);
+            assert_eq!(cx.windows().len(), 1);
+            let win = cx.windows()[0].downcast::<RootView>().expect("RootView");
+            win.read_with(cx, |root, _| {
+                assert!(
+                    !root.sidebar_open,
+                    "ToggleSidebar should toggle default-open sidebar to closed"
+                );
+            })
+            .unwrap();
+
+            // 7. ToggleTranscript
+            close_all(cx);
+            cx.dispatch_action(&ToggleTranscript);
+            assert_eq!(cx.windows().len(), 1);
+            let win = cx.windows()[0].downcast::<RootView>().expect("RootView");
+            win.read_with(cx, |root, _| {
+                assert!(
+                    root.transcript_expanded,
+                    "ToggleTranscript should toggle default-closed transcript to open"
+                );
+            })
+            .unwrap();
+
+            // Re-dispatching while a window is open must never create duplicate windows.
+            cx.dispatch_action(&ToggleSettings);
+            assert_eq!(cx.windows().len(), 1);
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn windowless_window_scoped_actions_noop_without_opening_window() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(ThemeMode::Light));
+            register_action_handlers_with_store(cx, Store::open_in_memory);
+            assert_eq!(cx.windows().len(), 0);
+
+            cx.dispatch_action(&CloseTab);
+            cx.dispatch_action(&CloseWindow);
+            cx.dispatch_action(&Zoom);
+            cx.dispatch_action(&Minimize);
+            cx.dispatch_action(&Undo);
+            cx.dispatch_action(&Redo);
+            cx.dispatch_action(&Cut);
+            cx.dispatch_action(&Copy);
+            cx.dispatch_action(&Paste);
+            cx.dispatch_action(&SelectAll);
+
+            assert_eq!(
+                cx.windows().len(),
+                0,
+                "window-scoped actions must not open a window when windowless"
+            );
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn global_shortcuts_have_none_context_and_respect_voice_typing_recording() {
+        let bindings = key_bindings();
+        let has_global = |action_name: &str| {
+            bindings.iter().any(|b| {
+                b.action().name() == action_name && b.predicate().is_none()
+            })
+        };
+        assert!(
+            has_global(NewMeeting.name()),
+            "NewMeeting must be bound globally (None context)"
+        );
+        assert!(
+            has_global(ToggleSettings.name()),
+            "ToggleSettings must be bound globally (None context)"
+        );
+        assert!(
+            has_global(Hide.name()),
+            "Hide must be bound globally (None context)"
+        );
+
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(ThemeMode::Light));
+            register_action_handlers_with_store(cx, Store::open_in_memory);
+            let win = open_main_window(cx, Store::open_in_memory());
+
+            win.update(cx, |root, _window, cx| {
+                root.toggle_settings(cx);
+                root.start_voice_typing_shortcut_recording(
+                    crate::voice_typing::VoiceTypingAction::HoldToTalk,
+                    None,
+                    cx,
+                );
+                assert!(root.is_recording_voice_typing_shortcut());
+            })
+            .unwrap();
+
+            let meetings_before = win
+                .read_with(cx, |root, _| root.meetings.len())
+                .unwrap();
+            let settings_before = win
+                .read_with(cx, |root, _| root.settings_modal_open)
+                .unwrap();
+
+            cx.dispatch_action(&NewMeeting);
+            cx.dispatch_action(&ToggleSettings);
+            cx.dispatch_action(&Hide);
+
+            win.read_with(cx, |root, _| {
+                assert_eq!(
+                    root.meetings.len(),
+                    meetings_before,
+                    "NewMeeting must be suppressed while recording voice-typing shortcut"
+                );
+                assert_eq!(
+                    root.settings_modal_open, settings_before,
+                    "ToggleSettings must be suppressed while recording voice-typing shortcut"
+                );
+                assert!(
+                    root.is_recording_voice_typing_shortcut(),
+                    "shortcut recording must remain active"
+                );
+            })
+            .unwrap();
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn close_window_action_flushes_pending_saves_and_closes_active_window() {
+        gpui_platform::headless().run(|cx| {
+            theme::init(cx, Some(ThemeMode::Light));
+            register_action_handlers_with_store(cx, Store::open_in_memory);
+
+            let db_path = std::env::temp_dir().join(format!(
+                "komma-close-window-action-test-{}.db",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&db_path);
+            let store = Store::open_at(&db_path);
+            let space_id = store.spaces()[0].id;
+            let meeting_id = store.create_meeting(
+                space_id,
+                None,
+                "Close Window Action Test",
+                0,
+                "",
+                0,
+                "- [ ] Flush via CloseWindow",
+                "",
+            );
+
+            let win = open_main_window(cx, store);
+            win.update(cx, |root, window, cx| {
+                window.activate_window();
+                root.open_or_focus(TabTarget::Meeting(meeting_id), cx);
+                root.toggle_note_checkbox(0, cx);
+            })
+            .unwrap();
+
+            cx.dispatch_action(&CloseWindow);
+
+            if !crate::tray::is_supported() {
+                assert_eq!(
+                    cx.windows().len(),
+                    0,
+                    "CloseWindow should close the active window"
+                );
+            }
+
+            let after_close = Store::open_at(&db_path)
+                .meetings()
+                .into_iter()
+                .find(|m| m.id == meeting_id)
+                .expect("meeting exists after CloseWindow")
+                .raw_notes;
+            assert_eq!(
+                after_close, "[x] Flush via CloseWindow",
+                "CloseWindow must flush pending note saves before closing"
+            );
+
+            let _ = std::fs::remove_file(&db_path);
+            let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+            let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
 
             cx.spawn(async move |cx| {
                 let _ = cx.update(|cx| cx.quit());

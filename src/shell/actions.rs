@@ -8,6 +8,8 @@ actions!(
         Quit,
         Hide,
         Minimize,
+        Zoom,
+        CloseWindow,
         ToggleTheme,
         ToggleSidebar,
         ToggleTranscript,
@@ -18,6 +20,10 @@ actions!(
         CloseTab,
         Undo,
         Redo,
+        Cut,
+        Copy,
+        Paste,
+        SelectAll,
     ]
 );
 

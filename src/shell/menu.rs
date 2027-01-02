@@ -3,8 +3,8 @@
 use gpui::{Action, OsAction, SharedString, SystemMenuType};
 
 use super::actions::{
-    CloseTab, Hide, Minimize, NewMeeting, Quit, Redo, ShowHome, ShowModels, ToggleSettings,
-    ToggleSidebar, ToggleTheme, ToggleTranscript, Undo,
+    CloseTab, CloseWindow, Copy, Cut, Hide, Minimize, NewMeeting, Paste, Quit, Redo, SelectAll,
+    ShowHome, ShowModels, ToggleSettings, ToggleSidebar, ToggleTheme, ToggleTranscript, Undo, Zoom,
 };
 
 /// Formats a primary-modifier shortcut for display on the given platform.
@@ -134,6 +134,11 @@ pub fn native_menus() -> Vec<gpui::Menu> {
         gpui::Menu::new("Edit").items([
             gpui::MenuItem::os_action("Undo", Undo, OsAction::Undo),
             gpui::MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            gpui::MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            gpui::MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            gpui::MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
         gpui::Menu::new("View").items([
             gpui::MenuItem::action("Home", ShowHome),
@@ -144,7 +149,12 @@ pub fn native_menus() -> Vec<gpui::Menu> {
             gpui::MenuItem::separator(),
             gpui::MenuItem::action("Toggle Theme", ToggleTheme),
         ]),
-        gpui::Menu::new("Window").items([gpui::MenuItem::action("Minimize", Minimize)]),
+        gpui::Menu::new("Window").items([
+            gpui::MenuItem::action("Minimize", Minimize),
+            gpui::MenuItem::action("Zoom", Zoom),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action("Close Window", CloseWindow),
+        ]),
     ]
 }
 
@@ -181,6 +191,51 @@ mod tests {
         let menus = native_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
         assert_eq!(names, vec!["Komma", "File", "Edit", "View", "Window"]);
+    }
+
+    #[test]
+    fn native_menus_include_standard_edit_and_window_items() {
+        let menus = native_menus();
+
+        let edit = menus
+            .iter()
+            .find(|m| m.name.as_ref() == "Edit")
+            .expect("Edit menu should exist");
+        let edit_items: Vec<(&str, Option<OsAction>)> = edit
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                gpui::MenuItem::Action {
+                    name, os_action, ..
+                } => Some((name.as_ref(), *os_action)),
+                _ => None,
+            })
+            .collect();
+        let edit_names: Vec<&str> = edit_items.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            edit_names,
+            vec!["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]
+        );
+        assert!(matches!(edit_items[0].1, Some(OsAction::Undo)));
+        assert!(matches!(edit_items[1].1, Some(OsAction::Redo)));
+        assert!(matches!(edit_items[2].1, Some(OsAction::Cut)));
+        assert!(matches!(edit_items[3].1, Some(OsAction::Copy)));
+        assert!(matches!(edit_items[4].1, Some(OsAction::Paste)));
+        assert!(matches!(edit_items[5].1, Some(OsAction::SelectAll)));
+
+        let window = menus
+            .iter()
+            .find(|m| m.name.as_ref() == "Window")
+            .expect("Window menu should exist");
+        let window_items: Vec<&str> = window
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                gpui::MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(window_items, vec!["Minimize", "Zoom", "Close Window"]);
     }
 
     #[test]
