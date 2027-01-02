@@ -41,21 +41,41 @@ cp "${KOMMA_BIN}" "${PKG_DIR}/komma"
 cp "${LLM_BIN}" "${PKG_DIR}/komma-llm"
 chmod +x "${PKG_DIR}/komma" "${PKG_DIR}/komma-llm"
 
-# Copy any sidecar .so libraries if present
+# Copy any sidecar .so and versioned .so.* libraries if present (preserving symlinks)
 shopt -s nullglob
-for so in "${BIN_DIR}"/*.so; do
-  cp "${so}" "${PKG_DIR}/"
+for so in "${BIN_DIR}"/*.so "${BIN_DIR}"/*.so.*; do
+  cp -a "${so}" "${PKG_DIR}/"
 done
 shopt -u nullglob
 
+# Keep top-level komma.png for backward compatibility with older installers/updaters
 cp "${REPO_ROOT}/assets/icons/png/komma-256.png" "${PKG_DIR}/komma.png"
+
+# Bundle multi-size PNG icons and scalable SVG into the hicolor icon theme layout
+for size in 16 24 32 48 64 128 256 512; do
+  ICON_SRC="${REPO_ROOT}/assets/icons/png/komma-${size}.png"
+  if [[ ! -f "${ICON_SRC}" ]]; then
+    echo "Missing ${ICON_SRC}" >&2
+    exit 1
+  fi
+  mkdir -p "${PKG_DIR}/icons/hicolor/${size}x${size}/apps"
+  cp "${ICON_SRC}" "${PKG_DIR}/icons/hicolor/${size}x${size}/apps/komma.png"
+done
+
+SVG_SRC="${REPO_ROOT}/assets/icons/kommalogo.svg"
+if [[ ! -f "${SVG_SRC}" ]]; then
+  echo "Missing ${SVG_SRC}" >&2
+  exit 1
+fi
+mkdir -p "${PKG_DIR}/icons/hicolor/scalable/apps"
+cp "${SVG_SRC}" "${PKG_DIR}/icons/hicolor/scalable/apps/komma.svg"
 
 cat > "${PKG_DIR}/komma.desktop" <<EOF
 [Desktop Entry]
 Name=Komma
 Comment=Local-first AI meeting notes & transcription
-Exec=%INSTALL_DIR%/komma %U
-Icon=%ICON_PATH%
+Exec="%INSTALL_DIR%/komma" %U
+Icon=komma
 Terminal=false
 Type=Application
 Categories=Office;AudioVideo;Utility;
