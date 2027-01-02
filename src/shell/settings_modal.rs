@@ -264,6 +264,7 @@ pub fn render_settings_modal(
     reduce_motion_mode: ReduceMotionMode,
     dictionary: &[DictionaryEntry],
     voice_typing_enabled: bool,
+    voice_typing_macos_permissions: Option<crate::voice_typing_os::MacOsVoiceTypingPermissions>,
     voice_typing_subpage: VoiceTypingSubpage,
     voice_typing_shortcuts: &VoiceTypingShortcuts,
     voice_typing_recording: Option<(VoiceTypingAction, Option<usize>)>,
@@ -433,6 +434,7 @@ pub fn render_settings_modal(
             t,
             root.clone(),
             voice_typing_enabled,
+            voice_typing_macos_permissions,
             voice_typing_subpage,
             voice_typing_shortcuts,
             voice_typing_recording,
@@ -2904,6 +2906,7 @@ fn render_voice_typing_tab(
     t: &Theme,
     root: WeakEntity<RootView>,
     voice_typing_enabled: bool,
+    macos_permissions: Option<crate::voice_typing_os::MacOsVoiceTypingPermissions>,
     subpage: VoiceTypingSubpage,
     shortcuts: &VoiceTypingShortcuts,
     recording: Option<(VoiceTypingAction, Option<usize>)>,
@@ -2931,6 +2934,7 @@ fn render_voice_typing_tab(
             t,
             root.clone(),
             voice_typing_enabled,
+            macos_permissions,
             shortcuts,
             replacements.len(),
             languages,
@@ -2998,6 +3002,7 @@ fn render_voice_typing_main(
     t: &Theme,
     root: WeakEntity<RootView>,
     voice_typing_enabled: bool,
+    macos_permissions: Option<crate::voice_typing_os::MacOsVoiceTypingPermissions>,
     shortcuts: &VoiceTypingShortcuts,
     replacement_count: usize,
     languages: &[String],
@@ -3387,6 +3392,182 @@ fn render_voice_typing_main(
             .into_any_element()
     };
 
+    let macos_perm_banner: Option<AnyElement> = macos_permissions
+        .filter(|p| p.any_missing())
+        .map(|perms| {
+            let root_refresh = root.clone();
+            let root_ax = root.clone();
+            let root_im = root.clone();
+            let render_perm_row = |id: &'static str,
+                                   label: &'static str,
+                                   detail: &'static str,
+                                   granted: bool,
+                                   pane: crate::voice_typing_os::MacOsPrivacyPane,
+                                   root_btn: WeakEntity<RootView>| {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.))
+                                    .line_height(rem(15.))
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .text_size(rem(11.))
+                                    .line_height(rem(14.))
+                                    .text_color(rgba(t_copy.text_muted))
+                                    .child(detail),
+                            ),
+                    )
+                    .child(if granted {
+                        div()
+                            .h(rem(22.))
+                            .px(rem(8.))
+                            .rounded(rem(6.))
+                            .bg(rgba(t_copy.bg_canvas))
+                            .border_1()
+                            .border_color(rgba(t_copy.border_subtle))
+                            .flex()
+                            .items_center()
+                            .font_family(FONT_UI)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(rem(11.))
+                            .text_color(rgba(t_copy.text_muted))
+                            .child("Granted")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(id)
+                            .h(rem(22.))
+                            .px(rem(8.))
+                            .rounded(rem(6.))
+                            .bg(rgba(t_copy.bg_canvas))
+                            .border_1()
+                            .border_color(rgba(t_copy.border_color))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .font_family(FONT_UI)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(rem(11.))
+                            .text_color(rgba(t_copy.text_primary))
+                            .on_clickable(move |_, _, cx| {
+                                let _ = root_btn.update(cx, |r, cx| {
+                                    r.open_voice_typing_macos_privacy_pane(pane, cx);
+                                });
+                            })
+                            .child("Open Settings")
+                            .into_any_element()
+                    })
+            };
+
+            div()
+                .id("settings-vt-macos-permissions")
+                .w_full()
+                .rounded(rem(14.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(with_alpha(t.accent, 0.45)))
+                .px(rem(14.))
+                .py(rem(12.))
+                .flex()
+                .flex_col()
+                .gap(rem(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(rem(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(rem(12.5))
+                                        .line_height(rem(15.))
+                                        .text_color(rgba(t.text_primary))
+                                        .child("macOS permissions required"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .text_size(rem(11.))
+                                        .line_height(rem(14.))
+                                        .text_color(rgba(t.text_muted))
+                                        .child(
+                                            "Grant access in System Settings so global shortcuts and auto-paste work across apps.",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-vt-macos-perm-recheck")
+                                .h(rem(22.))
+                                .px(rem(8.))
+                                .rounded(rem(6.))
+                                .bg(rgba(t.bg_canvas))
+                                .border_1()
+                                .border_color(rgba(t.border_color))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(11.))
+                                .text_color(rgba(t.text_secondary))
+                                .on_clickable(move |_, _, cx| {
+                                    let _ = root_refresh.update(cx, |r, cx| {
+                                        r.refresh_voice_typing_macos_permissions(cx);
+                                    });
+                                })
+                                .child("Re-check"),
+                        ),
+                )
+                .child(render_dashed_divider(t.border_color, 0.0, 0.0))
+                .child(render_perm_row(
+                    "settings-vt-macos-perm-accessibility",
+                    "Accessibility",
+                    "Required to paste text into focused fields and detect text inputs.",
+                    perms.accessibility_granted,
+                    crate::voice_typing_os::MacOsPrivacyPane::Accessibility,
+                    root_ax,
+                ))
+                .child(render_perm_row(
+                    "settings-vt-macos-perm-input-monitoring",
+                    "Input Monitoring",
+                    "Required to listen for global Voice Typing shortcuts in other apps.",
+                    perms.input_monitoring_granted,
+                    crate::voice_typing_os::MacOsPrivacyPane::InputMonitoring,
+                    root_im,
+                ))
+                .into_any_element()
+        });
+
     div()
         .w_full()
         .flex()
@@ -3402,6 +3583,7 @@ fn render_voice_typing_main(
                 .text_color(rgba(t.text_primary))
                 .child("Voice typing"),
         )
+        .when_some(macos_perm_banner, |el, banner| el.child(banner))
         .child(
             div()
                 .w_full()

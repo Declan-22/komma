@@ -1,7 +1,7 @@
 [workspace]
 members = [".", "komma-llm"]
 default-members = ["."]
-exclude = ["patches/gpui_windows"]
+exclude = ["patches/gpui_windows", "patches/gpui_apple"]
 
 [workspace.package]
 version = "0.1.2"
@@ -63,7 +63,8 @@ strip = true
 lto = "thin"
 codegen-units = 1
 
-# Patch gpui_windows (pinned to Zed rev 91bf967e279fba3b326c096aeb66053cb2373547) to use
-# premultiplied Porter-Duff SrcOver alpha blending (DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA).
+# Patch gpui_windows & gpui_apple (pinned to Zed rev 91bf967e279fba3b326c096aeb66053cb2373547) to use
+# premultiplied Porter-Duff SrcOver alpha blending (D3D11_BLEND_INV_SRC_ALPHA / MTLBlendFactor::OneMinusSourceAlpha).
 [patch."https://github.com/zed-industries/zed.git"]
 gpui_windows = { path = "patches/gpui_windows" }
+gpui_apple = { path = "patches/gpui_apple" }

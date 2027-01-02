@@ -65,7 +65,10 @@ use crate::voice_typing::{
 use crate::voice_typing_engine::{
     DictationResult, VoiceTypingAsrWorker, VoiceTypingCaptureWorker, VoiceTypingMeter,
 };
-use crate::voice_typing_os::{self, ForegroundFocusState, VoiceTypingHotkeyEvent};
+use crate::voice_typing_os::{
+    self, ForegroundFocusState, MacOsPrivacyPane, MacOsVoiceTypingPermissions,
+    VoiceTypingHotkeyEvent,
+};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
@@ -828,6 +831,7 @@ pub struct RootView {
     settings_modal_open: bool,
     settings_tab: SettingsTab,
     voice_typing_enabled: bool,
+    voice_typing_macos_permissions: Option<MacOsVoiceTypingPermissions>,
     voice_typing_subpage: VoiceTypingSubpage,
     voice_typing_shortcuts: VoiceTypingShortcuts,
     voice_typing_recording: Option<(VoiceTypingAction, Option<usize>)>,
@@ -1180,6 +1184,7 @@ impl RootView {
             settings_modal_open: false,
             settings_tab: SettingsTab::Appearance,
             voice_typing_enabled,
+            voice_typing_macos_permissions: voice_typing_os::macos_voice_typing_permissions(),
             voice_typing_subpage: VoiceTypingSubpage::Main,
             voice_typing_shortcuts,
             voice_typing_recording: None,
@@ -3274,6 +3279,10 @@ impl RootView {
         } else {
             self.close_menu(cx);
             self.settings_modal_open = true;
+            if self.settings_tab == SettingsTab::VoiceTyping {
+                self.voice_typing_macos_permissions =
+                    voice_typing_os::macos_voice_typing_permissions();
+            }
             let initial_focus = match self.settings_tab {
                 SettingsTab::Appearance => 0,
                 SettingsTab::Dictionary => 4, // DictTermInput
@@ -3365,6 +3374,8 @@ impl RootView {
             self.clear_fades_with_prefix("vt-hov-");
             self.voice_typing_lang_picker_open = false;
             self.voice_typing_mic_picker_open = false;
+            self.voice_typing_macos_permissions =
+                voice_typing_os::macos_voice_typing_permissions();
             self.refresh_audio_devices(cx);
             self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
         } else {
@@ -3385,7 +3396,15 @@ impl RootView {
             self.store
                 .set("voice_typing.enabled", if enabled { "1" } else { "0" });
             voice_typing_os::set_hook_enabled(enabled);
+            self.voice_typing_macos_permissions =
+                voice_typing_os::macos_voice_typing_permissions();
             if enabled {
+                if self
+                    .voice_typing_macos_permissions
+                    .is_some_and(|p| p.all_granted())
+                {
+                    voice_typing_os::ensure_global_hook_started();
+                }
                 self.voice_typing_asr.preinit_backends();
             } else {
                 self.cancel_voice_typing_dictation(cx);
@@ -3393,6 +3412,25 @@ impl RootView {
             }
             cx.notify();
         }
+    }
+
+    pub fn refresh_voice_typing_macos_permissions(&mut self, cx: &mut Context<Self>) {
+        let perms = voice_typing_os::macos_voice_typing_permissions();
+        self.voice_typing_macos_permissions = perms;
+        if perms.is_some_and(|p| p.all_granted()) {
+            voice_typing_os::ensure_global_hook_started();
+        }
+        cx.notify();
+    }
+
+    pub fn open_voice_typing_macos_privacy_pane(
+        &mut self,
+        pane: MacOsPrivacyPane,
+        cx: &mut Context<Self>,
+    ) {
+        voice_typing_os::open_macos_privacy_pane(pane);
+        self.voice_typing_macos_permissions = voice_typing_os::macos_voice_typing_permissions();
+        cx.notify();
     }
 
     pub fn set_voice_typing_subpage(
@@ -17459,6 +17497,7 @@ impl Render for RootView {
                     self.reduce_motion_mode,
                     &self.dictionary,
                     self.voice_typing_enabled,
+                    self.voice_typing_macos_permissions,
                     self.voice_typing_subpage,
                     &self.voice_typing_shortcuts,
                     self.voice_typing_recording.or_else(|| {

@@ -367,12 +367,22 @@ fn hit_test_sync_canvas(bounds: HudContainerBounds) -> AnyElement {
     .into_any_element()
 }
 
-fn extract_win32_hwnd(window: &Window) -> Option<usize> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    match handle.as_raw() {
+fn extract_native_hud_handle_from_raw(raw: RawWindowHandle) -> Option<usize> {
+    match raw {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as usize),
+        RawWindowHandle::AppKit(appkit) => Some(appkit.ns_view.as_ptr() as usize),
         _ => None,
     }
+}
+
+fn extract_native_hud_handle(window: &Window) -> Option<usize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    extract_native_hud_handle_from_raw(handle.as_raw())
+}
+
+#[cfg(test)]
+fn extract_win32_hwnd(window: &Window) -> Option<usize> {
+    extract_native_hud_handle(window)
 }
 
 pub struct VoiceTypingHudView {
@@ -464,7 +474,7 @@ impl VoiceTypingHudView {
                 ..Default::default()
             },
             move |window, cx| {
-                let hwnd = extract_win32_hwnd(window);
+                let hwnd = extract_native_hud_handle(window);
                 if let Some(hwnd_raw) = hwnd {
                     crate::voice_typing_os::configure_hud_window_hidden(hwnd_raw);
                     cx.foreground_executor()
@@ -3094,5 +3104,17 @@ mod tests {
                 .keep_going
         );
         assert!(hud.closing);
+    }
+
+    #[test]
+    fn extract_native_hud_handle_from_raw_supports_win32_and_appkit() {
+        let win32_hwnd = std::num::NonZeroIsize::new(0x1234).unwrap();
+        let win32_raw = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(win32_hwnd));
+        assert_eq!(extract_native_hud_handle_from_raw(win32_raw), Some(0x1234));
+
+        let ns_view = std::ptr::NonNull::new(0x5678 as *mut std::ffi::c_void).unwrap();
+        let appkit_raw =
+            RawWindowHandle::AppKit(raw_window_handle::AppKitWindowHandle::new(ns_view));
+        assert_eq!(extract_native_hud_handle_from_raw(appkit_raw), Some(0x5678));
     }
 }
