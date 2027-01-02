@@ -23,7 +23,7 @@ use super::ClickableControl;
 use super::calendar_ui::{
     EventModalState, TimelineDragMode, compute_home_events_height, render_home_coming_up,
 };
-use super::chrome::{TopBar, top_bar_control_cluster_width};
+use super::chrome::{TopBar, top_bar_control_cluster_width_px};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::event_popover::{
@@ -2487,8 +2487,9 @@ impl RootView {
 
     // ---------- Peeklet TabBar Methods (Scroll, Drag-Reorder, Pin, Right-Click Menu) ----------
 
-    pub fn left_occupancy(&self, is_fullscreen: bool) -> f32 {
-        (SIDEBAR_WIDTH * self.sidebar_progress).max(top_bar_control_cluster_width(is_fullscreen))
+    pub fn left_occupancy(&self, is_fullscreen: bool, scale: f32) -> f32 {
+        (SIDEBAR_WIDTH * self.sidebar_progress * scale)
+            .max(top_bar_control_cluster_width_px(is_fullscreen, scale))
     }
 
     fn tab_width_of(&self, tab_id: i64) -> f32 {
@@ -16548,6 +16549,8 @@ impl Render for RootView {
         let target_rem = px(18.4 * self.ui_scale);
         if (window.rem_size().as_f32() - target_rem.as_f32()).abs() > 0.01 {
             window.set_rem_size(target_rem);
+            #[cfg(target_os = "macos")]
+            super::chrome::sync_macos_traffic_light_position(window, self.ui_scale);
         }
 
         let sm_target = if self.settings_modal_open { 1.0 } else { 0.0 };
@@ -17357,6 +17360,7 @@ impl Render for RootView {
                     self.overlays
                         .visual_focus_index_of(OverlayKind::AppMenuSubmenu { menu_index: mi })
                 });
+                let scale = window.rem_size().as_f32() / 16.0;
                 el.child(
                     deferred(AppMenu {
                         root: root.clone(),
@@ -17364,7 +17368,10 @@ impl Render for RootView {
                         animation: self.menu_animation,
                         focused_menu: self.overlays.visual_focus_index_of(OverlayKind::AppMenu),
                         focused_submenu_item,
-                        menu_left: super::dropdown::app_menu_left(window.is_fullscreen()),
+                        menu_left_px: super::dropdown::app_menu_left_px(
+                            window.is_fullscreen(),
+                            scale,
+                        ),
                     })
                     .with_priority(1000),
                 )

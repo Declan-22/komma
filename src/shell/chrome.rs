@@ -20,9 +20,9 @@ const TOP_BAR_BUTTON_SIZE: f32 = 24.0;
 const TOP_BAR_ICON_SIZE: f32 = 20.0;
 pub const TOP_BAR_CONTROL_CLUSTER_WIDTH: f32 = 86.0;
 pub const TOP_BAR_LEFT_PADDING_COMPACT: f32 = 6.0;
-/// Extra design-time left inset (in `rem(...)` units) reserved for macOS traffic
-/// lights in windowed mode: `(6.0 + 62.0) * 1.15 = 78.2px` at 100% UI scale.
-pub const MACOS_LEFT_INSET_REM: f32 = 62.0;
+/// Extra fixed physical-point (`px`) left inset reserved for native macOS traffic
+/// lights in windowed mode, independent of UI scale.
+pub const MACOS_LEFT_INSET_PX: f32 = 72.0;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MACOS_TRAFFIC_LIGHT_X: f32 = 12.0;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -48,33 +48,66 @@ pub fn macos_traffic_light_position(ui_scale: f32) -> gpui::Point<gpui::Pixels> 
     gpui::point(px(MACOS_TRAFFIC_LIGHT_X), px(y))
 }
 
+/// Apply the recomputed vertical macOS traffic-light origin to the live window.
+///
+/// Delegates to `gpui::Window::set_traffic_light_position`, which updates
+/// `gpui_macos`'s `MacWindowState` and safely no-ops in fullscreen or when native
+/// titlebar subviews are unavailable.
+#[cfg(target_os = "macos")]
+pub fn sync_macos_traffic_light_position(window: &Window, ui_scale: f32) {
+    window.set_traffic_light_position(macos_traffic_light_position(ui_scale));
+}
+
 #[inline]
-pub fn top_bar_left_extra_inset_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
+pub fn top_bar_left_extra_inset_px_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
     if is_macos && !is_fullscreen {
-        MACOS_LEFT_INSET_REM
+        MACOS_LEFT_INSET_PX
     } else {
         0.0
     }
 }
 
 #[inline]
-pub fn top_bar_left_padding_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
-    TOP_BAR_LEFT_PADDING_COMPACT + top_bar_left_extra_inset_for_platform(is_macos, is_fullscreen)
+pub fn top_bar_left_padding_px_for_platform(
+    is_macos: bool,
+    is_fullscreen: bool,
+    scale: f32,
+) -> f32 {
+    top_bar_left_extra_inset_px_for_platform(is_macos, is_fullscreen)
+        + TOP_BAR_LEFT_PADDING_COMPACT * scale
 }
 
 #[inline]
-pub fn top_bar_left_padding(is_fullscreen: bool) -> f32 {
-    top_bar_left_padding_for_platform(cfg!(target_os = "macos"), is_fullscreen)
+pub fn top_bar_left_padding_px(is_fullscreen: bool, scale: f32) -> f32 {
+    top_bar_left_padding_px_for_platform(cfg!(target_os = "macos"), is_fullscreen, scale)
 }
 
 #[inline]
-pub fn top_bar_control_cluster_width_for_platform(is_macos: bool, is_fullscreen: bool) -> f32 {
-    TOP_BAR_CONTROL_CLUSTER_WIDTH + top_bar_left_extra_inset_for_platform(is_macos, is_fullscreen)
+pub fn top_bar_control_cluster_width_px_for_platform(
+    is_macos: bool,
+    is_fullscreen: bool,
+    scale: f32,
+) -> f32 {
+    top_bar_left_extra_inset_px_for_platform(is_macos, is_fullscreen)
+        + TOP_BAR_CONTROL_CLUSTER_WIDTH * scale
 }
 
 #[inline]
-pub fn top_bar_control_cluster_width(is_fullscreen: bool) -> f32 {
-    top_bar_control_cluster_width_for_platform(cfg!(target_os = "macos"), is_fullscreen)
+pub fn top_bar_control_cluster_width_px(is_fullscreen: bool, scale: f32) -> f32 {
+    top_bar_control_cluster_width_px_for_platform(cfg!(target_os = "macos"), is_fullscreen, scale)
+}
+
+fn handle_titlebar_drag_mouse_down(
+    root: &WeakEntity<RootView>,
+    event: &gpui::MouseDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let _ = root.update(cx, |root, cx| root.close_menu(cx));
+    if event.click_count == 2 {
+        window.titlebar_double_click();
+        cx.stop_propagation();
+    }
 }
 
 #[inline]
@@ -340,8 +373,8 @@ impl gpui::RenderOnce for TopBar {
         let t = *crate::theme::active(cx);
         let scale = window.rem_size().as_f32() / 16.0;
         let is_fullscreen = window.is_fullscreen();
-        let left_padding = top_bar_left_padding(is_fullscreen);
-        let cluster_width_px = top_bar_control_cluster_width(is_fullscreen) * scale;
+        let left_padding_px = top_bar_left_padding_px(is_fullscreen, scale);
+        let cluster_width_px = top_bar_control_cluster_width_px(is_fullscreen, scale);
 
         let sp = self.sidebar_progress.clamp(0.0, 1.0);
         let divider_alpha = sidebar_divider_alpha(self.sidebar_width, sp, cluster_width_px, scale);
@@ -363,11 +396,11 @@ impl gpui::RenderOnce for TopBar {
             .relative()
             .bg(rgba(top_bg))
             .window_control_area(WindowControlArea::Drag)
-            // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu when clicking on the titlebar drag area
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on empty titlebar drag area
             .on_mouse_down(MouseButton::Left, {
                 let root = self.root.clone();
-                move |_, _, cx| {
-                    let _ = root.update(cx, |root, cx| root.close_menu(cx));
+                move |event, window, cx| {
+                    handle_titlebar_drag_mouse_down(&root, event, window, cx);
                 }
             })
             .when(!hide_tabs, |el| {
@@ -402,8 +435,6 @@ impl gpui::RenderOnce for TopBar {
                         .relative()
                         .h_full()
                         .min_w(px(self.sidebar_width.max(0.)))
-                        .pl(rem(left_padding))
-                        .pt(px(2.))
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
@@ -416,57 +447,90 @@ impl gpui::RenderOnce for TopBar {
                             lerp_rgb(t.border_color, t.bg_sunken, sp)
                         }))
                         .occlude()
-                        .child(render_sidebar_button(
-                            t,
-                            left_cluster_bg,
-                            self.root.clone(),
-                            shell_fade(&self.root, cx, "tb-sidebar"),
-                            tb_tt_display.as_deref() == Some("tb-sidebar"),
-                            tb_tt_progress,
-                        ))
-                        .child(render_menu_button(
-                            self.menu_open,
-                            self.icon_animation,
-                            t,
-                            left_cluster_bg,
-                            self.root.clone(),
-                            shell_fade(&self.root, cx, "tb-menu"),
-                            tb_tt_display.as_deref() == Some("tb-menu"),
-                            tb_tt_progress,
-                        ))
-                        .child(render_settings_button(
-                            t,
-                            left_cluster_bg,
-                            self.root.clone(),
-                            shell_fade(&self.root, cx, "tb-settings"),
-                            tb_tt_display.as_deref() == Some("tb-settings"),
-                            tb_tt_progress,
-                        ))
-                        // Pill divider stays right next to the buttons and fades out as the sidebar opens
-                        .when(!hide_tabs && 1.0 - sp > 0.01, |el| {
-                            el.child(
-                                div()
-                                    .w(rem(13.5 * (1.0 - sp)))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .opacity((1.0 - sp).clamp(0.0, 1.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
+                        // Leading drag strip (macOS traffic-light inset + compact padding):
+                        // sits inside the `.occlude()` cluster so scrolled tabs never bleed
+                        // through while keeping the space around the traffic lights draggable.
+                        .child(
+                            div()
+                                .w(px(left_padding_px))
+                                .h_full()
+                                .flex_shrink_0()
+                                .window_control_area(WindowControlArea::Drag)
+                                // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on leading drag strip
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = self.root.clone();
+                                    move |event, window, cx| {
+                                        handle_titlebar_drag_mouse_down(&root, event, window, cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .h_full()
+                                .pt(px(2.))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(render_sidebar_button(
+                                    t,
+                                    left_cluster_bg,
+                                    self.root.clone(),
+                                    shell_fade(&self.root, cx, "tb-sidebar"),
+                                    tb_tt_display.as_deref() == Some("tb-sidebar"),
+                                    tb_tt_progress,
+                                ))
+                                .child(render_menu_button(
+                                    self.menu_open,
+                                    self.icon_animation,
+                                    t,
+                                    left_cluster_bg,
+                                    self.root.clone(),
+                                    shell_fade(&self.root, cx, "tb-menu"),
+                                    tb_tt_display.as_deref() == Some("tb-menu"),
+                                    tb_tt_progress,
+                                ))
+                                .child(render_settings_button(
+                                    t,
+                                    left_cluster_bg,
+                                    self.root.clone(),
+                                    shell_fade(&self.root, cx, "tb-settings"),
+                                    tb_tt_display.as_deref() == Some("tb-settings"),
+                                    tb_tt_progress,
+                                ))
+                                // Pill divider stays right next to the buttons and fades out as the sidebar opens
+                                .when(!hide_tabs && 1.0 - sp > 0.01, |el| {
+                                    el.child(
                                         div()
-                                            .w(rem(2.))
-                                            .h(rem(FOLDER_SEPARATOR_HEIGHT))
-                                            .rounded(rem(2.))
-                                            .bg(rgba(t.border_color)),
-                                    ),
-                            )
-                        })
+                                            .w(rem(13.5 * (1.0 - sp)))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .opacity((1.0 - sp).clamp(0.0, 1.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w(rem(2.))
+                                                    .h(rem(FOLDER_SEPARATOR_HEIGHT))
+                                                    .rounded(rem(2.))
+                                                    .bg(rgba(t.border_color)),
+                                            ),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .h_full()
-                                .window_control_area(WindowControlArea::Drag),
+                                .window_control_area(WindowControlArea::Drag)
+                                // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on trailing left-cluster drag spacer
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = self.root.clone();
+                                    move |event, window, cx| {
+                                        handle_titlebar_drag_mouse_down(&root, event, window, cx);
+                                    }
+                                }),
                         )
                 })
                 .with_priority(800),
@@ -504,7 +568,14 @@ impl gpui::RenderOnce for TopBar {
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
-                        .window_control_area(WindowControlArea::Drag),
+                        .window_control_area(WindowControlArea::Drag)
+                        // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on hidden-tab drag spacer
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = self.root.clone();
+                            move |event, window, cx| {
+                                handle_titlebar_drag_mouse_down(&root, event, window, cx);
+                            }
+                        }),
                 )
             });
 
@@ -851,7 +922,7 @@ impl gpui::RenderOnce for TabBar {
         const DRAG_GAP_W: f32 = 64.0;
         let ui_scale = window.rem_size().as_f32() / 16.0;
         let is_fullscreen = window.is_fullscreen();
-        let cluster_w = top_bar_control_cluster_width(is_fullscreen);
+        let cluster_w_px = top_bar_control_cluster_width_px(is_fullscreen, ui_scale);
         let right_ctrl_w = right_window_controls_width();
         let root_for_scroll = self.root.clone();
         let root_for_move = self.root.clone();
@@ -879,7 +950,7 @@ impl gpui::RenderOnce for TabBar {
                     s.tab_scroll_offset,
                     s.tab_reorder,
                     s.tab_slide_offsets.clone(),
-                    s.left_occupancy(is_fullscreen),
+                    s.left_occupancy(is_fullscreen, ui_scale),
                     s.total_tabs_width(),
                     s.tab_widths.clone(),
                     s.tab_viewport_width.clone(),
@@ -910,7 +981,7 @@ impl gpui::RenderOnce for TabBar {
             measured_vp_w
         } else {
             (window.viewport_size().width.as_f32()
-                - left_occ.max(cluster_w) * ui_scale
+                - left_occ.max(cluster_w_px)
                 - right_ctrl_w * ui_scale
                 - DRAG_GAP_W * ui_scale
                 - 80.0 * ui_scale)
@@ -1605,7 +1676,16 @@ impl gpui::RenderOnce for TabBar {
                                         div()
                                             .absolute()
                                             .inset_0()
-                                            .window_control_area(WindowControlArea::Drag),
+                                            .window_control_area(WindowControlArea::Drag)
+                                            // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on left-fade drag area
+                                            .on_mouse_down(MouseButton::Left, {
+                                                let root = self.root.clone();
+                                                move |event, window, cx| {
+                                                    handle_titlebar_drag_mouse_down(
+                                                        &root, event, window, cx,
+                                                    );
+                                                }
+                                            }),
                                     ),
                             )
                             .with_priority(710),
@@ -1672,7 +1752,16 @@ impl gpui::RenderOnce for TabBar {
                                         div()
                                             .absolute()
                                             .inset_0()
-                                            .window_control_area(WindowControlArea::Drag),
+                                            .window_control_area(WindowControlArea::Drag)
+                                            // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on right-fade drag area
+                                            .on_mouse_down(MouseButton::Left, {
+                                                let root = self.root.clone();
+                                                move |event, window, cx| {
+                                                    handle_titlebar_drag_mouse_down(
+                                                        &root, event, window, cx,
+                                                    );
+                                                }
+                                            }),
                                     ),
                             )
                             .with_priority(710),
@@ -1687,6 +1776,13 @@ impl gpui::RenderOnce for TabBar {
                     .h_full()
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag)
+                    // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on right drag gap
+                    .on_mouse_down(MouseButton::Left, {
+                        let root = self.root.clone();
+                        move |event, window, cx| {
+                            handle_titlebar_drag_mouse_down(&root, event, window, cx);
+                        }
+                    })
                     .child(
                         deferred(
                             div()
@@ -1700,7 +1796,16 @@ impl gpui::RenderOnce for TabBar {
                                     div()
                                         .absolute()
                                         .inset_0()
-                                        .window_control_area(WindowControlArea::Drag),
+                                        .window_control_area(WindowControlArea::Drag)
+                                        // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu and trigger native titlebar double-click on deferred right drag gap
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = self.root.clone();
+                                            move |event, window, cx| {
+                                                handle_titlebar_drag_mouse_down(
+                                                    &root, event, window, cx,
+                                                );
+                                            }
+                                        }),
                                 ),
                         )
                         .with_priority(750),
@@ -1715,7 +1820,7 @@ mod tests {
 
     #[test]
     fn macos_traffic_lights_center_vertically_at_all_scales() {
-        for ui_scale in [0.85_f32, 1.0, 1.25, 1.5] {
+        for &ui_scale in crate::shell::settings_modal::UI_SCALE_STEPS {
             let pos = macos_traffic_light_position(ui_scale);
             let top_bar_px = TOP_BAR_HEIGHT * (18.4 * ui_scale / 16.0);
             let expected_y = (top_bar_px - MACOS_TRAFFIC_LIGHT_BUTTON_HEIGHT) / 2.0;
@@ -1729,28 +1834,43 @@ mod tests {
 
     #[test]
     fn macos_left_inset_applies_in_windowed_and_collapses_in_fullscreen() {
-        let windowed_pad = top_bar_left_padding_for_platform(true, false);
-        let fullscreen_pad = top_bar_left_padding_for_platform(true, true);
-        let other_os_pad = top_bar_left_padding_for_platform(false, false);
+        for ui_scale in [0.85_f32, 1.0, 1.5, 2.0] {
+            let scale = 1.15 * ui_scale;
+            let windowed_pad_px = top_bar_left_padding_px_for_platform(true, false, scale);
+            let fullscreen_pad_px = top_bar_left_padding_px_for_platform(true, true, scale);
+            let other_os_pad_px = top_bar_left_padding_px_for_platform(false, false, scale);
 
-        // At 100% UI scale (rem_size = 18.4 => scale = 1.15), windowed padding is ~78px.
-        let windowed_px_100 = windowed_pad * 1.15;
-        assert!((windowed_px_100 - 78.2).abs() < 0.05);
-        assert_eq!(fullscreen_pad, TOP_BAR_LEFT_PADDING_COMPACT);
-        assert_eq!(other_os_pad, TOP_BAR_LEFT_PADDING_COMPACT);
+            let expected_compact_px = TOP_BAR_LEFT_PADDING_COMPACT * scale;
+            assert!(
+                (windowed_pad_px - (MACOS_LEFT_INSET_PX + expected_compact_px)).abs() < 1e-4,
+                "windowed macOS pad should be fixed MACOS_LEFT_INSET_PX + scaled compact padding at ui_scale={ui_scale}"
+            );
+            // Never crowds the ~68pt native traffic lights at 85% and never leaves an oversized gap at 200%.
+            assert!(windowed_pad_px >= MACOS_LEFT_INSET_PX);
+            assert!(windowed_pad_px - MACOS_LEFT_INSET_PX <= 15.0);
+            assert!((fullscreen_pad_px - expected_compact_px).abs() < 1e-4);
+            assert!((other_os_pad_px - expected_compact_px).abs() < 1e-4);
 
-        assert_eq!(
-            top_bar_control_cluster_width_for_platform(true, false),
-            TOP_BAR_CONTROL_CLUSTER_WIDTH + MACOS_LEFT_INSET_REM
-        );
-        assert_eq!(
-            top_bar_control_cluster_width_for_platform(true, true),
-            TOP_BAR_CONTROL_CLUSTER_WIDTH
-        );
-        assert_eq!(
-            top_bar_control_cluster_width_for_platform(false, false),
-            TOP_BAR_CONTROL_CLUSTER_WIDTH
-        );
+            let expected_base_cluster_px = TOP_BAR_CONTROL_CLUSTER_WIDTH * scale;
+            assert!(
+                (top_bar_control_cluster_width_px_for_platform(true, false, scale)
+                    - (MACOS_LEFT_INSET_PX + expected_base_cluster_px))
+                    .abs()
+                    < 1e-4
+            );
+            assert!(
+                (top_bar_control_cluster_width_px_for_platform(true, true, scale)
+                    - expected_base_cluster_px)
+                    .abs()
+                    < 1e-4
+            );
+            assert!(
+                (top_bar_control_cluster_width_px_for_platform(false, false, scale)
+                    - expected_base_cluster_px)
+                    .abs()
+                    < 1e-4
+            );
+        }
     }
 
     #[test]
@@ -1765,25 +1885,35 @@ mod tests {
 
     #[test]
     fn sidebar_divider_alpha_never_paints_over_left_cluster_or_traffic_lights() {
-        let scale = 1.15_f32;
-        let cluster_px = top_bar_control_cluster_width_for_platform(true, false) * scale;
-        let full_sidebar_px = 224.0 * scale;
+        for ui_scale in [0.85_f32, 1.0, 1.5, 2.0] {
+            let scale = 1.15 * ui_scale;
+            for is_fullscreen in [false, true] {
+                let cluster_px =
+                    top_bar_control_cluster_width_px_for_platform(true, is_fullscreen, scale);
+                let full_sidebar_px = 224.0 * scale;
 
-        // While sidebar edge is within traffic lights or toolbar buttons, divider stays hidden.
-        for frac in [0.0_f32, 0.1, 0.25, 0.5, 0.65] {
-            let sw = full_sidebar_px * frac;
-            if sw <= cluster_px {
-                assert_eq!(sidebar_divider_alpha(sw, frac, cluster_px, scale), 0.0);
+                // While sidebar edge is within traffic lights or toolbar buttons, divider stays hidden.
+                for frac in [0.0_f32, 0.1, 0.25, 0.5, 0.65] {
+                    let sw = full_sidebar_px * frac;
+                    if sw <= cluster_px {
+                        assert_eq!(sidebar_divider_alpha(sw, frac, cluster_px, scale), 0.0);
+                    }
+                }
+                assert_eq!(
+                    sidebar_divider_alpha(cluster_px, 0.66, cluster_px, scale),
+                    0.0
+                );
+
+                // Once past the cluster + fade span, divider reaches sidebar_progress (and 1.0 when open).
+                let mid_alpha =
+                    sidebar_divider_alpha(cluster_px + 8.0 * scale, 0.8, cluster_px, scale);
+                assert!(mid_alpha > 0.0 && mid_alpha < 0.8);
+                assert!(
+                    (sidebar_divider_alpha(full_sidebar_px, 1.0, cluster_px, scale) - 1.0).abs()
+                        < 1e-5
+                );
             }
         }
-        assert_eq!(sidebar_divider_alpha(cluster_px, 0.66, cluster_px, scale), 0.0);
-
-        // Once past the cluster + fade span, divider reaches sidebar_progress (and 1.0 when open).
-        let mid_alpha = sidebar_divider_alpha(cluster_px + 8.0 * scale, 0.8, cluster_px, scale);
-        assert!(mid_alpha > 0.0 && mid_alpha < 0.8);
-        assert!(
-            (sidebar_divider_alpha(full_sidebar_px, 1.0, cluster_px, scale) - 1.0).abs() < 1e-5
-        );
     }
 
     #[test]
